@@ -325,6 +325,12 @@ pub struct Row {
     pub(crate) extras: Option<Arc<Vec<(usize, Extra)>>>,
 }
 
+impl From<&Row> for Row {
+    fn from(row: &Row) -> Self {
+        row.clone()
+    }
+}
+
 impl Row {
     pub fn from_parts(
         cells: Vec<Cell>,

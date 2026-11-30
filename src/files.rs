@@ -55,7 +55,7 @@ pub struct FileNav {
     preview_path: Option<PathBuf>,
     pub(crate) preview: Preview,
     pub(crate) preview_scroll: usize,
-    previews: Worker<PathBuf, (PathBuf, Preview)>,
+    previews: Option<Worker<PathBuf, (PathBuf, Preview)>>,
     pub(crate) preview_pending: bool,
 }
 
@@ -91,32 +91,21 @@ impl FileNav {
         let wakeup = Arc::new(crate::sys::new()?);
         let scan_generation = Arc::new(AtomicU64::new(0));
         let current = Arc::clone(&scan_generation);
-        let scans = Worker::new(
-            "nextty-files",
-            Arc::clone(&wakeup),
-            move |(id, request), publish| {
-                let cancelled = || current.load(Ordering::Relaxed) != id;
-                let scan = match request {
-                    ScanRequest::Browse(directory, expanded) => {
-                        let mut scan = Scan::default();
-                        browse(&directory, &expanded, &cancelled, &mut scan);
-                        scan
-                    }
-                    ScanRequest::Search(directory, query) => {
-                        search(&directory, &query, &cancelled, &|partial| {
-                            publish((id, partial, false))
-                        })
-                    }
-                };
-                publish((id, scan, true));
-            },
-        )?;
-        let previews = Worker::new("nextty-preview", wakeup, |path: PathBuf, publish| {
-            let preview = read_preview(&path).unwrap_or_else(|error| Preview {
-                error: Some(error),
-                ..Preview::default()
-            });
-            publish((path, preview));
+        let scans = Worker::new("nextty-files", wakeup, move |(id, request), publish| {
+            let cancelled = || current.load(Ordering::Relaxed) != id;
+            let scan = match request {
+                ScanRequest::Browse(directory, expanded) => {
+                    let mut scan = Scan::default();
+                    browse(&directory, &expanded, &cancelled, &mut scan);
+                    scan
+                }
+                ScanRequest::Search(directory, query) => {
+                    search(&directory, &query, &cancelled, &|partial| {
+                        publish((id, partial, false))
+                    })
+                }
+            };
+            publish((id, scan, true));
         })?;
         let mut nav = Self {
             directory: PathBuf::new(),
@@ -134,7 +123,7 @@ impl FileNav {
             preview_path: None,
             preview: Preview::default(),
             preview_scroll: 0,
-            previews,
+            previews: None,
             preview_pending: false,
         };
         nav.set_directory(directory)?;
@@ -180,11 +169,26 @@ impl FileNav {
         self.focus
     }
 
-    pub fn focus_preview(&mut self) {
+    pub fn focus_preview(&mut self) -> io::Result<()> {
         if self.selected().is_some_and(|entry| !entry.is_dir) {
+            if self.previews.is_none() {
+                let wake = self.scans.notification.clone();
+                self.previews = Some(Worker::new(
+                    "nextty-preview",
+                    wake,
+                    |path: PathBuf, publish| {
+                        let preview = read_preview(&path).unwrap_or_else(|error| Preview {
+                            error: Some(error),
+                            ..Preview::default()
+                        });
+                        publish((path, preview));
+                    },
+                )?);
+            }
             self.focus = FileFocus::Preview;
             self.update_preview();
         }
+        Ok(())
     }
 
     pub fn focus_list(&mut self) {
@@ -347,7 +351,7 @@ impl FileNav {
             }
             changed = true;
         }
-        if let Some((path, preview)) = self.previews.take()
+        if let Some((path, preview)) = self.previews.as_mut().and_then(Worker::take)
             && self.preview_path.as_ref() == Some(&path)
         {
             self.preview = preview;
@@ -379,7 +383,7 @@ impl FileNav {
         self.preview_scroll = 0;
         self.preview_pending = path.is_some();
         if let Some(path) = &path {
-            self.previews.submit(path.clone());
+            self.previews.as_ref().unwrap().submit(path.clone());
         }
         self.preview_path = path;
     }
@@ -396,6 +400,12 @@ impl FileNav {
         };
         let id = self.scan_generation.fetch_add(1, Ordering::Relaxed) + 1;
         self.scans.submit((id, request));
+    }
+}
+
+impl Drop for FileNav {
+    fn drop(&mut self) {
+        self.scan_generation.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -760,7 +770,7 @@ pub(crate) mod tests {
         let mut nav = FileNav::new(fixture.0.clone()).unwrap();
         finish(&mut nav);
         assert_eq!(nav.selected().unwrap().path, fifo);
-        nav.focus_preview();
+        nav.focus_preview().unwrap();
         finish(&mut nav);
         assert_eq!(nav.preview.lines, ["Special file; preview unavailable"]);
         nav.move_selection(1);
@@ -781,14 +791,14 @@ pub(crate) mod tests {
         let mut nav = FileNav::new(fixture.0.clone()).unwrap();
         finish(&mut nav);
         nav.move_selection(1);
-        nav.focus_preview();
+        nav.focus_preview().unwrap();
         set_query(&mut nav, "old");
         set_query(&mut nav, "中needle");
         finish(&mut nav);
         assert_eq!(nav.selected().unwrap().path, wanted);
         assert_eq!(nav.focus(), FileFocus::List);
         assert_eq!(nav.preview.lines.len(), 0);
-        nav.focus_preview();
+        nav.focus_preview().unwrap();
         finish(&mut nav);
         assert_eq!(nav.preview.lines, ["new contents"]);
     }

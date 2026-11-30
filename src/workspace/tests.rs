@@ -1429,11 +1429,12 @@ fn queued_frames_all_apply_and_merge_into_one_notification() {
     let mut core = Core::new(size, 0xffffff, 0);
     let mut parser = crate::vt::Parser::new();
     parser.advance(&mut core, b"A");
-    let full = [(pane, Update::capture(&core, true))];
+    let full = [(pane, Update::capture_since(&core, None))];
     daemon.send_state(None, &full, 0).unwrap();
+    let previous = FrameState::new(&core);
     core.reset_damage();
     parser.advance(&mut core, b"\x1b[2;1HB");
-    let delta = [(pane, Update::capture(&core, false))];
+    let delta = [(pane, Update::capture_since(&core, Some(&previous)))];
     daemon.send_state(None, &delta, 0).unwrap();
     let marker = Response::Error("marker".into());
     daemon.send_response(marker).unwrap();

@@ -13,7 +13,7 @@ struct Work<Request, Output> {
 /// `fd` for each.
 pub(crate) struct Worker<Request, Output> {
     shared: Arc<(Mutex<Work<Request, Output>>, Condvar)>,
-    notification: Arc<OwnedFd>,
+    pub(crate) notification: Arc<OwnedFd>,
     handle: Option<JoinHandle<()>>,
 }
 

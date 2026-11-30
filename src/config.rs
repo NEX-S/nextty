@@ -85,67 +85,75 @@ impl Config {
 
     pub fn parse(text: &str) -> io::Result<Self> {
         let mut config = Self::default();
-        for line in text.lines() {
+        for (index, line) in text.lines().enumerate() {
             let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let (key, value) = line
-                .split_once('=')
-                .ok_or_else(|| io::Error::other("expected key = value"))?;
-            let (key, value) = (key.trim(), value.trim());
-            let (value, quoted) = if let Some(quote @ ('\'' | '"')) = value.chars().next() {
-                let end = value[1..]
-                    .find(quote)
-                    .ok_or_else(|| io::Error::other("unterminated string"))?;
-                (&value[1..=end], true)
-            } else {
-                (value.split('#').next().unwrap().trim(), false)
-            };
-            let string = || {
-                if quoted {
-                    Ok(value)
-                } else {
-                    Err(io::Error::other("expected a quoted string"))
-                }
-            };
-            match key {
-                "font_family" => config.font_family = string()?.to_owned().into(),
-                "base_url" => config.base_url = string()?.to_owned(),
-                "model" => config.model = string()?.to_owned(),
-                "font_size_px" => config.font_size_px = number(key, value)?,
-                "background_opacity" => config.background_opacity = number(key, value)?,
-                "tab_bar_opacity" => config.tab_bar_opacity = number(key, value)?,
-                "history_limit_bytes" => config.history_limit_bytes = number(key, value)?,
-                "tab_style" => {
-                    config.tab_style = match string()? {
-                        "angled" => TabStyle::Angled,
-                        "flat" => TabStyle::Flat,
-                        _ => return Err(io::Error::other("tab_style must be angled or flat")),
-                    }
-                }
-                "foreground" | "background" => {
-                    let color = string()?
-                        .strip_prefix('#')
-                        .filter(|digits| digits.len() == 6)
-                        .and_then(|digits| u32::from_str_radix(digits, 16).ok())
-                        .ok_or_else(|| {
-                            io::Error::other("color must be a string in #RRGGBB format")
-                        })?;
-                    if key == "foreground" {
-                        config.foreground = color;
-                    } else {
-                        config.background = color;
-                    }
-                }
-                _ => {
-                    return Err(io::Error::other(format!(
-                        "unknown configuration field {key:?}"
-                    )));
-                }
+            if !line.is_empty() && !line.starts_with('#') {
+                config
+                    .set(line)
+                    .map_err(|error| io::Error::other(format!("line {}: {error}", index + 1)))?;
             }
         }
         Ok(config)
+    }
+
+    fn set(&mut self, line: &str) -> io::Result<()> {
+        let (key, value) = line
+            .split_once('=')
+            .ok_or_else(|| io::Error::other("expected key = value"))?;
+        let (key, value) = (key.trim(), value.trim());
+        let (value, quoted) = if let Some(quote @ ('\'' | '"')) = value.chars().next() {
+            let (content, rest) = value[1..]
+                .split_once(quote)
+                .ok_or_else(|| io::Error::other("unterminated string"))?;
+            let rest = rest.trim_start();
+            if !rest.is_empty() && !rest.starts_with('#') {
+                return Err(io::Error::other("unexpected text after quoted string"));
+            }
+            (content, true)
+        } else {
+            (value.split('#').next().unwrap().trim(), false)
+        };
+        let string = || {
+            if quoted {
+                Ok(value)
+            } else {
+                Err(io::Error::other("expected a quoted string"))
+            }
+        };
+        match key {
+            "font_family" => self.font_family = string()?.to_owned().into(),
+            "base_url" => self.base_url = string()?.to_owned(),
+            "model" => self.model = string()?.to_owned(),
+            "font_size_px" => self.font_size_px = number(key, value)?,
+            "background_opacity" => self.background_opacity = number(key, value)?,
+            "tab_bar_opacity" => self.tab_bar_opacity = number(key, value)?,
+            "history_limit_bytes" => self.history_limit_bytes = number(key, value)?,
+            "tab_style" => {
+                self.tab_style = match string()? {
+                    "angled" => TabStyle::Angled,
+                    "flat" => TabStyle::Flat,
+                    _ => return Err(io::Error::other("tab_style must be angled or flat")),
+                }
+            }
+            "foreground" | "background" => {
+                let color = string()?
+                    .strip_prefix('#')
+                    .filter(|digits| digits.len() == 6)
+                    .and_then(|digits| u32::from_str_radix(digits, 16).ok())
+                    .ok_or_else(|| io::Error::other("color must be a string in #RRGGBB format"))?;
+                if key == "foreground" {
+                    self.foreground = color;
+                } else {
+                    self.background = color;
+                }
+            }
+            _ => {
+                return Err(io::Error::other(format!(
+                    "unknown configuration field {key:?}"
+                )));
+            }
+        }
+        Ok(())
     }
 }
 

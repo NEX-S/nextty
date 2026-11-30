@@ -142,7 +142,6 @@ struct Pane {
     segments: VecDeque<Segment>,
     end: u64,
     bytes: u64,
-    encoded: Vec<u8>,
     // Append handle of the last segment.
     current: Option<File>,
 }
@@ -200,6 +199,7 @@ impl Pane {
 struct Writer {
     panes: HashMap<u64, Pane>,
     next_segment: u64,
+    encoded: Vec<u8>,
 }
 impl Writer {
     fn append(&mut self, id: u64, start: u64, rows: &[Row]) -> io::Result<()> {
@@ -210,12 +210,12 @@ impl Writer {
         }
         for chunk in rows.chunks(BATCH) {
             let pane = self.panes.get_mut(&id).unwrap();
-            pane.encoded.clear();
+            self.encoded.clear();
             for row in chunk {
-                write_row(&mut pane.encoded, row);
+                write_row(&mut self.encoded, row);
             }
             let end = pane.end + chunk.len() as u64;
-            let size = pane.encoded.len() as u64;
+            let size = self.encoded.len() as u64;
             let fits = pane
                 .segments
                 .back()
@@ -238,7 +238,7 @@ impl Writer {
                 self.next_segment += 1;
             }
             let file = pane.current.as_mut().unwrap();
-            file.write_all(&pane.encoded)?;
+            file.write_all(&self.encoded)?;
             let bytes = (file.metadata()?.blocks() * 512).max(4096);
             let segment = pane.segments.back_mut().unwrap();
             pane.bytes = pane.bytes - segment.bytes + bytes;
@@ -340,7 +340,6 @@ impl History {
                 segments: VecDeque::new(),
                 end: 0,
                 bytes: 0,
-                encoded: Vec::new(),
                 current: None,
             };
             writer.panes.insert(id, pane);

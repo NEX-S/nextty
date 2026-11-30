@@ -450,7 +450,7 @@ impl Ui {
             return Ok(Effect::None);
         }
         if self.file_preview_open() {
-            self.file_pointer(kind, column, row);
+            self.file_pointer(kind, column, row)?;
             return Ok(Effect::None);
         }
         match self.capture() {
@@ -463,7 +463,7 @@ impl Ui {
             (PointerKind::Release(LEFT), _) => self.resources.dragging = false,
             (_, Area::Terminal) => return self.pane_pointer(client, pointer),
             (PointerKind::Wheel(_), Area::Agent) => return Ok(self.agent_pointer(client, pointer)),
-            (PointerKind::Wheel(_), Area::Files) => self.file_pointer(kind, column, row),
+            (PointerKind::Wheel(_), Area::Files) => self.file_pointer(kind, column, row)?,
             (PointerKind::Wheel(lines), Area::Divider | Area::Monitor | Area::Footer)
                 if self.resources.open =>
             {
@@ -501,7 +501,7 @@ impl Ui {
             }
             Area::Files => {
                 self.focus = Focus::Files;
-                self.file_pointer(pointer.kind, column, row);
+                self.file_pointer(pointer.kind, column, row)?;
             }
             Area::Divider if button == LEFT => self.monitor_drag(),
             Area::Monitor | Area::Footer => {
@@ -568,6 +568,13 @@ impl Ui {
         let screen = &client.screens()[&pane];
         let (mode, offset) = (screen.mode(), screen.display_offset());
         if kind == PointerKind::Press(RIGHT) {
+            if screen.selection_range().is_some() {
+                client.send(Action::CopySelection {
+                    pane,
+                    primary: false,
+                })?;
+                return Ok(Effect::None);
+            }
             if let Some(object) = crate::context::object_at(screen, point) {
                 return Ok(Effect::Copy(object.text));
             }
@@ -597,7 +604,7 @@ impl Ui {
                 if client.focused() != Some(pane) {
                     self.act(client, Action::Focus(pane))?;
                 }
-                if reporting {
+                if reporting && button != RIGHT {
                     let held = match self.drag {
                         Some(Drag::Report { buttons, .. }) => buttons,
                         _ => 0,
@@ -843,7 +850,7 @@ impl Ui {
         };
         match symbol {
             keysym::TAB | keysym::LEFT_TAB if preview => files.focus_list(),
-            keysym::TAB | keysym::LEFT_TAB => files.focus_preview(),
+            keysym::TAB | keysym::LEFT_TAB => files.focus_preview()?,
             keysym::ESCAPE | keysym::BACKSPACE | keysym::LEFT if preview => files.focus_list(),
             keysym::ESCAPE if search => files.stop_search(),
             keysym::ESCAPE => {
@@ -860,7 +867,7 @@ impl Ui {
             keysym::DOWN => files.scroll(1, rows),
             keysym::RIGHT => {
                 if !files.enter_selected() {
-                    files.focus_preview();
+                    files.focus_preview()?;
                 }
             }
             keysym::RETURN | keysym::KP_ENTER => {
@@ -983,7 +990,7 @@ impl Ui {
     }
 
     /// A left press or the wheel on the file panel; the open preview popup takes all of them.
-    fn file_pointer(&mut self, kind: PointerKind, column: u16, row: u16) {
+    fn file_pointer(&mut self, kind: PointerKind, column: u16, row: u16) -> io::Result<()> {
         let (list, preview) = self.file_rects;
         let files = self.files.as_mut().unwrap();
         let open = files.focus() == FileFocus::Preview;
@@ -999,7 +1006,7 @@ impl Ui {
                 let layout = crate::file_panel::Layout::new(list, files);
                 if let Some(index) = layout.entry_at(files, column, row) {
                     files.move_selection(index as isize - files.selection() as isize);
-                    files.focus_preview();
+                    files.focus_preview()?;
                 }
             }
             PointerKind::Wheel(lines) => {
@@ -1008,6 +1015,7 @@ impl Ui {
             }
             _ => (),
         }
+        Ok(())
     }
 
     pub fn toggle_files(&mut self, client: &Client) -> io::Result<()> {
@@ -1733,6 +1741,57 @@ pub(crate) mod tests {
             }
         }
         actions
+    }
+
+    #[test]
+    fn right_click_prefers_selection_then_highlight_then_paste() {
+        let (mut client, mut peer) = pair(&[(1, "shell", TabActivity::Idle)], None);
+        let mut core = crate::core::Core::new(size(80, 22), 0xffffff, 0);
+        crate::vt::Parser::new().advance(&mut core, b"\x1b[?1000h\x1b[?2004hselected /xxxx");
+        let mut ui = Ui::new().unwrap();
+        let mut click = |client: &mut Client, core: &crate::core::Core, column| {
+            client
+                .snapshot_and_screens_mut()
+                .unwrap()
+                .1
+                .entry(1)
+                .or_default()
+                .apply(crate::screen::Update::capture_live(core));
+            ui.pointer(
+                client,
+                Pointer {
+                    kind: PointerKind::Press(RIGHT),
+                    modifiers: 0,
+                    area: Area::Terminal,
+                    column,
+                    row: 1,
+                    side: Side::Left,
+                },
+            )
+            .unwrap()
+        };
+        core.selection_start(Point::default(), Side::Left, SelectionType::Semantic);
+        assert!(matches!(click(&mut client, &core, 10), Effect::None));
+        assert!(matches!(
+            actions(&mut client, &mut peer)[..],
+            [Action::CopySelection {
+                pane: 1,
+                primary: false
+            }]
+        ));
+
+        core.clear_selection();
+        assert!(matches!(click(&mut client, &core, 10), Effect::Copy(text) if text == "/xxxx"));
+        assert!(matches!(
+            click(&mut client, &core, 0),
+            Effect::Paste(
+                PasteTarget::Pane {
+                    pane: 1,
+                    bracketed: true
+                },
+                false
+            )
+        ));
     }
 
     #[test]

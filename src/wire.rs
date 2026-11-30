@@ -173,7 +173,7 @@ impl Peer {
     pub fn send_state(
         &mut self,
         snapshot: Option<&Snapshot>,
-        updates: &[(u64, Update)],
+        updates: &[(u64, Update<&Row>)],
         request: u64,
     ) -> io::Result<()> {
         self.queue(encode(&Response::State(snapshot, updates, request))?, true);
@@ -409,16 +409,15 @@ fn invalid(message: &str) -> io::Error {
 }
 /// Rows are sent as the text of their stored cells plus style runs, which stays small over SSH.
 #[derive(Serialize, Deserialize)]
-struct WireRow {
-    index: u16,
+struct WireRow<T> {
     wrapped: bool,
     used: u16,
-    text: String,
+    text: T,
     runs: Vec<(u16, Color, Color, u16)>,
-    extras: Vec<(u16, String, Option<Color>)>,
+    extras: Vec<(u16, T, Option<Color>)>,
 }
 #[derive(Serialize, Deserialize)]
-struct WireUpdate {
+struct WireUpdate<P, R> {
     size: (u16, u16),
     scroll: u16,
     cursor: (Point, CursorShape),
@@ -426,31 +425,38 @@ struct WireUpdate {
     offset: u64,
     history: u64,
     selection: Option<SelectionRange>,
-    palette: Option<Vec<Rgb>>,
-    rows: Vec<WireRow>,
+    palette: Option<P>,
+    rows: R,
 }
-impl Serialize for Update {
+impl Serialize for Row {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let rows = self.rows.iter().map(|(index, row)| {
-            // The reflow text length does not cover every styled blank or wide-wrap cell.
-            let cells = &row.cells[..row.non_default_len()];
-            WireRow {
-                index: *index as u16,
-                wrapped: row.wrapped,
-                used: row.used() as u16,
-                text: cells.iter().map(|cell| cell.c).collect(),
-                runs: cells
-                    .chunk_by(|a, b| a.fg == b.fg && a.bg == b.bg && a.flags == b.flags)
-                    .map(|run| (run.len() as u16, run[0].fg, run[0].bg, run[0].flags.bits()))
-                    .collect(),
-                extras: (row.extras().iter())
-                    .map(|(column, extra)| {
-                        let zerowidth = extra.zerowidth.iter().collect();
-                        (*column as u16, zerowidth, extra.underline_color)
-                    })
-                    .collect(),
-            }
-        });
+        // The reflow text length does not cover every styled blank or wide-wrap cell.
+        let cells = &self.cells[..self.non_default_len()];
+        WireRow {
+            wrapped: self.wrapped,
+            used: self.used() as u16,
+            text: cells.iter().map(|cell| cell.c).collect::<String>(),
+            runs: cells
+                .chunk_by(|a, b| a.fg == b.fg && a.bg == b.bg && a.flags == b.flags)
+                .map(|run| (run.len() as u16, run[0].fg, run[0].bg, run[0].flags.bits()))
+                .collect(),
+            extras: self
+                .extras()
+                .iter()
+                .map(|(column, extra)| {
+                    (
+                        *column as u16,
+                        extra.zerowidth.iter().collect(),
+                        extra.underline_color,
+                    )
+                })
+                .collect(),
+        }
+        .serialize(serializer)
+    }
+}
+impl<R: Serialize> Serialize for Update<R> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         WireUpdate {
             size: (self.columns as u16, self.lines as u16),
             scroll: self.scroll,
@@ -459,21 +465,21 @@ impl Serialize for Update {
             offset: self.offset as u64,
             history: self.history as u64,
             selection: self.selection,
-            palette: self.palette.as_ref().map(|palette| palette.to_vec()),
-            rows: rows.collect(),
+            palette: self.palette.as_ref().map(|palette| palette.as_slice()),
+            rows: &self.rows,
         }
         .serialize(serializer)
     }
 }
 impl<'de> Deserialize<'de> for Update {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let wire = WireUpdate::deserialize(deserializer)?;
+        let wire = WireUpdate::<Vec<Rgb>, Vec<(u16, WireRow<&str>)>>::deserialize(deserializer)?;
         let columns = usize::from(wire.size.0);
         let palette = wire.palette.map(|palette| {
             let size = |_| serde::de::Error::custom("wrong workspace palette size");
             palette.try_into().map_err(size)
         });
-        let rows = wire.rows.into_iter().map(|row| {
+        let rows = wire.rows.into_iter().map(|(index, row)| {
             let mut chars = row.text.chars();
             let mut cells = Vec::with_capacity(columns);
             for (count, fg, bg, flags) in row.runs {
@@ -497,7 +503,7 @@ impl<'de> Deserialize<'de> for Update {
                 })
                 .collect();
             let used = usize::from(row.used);
-            let index = usize::from(row.index);
+            let index = usize::from(index);
             (index, Row::from_parts(cells, row.wrapped, used, extras))
         });
         Ok(Update {

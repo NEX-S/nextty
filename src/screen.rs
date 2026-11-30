@@ -24,13 +24,13 @@ pub struct Screen {
 }
 
 #[derive(Clone, Debug)]
-pub struct Update {
+pub struct Update<R = Row> {
     pub columns: usize,
     pub lines: usize,
     /// Lines that moved up through the live view since the previous frame; `rows` is in the
     /// new coordinates.
     pub scroll: u16,
-    pub rows: Vec<(usize, Row)>,
+    pub rows: Vec<(usize, R)>,
     pub cursor: (Point, CursorShape),
     pub mode: Mode,
     pub palette: Option<Box<[Rgb; PALETTE_SIZE]>>,
@@ -58,29 +58,30 @@ impl FrameState {
     }
 }
 
-impl Update {
+impl<'a, R: From<&'a Row>> Update<R> {
     /// Everything after a resize or full redraw; else the rows damaged since `previous` and
     /// the lines that scrolled through.
-    pub(crate) fn capture_since(core: &Core, previous: Option<&FrameState>) -> Self {
+    pub(crate) fn capture_since(core: &'a Core, previous: Option<&FrameState>) -> Self {
         let scrolled = previous.map_or(0, |known| core.scrolls().saturating_sub(known.scrolls));
         let full = scrolled >= core.screen_lines() as u64
             || previous.is_none_or(|known| known.full != core.full_revision());
-        let rows: Vec<_> = (0..core.screen_lines())
-            .filter(|index| full || core.row(*index).revision > previous.unwrap().revision)
-            .map(|index| (index, core.row(index).clone()))
+        let rows = (0..core.screen_lines())
+            .map(|index| (index, core.row(index)))
+            .filter(|(_, row)| full || row.revision > previous.unwrap().revision)
+            .map(|(index, row)| (index, row.into()))
             .collect();
         let mut update = Self::from_rows(core, rows, core.display_offset(), full);
         update.scroll = if full { 0 } else { scrolled as u16 };
         update
     }
 
-    pub fn capture_live(core: &Core) -> Self {
+    pub fn capture_live(core: &'a Core) -> Self {
         let rows = (0..core.screen_lines())
-            .map(|index| (index, core.screen_row(index).clone()))
+            .map(|index| (index, core.screen_row(index).into()))
             .collect();
         Self::from_rows(core, rows, 0, true)
     }
-    fn from_rows(core: &Core, rows: Vec<(usize, Row)>, offset: usize, palette: bool) -> Self {
+    fn from_rows(core: &Core, rows: Vec<(usize, R)>, offset: usize, palette: bool) -> Self {
         let palette =
             palette.then(|| Box::new(std::array::from_fn(|index| core.palette_color(index))));
         Self {
@@ -297,6 +298,8 @@ mod tests {
     use crate::core::tests::terminal;
     use crate::panel::rect;
     use crate::workspace::PaneView;
+
+    type Update = super::Update<Row>;
 
     impl Update {
         pub fn capture(core: &Core, full: bool) -> Self {

@@ -169,7 +169,7 @@ mod tests {
         let config = Config::default();
         let list = list(&mut files, area, "文", true, &config);
         assert!(list.rows[0].cells.iter().any(|cell| cell.c == '文'));
-        files.focus_preview();
+        files.focus_preview().unwrap();
         finish(&mut files);
         let preview = preview(&files, preview_rect(rect(0, 1, 80, 22)), &config);
         let body = crate::panel::popup_body(preview.rect);
