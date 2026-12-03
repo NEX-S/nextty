@@ -32,7 +32,15 @@ impl Layout {
 }
 
 pub(crate) fn sidebar_width(columns: u16) -> u16 {
-    32.min(columns.saturating_sub(12))
+    (columns / 3).clamp(12, 32).min(columns.saturating_sub(12))
+}
+
+pub(crate) fn document_rows(body: u16, open: bool) -> u16 {
+    if open {
+        (body - body / 3).min(body.saturating_sub(2))
+    } else {
+        0
+    }
 }
 
 pub(crate) fn preview_rect(canvas: Rect) -> Rect {
@@ -116,13 +124,31 @@ pub(crate) fn list(
     grid
 }
 
-pub(crate) fn preview(files: &FileNav, rect: Rect, config: &Config) -> Grid {
-    let background = mix_color(config.foreground, config.background, MIX_POPUP);
+pub(crate) fn preview(files: &FileNav, rect: Rect, focused: bool, config: &Config) -> Grid {
+    let background = config.background;
     let muted = mix_color(config.foreground, config.background, MIX_MUTED);
-    // The popup only opens for a selected file, and every rescan returns the focus to the list.
-    let title = files.selected().unwrap().display_name();
-    let mut grid = Grid::popup(rect, config.foreground, config.background, &title);
-    let body = crate::panel::popup_body(rect);
+    let path = files.preview_path.as_deref().unwrap();
+    let title = path
+        .strip_prefix(files.directory())
+        .unwrap_or(path)
+        .to_string_lossy();
+    let bar = mix_color(config.foreground, background, MIX_POPUP);
+    let mut grid = Grid::new(rect, config.foreground, background);
+    let width = rect.cols.saturating_sub(1);
+    grid.text(rect.x, rect.y, rect.cols, "", muted, bar);
+    grid.text(
+        rect.x + 1,
+        rect.y,
+        width.saturating_sub(2),
+        &crate::width::fit_middle(&title, width.saturating_sub(2)),
+        config.foreground,
+        bar,
+    );
+    grid.text(rect.x + width, rect.y, 1, "×", muted, bar);
+    if files.preview.doc.as_ref().is_some_and(|doc| doc.dirty()) {
+        grid.text(rect.x, rect.y, 1, "●", ACCENT, bar);
+    }
+    let body = crate::panel::rect(rect.x + 1, rect.y + 1, width, rect.rows.saturating_sub(2));
     let preview = &files.preview;
     let message = match &preview.error {
         _ if files.preview_pending => Some(("Loading…".into(), muted)),
@@ -130,23 +156,43 @@ pub(crate) fn preview(files: &FileNav, rect: Rect, config: &Config) -> Grid {
             error.to_string(),
             crate::panel::diff_colors(config.foreground).1,
         )),
-        None if preview.lines.is_empty() => Some(("Empty file".into(), muted)),
+        None if preview.rows().is_empty() => Some(("Empty file".into(), muted)),
         None => None,
     };
     if let Some((text, color)) = message {
         grid.text(body.x, body.y, body.cols, &text, color, background);
     }
-    let lines = preview.lines.iter().skip(files.preview_scroll);
+    let lines = preview.rows().iter().skip(files.preview_scroll);
     for (y, line) in (body.y..).zip(lines.take(usize::from(body.rows))) {
-        grid.text(body.x, y, body.cols, line, config.foreground, background);
+        let line = crate::editor::line_view(line, files.preview_left, usize::from(body.cols));
+        grid.text(body.x, y, body.cols, &line, config.foreground, background);
     }
-    let hint = if preview.truncated {
-        "Preview truncated · Esc close · Enter insert path"
-    } else {
-        "Esc close · Enter insert path"
-    };
-    let y = rect.y + rect.rows.saturating_sub(2);
-    grid.text(body.x, y, body.cols, hint, muted, background);
+    if focused && let Some(doc) = &preview.doc {
+        let (row, col) = doc.cursor();
+        if let (Some(y), Some(x)) = (
+            row.checked_sub(files.preview_scroll),
+            col.checked_sub(files.preview_left),
+        ) && y < usize::from(body.rows)
+            && x < usize::from(body.cols)
+        {
+            grid.recolor(
+                crate::panel::rect(body.x + x as u16, body.y + y as u16, 1, 1),
+                mix_color(config.foreground, background, 110),
+            );
+        }
+    }
+    let y = rect.y + rect.rows.saturating_sub(1);
+    grid.text(
+        rect.x,
+        y,
+        rect.cols,
+        &"─".repeat(usize::from(rect.cols)),
+        muted,
+        background,
+    );
+    if preview.truncated {
+        grid.text(body.x, y, 15, "View truncated", muted, background);
+    }
     grid
 }
 
@@ -171,9 +217,8 @@ mod tests {
         assert!(list.rows[0].cells.iter().any(|cell| cell.c == '文'));
         files.focus_preview().unwrap();
         finish(&mut files);
-        let preview = preview(&files, preview_rect(rect(0, 1, 80, 22)), &config);
-        let body = crate::panel::popup_body(preview.rect);
-        let first = &preview.rows[usize::from(body.y - preview.rect.y)];
+        let preview = preview(&files, rect(24, 1, 32, 14), false, &config);
+        let first = &preview.rows[1];
         let text: String = first.cells.iter().map(|cell| cell.c).collect();
         assert!(text.contains("hello"));
     }

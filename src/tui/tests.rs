@@ -208,6 +208,10 @@ fn file_paste_edits_only_local_query_and_enter_inserts_the_path() {
     assert!(frontend.ui.file_preview_open());
     frontend.input(Input::Bytes(b"\x1b"[..].into())).unwrap();
     assert!(!frontend.ui.file_preview_open());
+    assert!(matches!(
+        actions(&mut frontend.client, &mut peer)[..],
+        [Action::Resize(_)]
+    ));
     frontend.panel_bytes(b"\r").unwrap();
     assert!(frontend.ui.files_open);
     let [Action::Input { data, .. }] = &actions(&mut frontend.client, &mut peer)[..] else {
@@ -216,6 +220,80 @@ fn file_paste_edits_only_local_query_and_enter_inserts_the_path() {
     assert_eq!(data, file.to_string_lossy().as_bytes());
     drop(frontend);
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn file_click_resizes_the_existing_pane_and_drag_only_edits_the_agent_draft() {
+    use crate::files::tests::{Fixture, finish};
+    let fixture = Fixture::new();
+    let doc = fixture.file("a.rs");
+    let reference = fixture.file("b file 中文.rs");
+    std::fs::write(&doc, "first document").unwrap();
+    std::fs::write(&reference, "second document").unwrap();
+    let (client, mut peer) = pair(&[(1, "shell", TabActivity::Idle)], Some(fixture.0.clone()));
+    let mut frontend = Frontend::new(client, size(120, 30), Config::default()).unwrap();
+    frontend.ui.toggle_files(&frontend.client).unwrap();
+    frontend.ui.toggle_agent();
+    finish(frontend.ui.files.as_mut().unwrap());
+    draw(&mut frontend);
+    let full = frontend.layout().view.num_lines;
+    let mouse = |frontend: &mut Frontend, kind, column, row| {
+        frontend
+            .input(Input::Mouse(PointerEvent {
+                kind,
+                column,
+                row,
+                modifiers: 0,
+            }))
+            .unwrap();
+    };
+    mouse(&mut frontend, PointerKind::Press(0), 2, 1);
+    mouse(&mut frontend, PointerKind::Release(0), 2, 1);
+    finish(frontend.ui.files.as_mut().unwrap());
+    draw(&mut frontend);
+    let layout = frontend.layout();
+    assert_eq!(layout.preview.rows + layout.view.num_lines, full);
+    assert!(layout.preview.rows > 0);
+    assert!(
+        matches!(actions(&mut frontend.client, &mut peer)[..], [Action::Resize(s)] if s == layout.view)
+    );
+    let (area, _, row) = frontend.locate(layout.left + 1, layout.preview.rows + 1);
+    assert!(area == Area::Terminal && row == 1);
+    frontend.panel_bytes("中".as_bytes()).unwrap();
+    frontend.input(Input::Alt(b'q')).unwrap();
+    assert!(frontend.running && frontend.ui.modal());
+    frontend.panel_bytes(b"\x1b").unwrap();
+    frontend.panel_bytes(b"\x13").unwrap();
+    assert_eq!(std::fs::read_to_string(&doc).unwrap(), "中first document");
+    let session = frontend.ui.agent.active_mut();
+    session.model.insert("before after").unwrap();
+    session.model.cursor = 7;
+    mouse(&mut frontend, PointerKind::Press(0), 2, 2);
+    mouse(
+        &mut frontend,
+        PointerKind::Motion,
+        layout.left + 1,
+        full - 1,
+    );
+    mouse(
+        &mut frontend,
+        PointerKind::Release(0),
+        layout.agent.x + 2,
+        2,
+    );
+    assert!(frontend.ui.focus == Focus::Editor);
+    assert_eq!(
+        frontend.ui.agent.active().model.input,
+        format!(
+            "before @{} after",
+            serde_json::to_string(&reference).unwrap()
+        )
+    );
+    assert_eq!(
+        frontend.ui.files.as_ref().unwrap().preview_path.as_ref(),
+        Some(&doc)
+    );
+    assert!(actions(&mut frontend.client, &mut peer).is_empty());
 }
 
 #[test]
@@ -244,7 +322,7 @@ fn sparse_redraw_erases_old_text_and_keeps_styled_trailing_spaces() {
         let mut previous = Grid::new(area, 0xcccccc, 0x202020);
         previous.text(0, 0, 1, "?", 0xcccccc, 0x202020);
         let mut grid = Grid::new(area, 0xcccccc, 0x202020);
-        paint_row(&mut grid, screen, &pane, 0, 40, (false, None), 0);
+        paint_row(&mut grid, screen, &pane, 0, 40, (false, None), (0, 0));
         let mut output = Vec::new();
         grid.ansi(&mut output, Some(&previous)).unwrap();
         output
@@ -330,7 +408,7 @@ fn modal_overlays_restore_terminal_and_agent_rows_without_clearing_the_screen() 
     frontend.input(escape()).unwrap();
     assert_eq!(paint(&mut frontend), baseline);
     let tab = frontend.client.snapshot().unwrap().tabs[0].clone();
-    assert!(!frontend.ui.request_close_tab(&tab));
+    assert!(!frontend.ui.request_close_tab(&tab, true));
     paint(&mut frontend);
     frontend.input(Input::Bytes(b"\t"[..].into())).unwrap();
     paint(&mut frontend);

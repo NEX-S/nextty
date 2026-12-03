@@ -1,0 +1,136 @@
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, OpenFlags, params};
+use serde_json::Value;
+use std::{
+    fs,
+    path::{Component, Path, PathBuf},
+    time::Duration,
+};
+use tokio::sync::{mpsc, oneshot};
+
+pub struct Event {
+    pub task: String,
+    pub kind: String,
+    pub key: Option<String>,
+    pub body: Value,
+}
+
+type Job = Box<dyn FnOnce(&mut Connection) + Send>;
+#[derive(Clone)]
+pub struct Store {
+    tx: mpsc::Sender<Job>,
+    pub dir: PathBuf,
+}
+
+impl Store {
+    pub async fn open(resume: Option<&str>) -> Result<Self> {
+        let sessions = crate::xdg("XDG_STATE_HOME", ".local/state")?.join("agent/sessions");
+        let dir = match resume {
+            Some(id) => {
+                ensure!(
+                    Path::new(id).components().count() == 1
+                        && matches!(
+                            Path::new(id).components().next(),
+                            Some(Component::Normal(_))
+                        ),
+                    "invalid session id"
+                );
+                sessions.join(id)
+            }
+            None => {
+                fs::create_dir_all(&sessions)?;
+                tempfile::Builder::new()
+                    .prefix("s-")
+                    .tempdir_in(sessions)?
+                    .keep()
+            }
+        };
+        let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE;
+        if resume.is_none() {
+            flags |= OpenFlags::SQLITE_OPEN_CREATE;
+        }
+        let path = dir.join("session.db");
+        let (tx, mut rx) = mpsc::channel::<Job>(8);
+        let (ready, wait) = oneshot::channel();
+        std::thread::Builder::new().name("session-db".into()).spawn(move || {
+            let open = || -> Result<_> {
+                let db = Connection::open_with_flags(&path, flags).with_context(|| path.display().to_string())?;
+                db.busy_timeout(Duration::ZERO)?;
+                db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA locking_mode=EXCLUSIVE;
+                    BEGIN EXCLUSIVE;
+                    CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY, task TEXT NOT NULL,
+                    kind TEXT NOT NULL, op_key TEXT, body TEXT NOT NULL CHECK(json_valid(body)), UNIQUE(task,kind,op_key));
+                    COMMIT;").context("cannot acquire session (already open or unavailable)")?;
+                Ok(db)
+            };
+            match open() {
+                Ok(mut db) => { let _ = ready.send(Ok(())); while let Some(job) = rx.blocking_recv() { job(&mut db); } }
+                Err(e) => { let _ = ready.send(Err(e)); }
+            }
+        })?;
+        wait.await??;
+        Ok(Self { tx, dir })
+    }
+    async fn with<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(Box::new(move |db| {
+                let _ = tx.send(f(db));
+            }))
+            .await
+            .map_err(|_| anyhow::anyhow!("session writer stopped"))?;
+        rx.await?
+    }
+    pub async fn record(
+        &self,
+        task: &str,
+        kind: &str,
+        key: Option<&str>,
+        body: Value,
+    ) -> Result<i64> {
+        let (task, kind, key) = (task.to_owned(), kind.to_owned(), key.map(str::to_owned));
+        self.with(move |db| {
+            db.execute(
+                "INSERT INTO events(task,kind,op_key,body) VALUES (?1,?2,?3,?4)",
+                params![task, kind, key, body.to_string()],
+            )?;
+            Ok(db.last_insert_rowid())
+        })
+        .await
+    }
+    pub async fn events(&self) -> Result<Vec<Event>> {
+        self.with(|db| {
+            let mut query = db.prepare("SELECT task,kind,op_key,body FROM events ORDER BY seq")?;
+            let mut rows = query.query([])?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                out.push(Event {
+                    task: r.get(0)?,
+                    kind: r.get(1)?,
+                    key: r.get(2)?,
+                    body: serde_json::from_str(&r.get::<_, String>(3)?)?,
+                });
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    pub async fn rewind(&self, turn: u64) -> Result<()> {
+        self.with(move |db| {
+            let start: i64 = db.query_row(
+                "SELECT seq FROM events WHERE task='root' AND kind='Input' AND op_key=?1",
+                [turn.to_string()], |row| row.get(0),
+            ).context("turn is not in the active conversation")?;
+            // Keep the audit trail and model charges. Only the active branch is replayed.
+            db.execute(
+                "UPDATE events SET task='rewound:'||seq WHERE task='root' AND seq>=?1 AND kind NOT IN ('Usage','Reserve')",
+                [start],
+            )?;
+            Ok(())
+        }).await
+    }
+}

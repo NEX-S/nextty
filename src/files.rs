@@ -52,9 +52,11 @@ pub struct FileNav {
     restore_selection: Option<PathBuf>,
     directory_selection: HashMap<PathBuf, PathBuf>,
     focus: FileFocus,
-    preview_path: Option<PathBuf>,
+    pub(crate) preview_path: Option<PathBuf>,
     pub(crate) preview: Preview,
     pub(crate) preview_scroll: usize,
+    pub(crate) preview_left: usize,
+    drafts: HashMap<PathBuf, crate::editor::Document>,
     previews: Option<Worker<PathBuf, (PathBuf, Preview)>>,
     pub(crate) preview_pending: bool,
 }
@@ -62,11 +64,16 @@ pub struct FileNav {
 #[derive(Default)]
 pub(crate) struct Preview {
     pub lines: Vec<String>,
+    pub doc: Option<crate::editor::Document>,
     pub error: Option<io::Error>,
     pub truncated: bool,
 }
 
 impl Preview {
+    pub fn rows(&self) -> &[String] {
+        self.doc.as_ref().map_or(&self.lines, |doc| doc.lines())
+    }
+
     fn message(text: &str) -> Self {
         Self {
             lines: vec![text.into()],
@@ -123,6 +130,8 @@ impl FileNav {
             preview_path: None,
             preview: Preview::default(),
             preview_scroll: 0,
+            preview_left: 0,
+            drafts: HashMap::new(),
             previews: None,
             preview_pending: false,
         };
@@ -185,8 +194,24 @@ impl FileNav {
                     },
                 )?);
             }
-            self.focus = FileFocus::Preview;
-            self.update_preview();
+            let path = self.selected().unwrap().path.clone();
+            if self.preview_path.as_ref() == Some(&path)
+                && self.preview.doc.as_ref().is_some_and(|d| d.dirty())
+            {
+                self.focus_document();
+                return Ok(());
+            }
+            self.close_preview();
+            self.focus_document();
+            self.preview_scroll = 0;
+            self.preview_left = 0;
+            if let Some(doc) = self.drafts.remove(&path) {
+                self.preview.doc = Some(doc);
+            } else {
+                self.preview_pending = true;
+                self.previews.as_ref().unwrap().submit(path.clone());
+            }
+            self.preview_path = Some(path);
         }
         Ok(())
     }
@@ -195,24 +220,58 @@ impl FileNav {
         self.focus = FileFocus::List;
     }
 
+    pub fn focus_document(&mut self) {
+        self.focus = FileFocus::Preview;
+    }
+
+    pub fn has_unsaved(&self) -> bool {
+        !self.drafts.is_empty() || self.preview.doc.as_ref().is_some_and(|doc| doc.dirty())
+    }
+
+    pub fn close_preview(&mut self) {
+        self.focus_list();
+        if let (Some(path), Some(doc)) = (self.preview_path.take(), self.preview.doc.take())
+            && doc.dirty()
+        {
+            self.drafts.insert(path, doc);
+        }
+        self.preview = Preview::default();
+        self.preview_pending = false;
+    }
+
     pub fn move_selection(&mut self, delta: isize) {
         self.selection = self
             .selection
             .saturating_add_signed(delta)
             .min(self.scan.entries.len().saturating_sub(1));
         self.restore_selection = None;
-        self.update_preview();
     }
 
     pub(crate) fn scroll(&mut self, delta: isize, visible_rows: usize) {
         match self.focus {
             FileFocus::List => self.move_selection(delta),
-            FileFocus::Preview => {
-                self.preview_scroll = self
-                    .preview_scroll
-                    .saturating_add_signed(delta)
-                    .min(self.preview.lines.len().saturating_sub(visible_rows.max(1)));
-            }
+            FileFocus::Preview => self.scroll_preview(delta, visible_rows),
+        }
+    }
+
+    pub(crate) fn scroll_preview(&mut self, delta: isize, visible_rows: usize) {
+        self.preview_scroll = self.preview_scroll.saturating_add_signed(delta).min(
+            self.preview
+                .rows()
+                .len()
+                .saturating_sub(visible_rows.max(1)),
+        );
+    }
+
+    pub fn follow_cursor(&mut self, rows: usize, cols: usize) {
+        if let Some(doc) = &self.preview.doc {
+            let (row, col) = doc.cursor();
+            self.preview_scroll = self
+                .preview_scroll
+                .clamp(row.saturating_sub(rows.saturating_sub(1)), row);
+            self.preview_left = self
+                .preview_left
+                .clamp(col.saturating_sub(cols.saturating_sub(1)), col);
         }
     }
 
@@ -249,6 +308,7 @@ impl FileNav {
 
     pub fn set_directory(&mut self, directory: PathBuf) -> io::Result<()> {
         self.remember_selection();
+        self.close_preview();
         self.directory = std::path::absolute(directory)?;
         self.query = None;
         self.expanded.clear();
@@ -273,7 +333,6 @@ impl FileNav {
                 .position(|entry| Some(entry.path.as_path()) == parent)
             {
                 self.selection = index;
-                self.update_preview();
                 return;
             }
         }
@@ -344,7 +403,6 @@ impl FileNav {
                 .and_then(|path| scan.entries.iter().position(|entry| entry.path == path))
                 .unwrap_or_else(|| self.selection.min(scan.entries.len().saturating_sub(1)));
             self.scan = scan;
-            self.update_preview();
             if complete {
                 self.restore_selection = None;
                 self.scan_pending = false;
@@ -353,6 +411,7 @@ impl FileNav {
         }
         if let Some((path, preview)) = self.previews.as_mut().and_then(Worker::take)
             && self.preview_path.as_ref() == Some(&path)
+            && self.preview_pending
         {
             self.preview = preview;
             self.preview_pending = false;
@@ -371,28 +430,10 @@ impl FileNav {
         }
     }
 
-    fn update_preview(&mut self) {
-        let path = self
-            .selected()
-            .filter(|entry| !entry.is_dir && self.focus == FileFocus::Preview)
-            .map(|entry| entry.path.clone());
-        if self.preview_path == path {
-            return;
-        }
-        self.preview = Preview::default();
-        self.preview_scroll = 0;
-        self.preview_pending = path.is_some();
-        if let Some(path) = &path {
-            self.previews.as_ref().unwrap().submit(path.clone());
-        }
-        self.preview_path = path;
-    }
-
     fn request_scan(&mut self) {
         self.scan = Scan::default();
         self.selection = 0;
         self.focus = FileFocus::List;
-        self.update_preview();
         self.scan_pending = true;
         let request = match &self.query {
             Some(query) => ScanRequest::Search(self.directory.clone(), query.text.clone()),
@@ -422,7 +463,7 @@ fn read_preview(path: &Path) -> io::Result<Preview> {
     file.by_ref()
         .take(PREVIEW_BYTE_LIMIT as u64 + 1)
         .read_to_end(&mut bytes)?;
-    let mut truncated = bytes.len() > PREVIEW_BYTE_LIMIT;
+    let truncated = bytes.len() > PREVIEW_BYTE_LIMIT;
     bytes.truncate(PREVIEW_BYTE_LIMIT);
     let text = match std::str::from_utf8(&bytes) {
         Ok(text) => Some(text),
@@ -437,17 +478,22 @@ fn read_preview(path: &Path) -> io::Result<Preview> {
             "Binary or non-UTF-8 file; preview unavailable",
         ));
     };
-    let mut source = text.split_terminator('\n');
-    let lines = source
-        .by_ref()
+    if !truncated && text.split('\n').count() <= PREVIEW_LINE_LIMIT {
+        return Ok(Preview {
+            doc: Some(crate::editor::Document::new(text)),
+            ..Preview::default()
+        });
+    }
+    let lines = text
+        .split_terminator('\n')
         .take(PREVIEW_LINE_LIMIT)
         .map(|line| escape_controls(line.strip_suffix('\r').unwrap_or(line)))
         .collect();
-    truncated |= source.next().is_some();
     Ok(Preview {
         lines,
-        truncated,
+        truncated: true,
         error: None,
+        doc: None,
     })
 }
 
@@ -745,7 +791,7 @@ pub(crate) mod tests {
         let path = fixture.file("preview");
         fs::write(&path, "\t你好\u{85}\x1b[31m\r\nline\n").unwrap();
         let preview = read_preview(&path).unwrap();
-        assert_eq!(preview.lines, ["    你好\\u{85}\\u{1b}[31m", "line"]);
+        assert_eq!(preview.rows(), ["\t你好\u{85}\x1b[31m\r", "line", ""]);
         assert!(!preview.truncated);
         let many_lines = "line\n".repeat(PREVIEW_LINE_LIMIT + 1);
         fs::write(&path, many_lines).unwrap();
@@ -774,6 +820,7 @@ pub(crate) mod tests {
         finish(&mut nav);
         assert_eq!(nav.preview.lines, ["Special file; preview unavailable"]);
         nav.move_selection(1);
+        nav.focus_preview().unwrap();
         finish(&mut nav);
         assert_eq!(
             nav.preview.lines,
@@ -782,7 +829,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn changing_search_while_preview_loads_never_publishes_the_old_file() {
+    fn searching_keeps_the_open_file_until_another_is_opened() {
         let fixture = Fixture::new();
         let old = fixture.file("a-old");
         fs::write(&old, "old\n".repeat(PREVIEW_LINE_LIMIT)).unwrap();
@@ -797,9 +844,10 @@ pub(crate) mod tests {
         finish(&mut nav);
         assert_eq!(nav.selected().unwrap().path, wanted);
         assert_eq!(nav.focus(), FileFocus::List);
-        assert_eq!(nav.preview.lines.len(), 0);
+        assert_eq!(nav.preview_path.as_ref(), Some(&old));
+        assert_eq!(nav.preview.lines.len(), PREVIEW_LINE_LIMIT);
         nav.focus_preview().unwrap();
         finish(&mut nav);
-        assert_eq!(nav.preview.lines, ["new contents"]);
+        assert_eq!(nav.preview.rows(), ["new contents", ""]);
     }
 }

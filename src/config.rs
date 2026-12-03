@@ -20,8 +20,9 @@ pub struct Config {
     pub tab_bar_opacity: f32,
     pub tab_style: TabStyle,
     pub history_limit_bytes: u64,
-    pub base_url: String,
-    pub model: String,
+    pub agent_base_url: String,
+    pub agent_model: String,
+    pub agent_profile: String,
 }
 
 impl Default for Config {
@@ -35,8 +36,9 @@ impl Default for Config {
             tab_bar_opacity: 0.7,
             tab_style: TabStyle::Angled,
             history_limit_bytes: 1 << 30,
-            base_url: String::new(),
-            model: String::new(),
+            agent_base_url: String::new(),
+            agent_model: String::new(),
+            agent_profile: String::new(),
         }
     }
 }
@@ -122,8 +124,14 @@ impl Config {
         };
         match key {
             "font_family" => self.font_family = string()?.to_owned().into(),
-            "base_url" => self.base_url = string()?.to_owned(),
-            "model" => self.model = string()?.to_owned(),
+            "agent_base_url" => self.agent_base_url = string()?.to_owned(),
+            "agent_model" => self.agent_model = string()?.to_owned(),
+            "agent_profile" => self.agent_profile = string()?.to_owned(),
+            // Old Messages endpoints are not Responses endpoints. Existing terminal configs
+            // still load, but no credential or request is ever sent to a legacy endpoint.
+            "base_url" | "model" => {
+                string()?;
+            }
             "font_size_px" => self.font_size_px = number(key, value)?,
             "background_opacity" => self.background_opacity = number(key, value)?,
             "tab_bar_opacity" => self.tab_bar_opacity = number(key, value)?,
@@ -173,13 +181,19 @@ mod tests {
         let example = Config::parse(include_str!("../nextty.example.toml")).unwrap();
         assert_eq!(example, Config::default());
         let config = Config::parse(
-            "font_family = 'mono space' # font\r\nforeground = \"#abcdef\" # color\n\n# comment\nbase_url = \"https://example.test/#fragment\"\nfont_size_px = 20\nhistory_limit_bytes = 1_000\n",
+            "font_family = 'mono space' # font\r\nforeground = \"#abcdef\" # color\n\n# comment\nagent_base_url = \"https://example.test/#fragment\"\nfont_size_px = 20\nhistory_limit_bytes = 1_000\n",
         )
         .unwrap();
         assert_eq!(config.font_family, "mono space");
         assert_eq!(config.foreground, 0xabcdef);
         assert_eq!(config.background, Config::default().background);
-        assert_eq!(config.base_url, "https://example.test/#fragment");
+        assert_eq!(config.agent_base_url, "https://example.test/#fragment");
+        assert!(
+            Config::parse("base_url = 'https://legacy.example'\nmodel = 'old'")
+                .unwrap()
+                .agent_base_url
+                .is_empty()
+        );
         assert_eq!(config.font_size_px, 20.);
         assert_eq!(config.history_limit_bytes, 1000);
     }

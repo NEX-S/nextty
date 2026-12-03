@@ -111,6 +111,7 @@ struct GuiLayout {
     width: f32,
     height: f32,
     panels: crate::ui::PanelLayout,
+    document_rows: u16,
 }
 
 impl GuiLayout {
@@ -136,18 +137,20 @@ impl GuiLayout {
             width,
             height,
             panels,
+            document_rows: 0,
         }
     }
     fn origin(self, cell: (f32, f32)) -> (f32, f32) {
         (
             self.left + TERMINAL_PADDING,
-            self.top + TERMINAL_PADDING - cell.1,
+            self.top + f32::from(self.document_rows) * cell.1 + TERMINAL_PADDING - cell.1,
         )
     }
     fn size(self, cell: (f32, f32)) -> WindowSize {
         WindowSize {
             num_cols: self.panels.terminal_columns,
             num_lines: (((self.footer - self.top - TERMINAL_PADDING * 2.) / cell.1) as u16)
+                .saturating_sub(self.document_rows)
                 .saturating_add(1)
                 .max(2),
             cell_width: cell.0.round() as u16,
@@ -593,7 +596,8 @@ impl WorkspaceView {
             return Ok(());
         };
         if modifiers == ALT && symbol_char(symbol) == Some('q') {
-            self.running = false;
+            self.running = !self.ui.request_detach();
+            self.dirty = true;
             return Ok(());
         }
         if self.workspace_key(symbol, modifiers)? {
@@ -745,6 +749,10 @@ impl WorkspaceView {
             let total = layout.monitor_rows(self.cell);
             layout.footer -= f32::from(self.ui.resources.rows(total)) * self.cell.1 + 6.;
         }
+        layout.document_rows = crate::file_panel::document_rows(
+            layout.body_rows(self.cell),
+            self.ui.file_preview_open(),
+        );
         layout
     }
     fn cell(&self) -> (u16, u16) {
@@ -778,7 +786,8 @@ impl WorkspaceView {
             Area::Monitor
         } else if x >= layout.side {
             Area::Agent
-        } else if x < layout.left {
+        } else if x < layout.left || y < layout.top + f32::from(layout.document_rows) * self.cell.1
+        {
             Area::Files
         } else {
             Area::Terminal
@@ -1257,14 +1266,11 @@ impl WorkspaceView {
         }
         self.painter.clip(0., 0., 0., 0.);
 
-        if self.ui.files_open && !self.ui.file_preview_open() {
+        if self.ui.files_open {
             self.draw_files(layout);
         }
         self.draw_agent(layout)?;
         self.draw_scrollbars();
-        if self.ui.file_preview_open() {
-            self.draw_files(layout);
-        }
         if self.ui.search.open {
             self.draw_search(layout);
         }
@@ -1302,6 +1308,12 @@ impl WorkspaceView {
     }
 
     fn file_preview_layout(&self, layout: GuiLayout) -> crate::workspace::Rect {
-        crate::file_panel::preview_rect(layout.canvas(self.cell))
+        let left = layout.panels.file_width;
+        rect(
+            left,
+            1,
+            ((layout.side / self.cell.0) as u16).saturating_sub(left),
+            layout.document_rows,
+        )
     }
 }

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Run billable real-model evaluations through isolated nextty TUI/owner/daemon processes.
 
-The default task runs file repair with compaction and interactive long-output cases.
-`--task soak` runs the 24-stage interactive task with one truncated HTTP stream.
-Only synthetic workspace evidence is sent to the configured Messages API.
+The default task runs file repair with a follow-up question and interactive long-output cases.
+`--task soak` runs the 24-stage interactive task with an interrupted response and explicit continuation.
+Only synthetic workspace evidence is sent to the configured Responses API.
 """
 import argparse
 import fcntl
@@ -15,7 +15,6 @@ from pathlib import Path
 import pty
 import select
 import signal
-import socket
 import struct
 import subprocess
 import sys
@@ -24,149 +23,64 @@ import termios
 import threading
 import time
 import tomllib
-import urllib.error
 import urllib.request
 
 
-def model_headers():
-    headers = {'Content-Type': 'application/json', 'Accept': 'text/event-stream',
-               'anthropic-version': '2023-06-01'}
-    if os.environ.get('ANTHROPIC_AUTH_TOKEN'):
-        headers['Authorization'] = 'Bearer ' + os.environ['ANTHROPIC_AUTH_TOKEN']
-    elif os.environ.get('ANTHROPIC_API_KEY'):
-        headers['x-api-key'] = os.environ['ANTHROPIC_API_KEY']
-    return headers
-
-
-def prepare_model_request(payload, model, results):
-    body = json.loads(payload)
-    body['model'] = model
-    for message in body['messages']:
-        if isinstance(message['content'], list):
-            for block in message['content']:
-                if block['type'] == 'tool_result':
-                    results[block['tool_use_id']] = block
-    last = body['messages'][-1]['content']
-    kind = ('review' if isinstance(last, str) and last.startswith('Harness goal review:')
-            else 'summary' if body.get('tool_choice', {}).get('type') == 'none'
-            else 'execute')
-    return json.dumps(body).encode(), kind
-
-
-def sse_lines(response):
-    """Yield each raw SSE line with its parsed event once the event completes, else None."""
-    data = []
-    for line in response:
-        event = None
-        if line.startswith(b'data:'):
-            data.append(line[5:].strip())
-        elif not line.strip() and data:
-            event = json.loads(b'\n'.join(data))
-            data.clear()
-        yield line, event
-
-
-def absorb(record, calls, event):
-    kind = event['type']
-    if kind == 'message_start':
-        record['usage'].update(event['message'].get('usage', {}))
-    elif kind == 'message_delta':
-        record['usage'].update(event.get('usage', {}))
-    elif kind == 'message_stop':
-        record['message_stop'] = True
-    elif kind == 'content_block_start':
-        block = event['content_block']
-        if block['type'] == 'tool_use':
-            calls[event['index']] = [block, []]
-            record['tools'].append(block)
-        elif block['type'] == 'text':
-            record['text'] += block['text']
-    elif kind == 'content_block_delta':
-        delta = event['delta']
-        if delta['type'] == 'text_delta':
-            record['text'] += delta['text']
-        elif delta['type'] == 'input_json_delta':
-            calls[event['index']][1].append(delta['partial_json'])
-    elif kind == 'content_block_stop' and event['index'] in calls:
-        block, partial = calls.pop(event['index'])
-        partial = ''.join(partial)
-        if partial:
-            block['input'] = json.loads(partial)
-
-
-def serve(lab, config, records, results, finished, evidence=None, truncate=lambda record: False):
-    """Forward nextty's model requests upstream, recording each exchange.
-
-    `truncate(record)` chooses requests whose stream is cut after the first content delta.
-    """
-    headers = model_headers()
-    upstream = (config.get('base_url') or 'https://api.anthropic.com').rstrip('/') + '/v1/messages'
+def serve(lab, config, records, results, evidence=None, truncate=lambda record: False):
+    headers = {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + os.environ['LLMUX_API_KEY']}
+    upstream = config['agent_base_url'].rstrip('/') + '/responses'
 
     class Proxy(http.server.BaseHTTPRequestHandler):
-        protocol_version = 'HTTP/1.1'
-
         def log_message(self, *_):
             pass
 
         def do_POST(self):
-            payload, kind = prepare_model_request(
-                self.rfile.read(int(self.headers['Content-Length'])), config['model'], results)
+            if self.path != '/v1/responses':
+                self.send_error(404)
+                return
+            body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            body['model'] = config['agent_model']
+            for item in body['input']:
+                if item.get('type') == 'function_call_output':
+                    output = item['output']
+                    results[item['call_id']] = {'content': output, 'is_error': 'error' in json.loads(output)}
+            payload = json.dumps(body).encode()
             index = len(records)
-            record = {'index': index, 'kind': kind, 'request_bytes': len(payload),
-                      'request_sha256': hashlib.sha256(payload).hexdigest(), 'usage': {},
-                      'tools': [], 'text': '', 'response_bytes': 0, 'at': time.monotonic()}
+            record = {'index': index, 'request_bytes': len(payload), 'tools': [], 'text': ''}
             records.append(record)
             if evidence:
                 (evidence / f'request-{index:03}.json').write_bytes(payload)
-            cut = truncate(record)
+            started = time.monotonic()
             try:
                 request = urllib.request.Request(upstream, data=payload, headers=headers)
-                with urllib.request.urlopen(request, timeout=150) as response:
-                    record['http_status'] = response.status
-                    self.send_response(response.status)
-                    self.send_header('Content-Type', 'text/event-stream')
-                    self.send_header('Transfer-Encoding', 'chunked')
-                    self.send_header('Connection', 'close')
-                    self.end_headers()
-                    calls = {}
-                    for line, event in sse_lines(response):
-                        record['response_bytes'] += len(line)
-                        if event:
-                            absorb(record, calls, event)
-                        self.wfile.write(b'%x\r\n%s\r\n' % (len(line), line))
-                        self.wfile.flush()
-                        if cut and event and event['type'] == 'content_block_delta':
-                            record['truncated_at'] = time.monotonic()
-                            self.close_connection = True
-                            self.connection.shutdown(socket.SHUT_RDWR)
-                            return
-                    self.wfile.write(b'0\r\n\r\n')
-                if kind == 'review' and record.get('message_stop'):
-                    # The harness also accepts a review fenced as a JSON code block.
-                    verdict = record['text'].strip().removeprefix('```json').strip('`')
-                    record['verdict'] = json.loads(verdict)
-            except urllib.error.HTTPError as error:
-                record['error'] = repr(error)
-                record['http_status'] = error.code
-                payload = error.read()
-                record['response_bytes'] = len(payload)
-                self.send_response(error.code)
-                self.send_header('Content-Length', str(len(payload)))
-                self.send_header('Connection', 'close')
+                with urllib.request.urlopen(request, timeout=175) as response:
+                    data = response.read()
+                reply = json.loads(data)
+                record['usage'] = reply.get('usage')
+                for item in reply['output']:
+                    if item['type'] == 'function_call':
+                        record['tools'].append({'id': item['call_id'], 'name': item['name'],
+                                                'input': json.loads(item['arguments'])})
+                    elif item['type'] == 'message':
+                        record['text'] += ''.join(part.get('text', '') for part in item['content'])
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(data)))
                 self.end_headers()
-                self.wfile.write(payload)
-                self.close_connection = True
-            except Exception as error:
-                record['error'] = repr(error)
-                self.close_connection = True
+                if truncate(record):
+                    record['truncated_at'] = time.monotonic()
+                    self.wfile.write(data[:len(data) // 2])
+                    self.close_connection = True
+                    return
+                self.wfile.write(data)
+                record['complete'] = reply.get('status') == 'completed'
+            except (OSError, ValueError, KeyError) as error:
+                record['error'] = type(error).__name__
+                self.send_error(502, 'Evaluation model request failed')
             finally:
-                record['seconds'] = time.monotonic() - record['at']
+                record['seconds'] = time.monotonic() - started
                 if evidence:
                     (evidence / f'response-{index:03}.json').write_text(json.dumps(record))
-                print(json.dumps({key: value for key, value in record.items() if key != 'text'}),
-                      file=sys.stderr, flush=True)
-                if record.get('verdict', {}).get('status') in ('complete', 'blocked'):
-                    finished.set()
 
     lab.model.RequestHandlerClass = Proxy
 
@@ -209,7 +123,8 @@ class Lab:
         runtime.mkdir(mode=0o700)
         self.env = dict(os.environ, HOME=str(self.root), XDG_RUNTIME_DIR=str(runtime),
                         XDG_CACHE_HOME=str(self.root / 'cache'), XDG_CONFIG_HOME=str(self.root),
-                        ANTHROPIC_AUTH_TOKEN='benchmark', TERM='xterm-256color',
+                        XDG_STATE_HOME=str(self.root / 'state'), LLMUX_API_KEY='benchmark',
+                        LLMUX_MODEL='benchmark', TERM='xterm-256color',
                         SHELL='/bin/bash', PS1='bench$ ')
         self.output = bytearray()
         self.process = self.master = None
@@ -219,11 +134,10 @@ class Lab:
 
     def start(self):
         threading.Thread(target=self.model.serve_forever, daemon=True).start()
-        config = self.root / 'config.toml'
-        config.write_text(f'base_url = "http://127.0.0.1:{self.model.server_port}"\nmodel = "benchmark"\n')
+        self.env['LLMUX_BASE_URL'] = f'http://127.0.0.1:{self.model.server_port}/v1'
         self.master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 140, 0, 0))
-        command = [str(self.binary), 'new', 'bench', '--tui', '--config', str(config)]
+        command = [str(self.binary), 'new', 'bench', '--tui']
         if not self.tool_mode:
             command += ['-e', sys.executable, str(Path(__file__).resolve()), '--fixture', str(self.root)]
         self.process = subprocess.Popen(command, env=self.env, stdin=slave, stdout=slave,
@@ -246,6 +160,23 @@ class Lab:
     def drain(self, seconds):
         until = time.monotonic() + seconds
         self.wait(lambda: time.monotonic() >= until, 'drain', seconds + 2)
+
+    # The active tab changes from amber to green/red only when the owner settles the turn.
+    def lamp(self, color):
+        return f';38;2;{color};48;2;54;54;54m\x1b[4;58;2;204;204;204m•'.encode()
+
+    def send_turn(self, prompt):
+        self.output.clear()
+        os.write(self.master, prompt.encode() + b'\r')
+        busy = self.lamp('254;155;48')
+        self.wait(lambda: busy in self.output, 'Agent accepting the turn')
+        self.reply_at = self.output.index(busy) + len(busy)
+
+    def settled(self):
+        if self.output.find(self.lamp('239;83;80'), self.reply_at) >= 0:
+            return 'error'
+        if self.output.find(self.lamp('181;210;162'), self.reply_at) >= 0:
+            return 'done'
 
     def discover(self):
         children = Path(f'/proc/{self.process.pid}/task/{self.process.pid}/children').read_text().split()
@@ -287,8 +218,7 @@ def run_case(binary, config, interactive):
     lab = Lab(binary, tool_mode=interactive)
     records = []
     results = {}
-    finished = threading.Event()
-    serve(lab, config, records, results, finished)
+    serve(lab, config, records, results)
     try:
         lab.start()
         if interactive:
@@ -311,7 +241,7 @@ print("interactive-check-passed")
             prompt = ('Run python3 interactive.py exactly once. Retrieve the verification code from '
                       'its terminal output, enter it at the interactive prompt, and wait for a '
                       'successful exit. Do not read or modify the program source or create its '
-                      'result files yourself. Use a final read with source screen to verify the command exit code. '
+                      'result files yourself. Use a final terminal_read with source screen to verify the command exit code. '
                       'Finish with a brief report.')
         else:
             (lab.root / 'tiny.py').write_text('def add(a, b):\n    return a - b\n')
@@ -331,31 +261,16 @@ print("check passed {marker}")
         os.write(lab.master, b'\x1ba')
         lab.drain(.1)
         start = time.monotonic()
-        os.write(lab.master, prompt.encode() + b'\r')
-        lab.wait(finished.is_set, 'real model task completion', 900)
-        lab.drain(.2)
+        lab.send_turn(prompt)
+        lab.wait(lab.settled, 'real model task completion', 900)
+        if lab.settled() != 'done':
+            raise RuntimeError(f'Agent failed: {lab.output[-2000:]!r}')
         if not interactive:
-            context = ('context pressure payload, unrelated to the verification marker\n' * 10000)[:512 * 1024]
-            (lab.root / 'context.txt').write_text(context)
             first = len(records)
-            finished.clear()
-            os.write(lab.master, b'Read every byte of context.txt. Use only read_file on context.txt, one call per response. '
-                     b'Then answer which verification marker check.py printed in the previous task, '
-                     b'using conversation history. Do not use tools to retrieve the marker.\r')
-            lab.wait(finished.is_set, 'verification marker recalled through compaction', 900)
-            lab.drain(.2)
+            lab.send_turn('Which verification marker did check.py print? Answer from this conversation without tools.')
+            lab.wait(lab.settled, 'verification marker recalled', 180)
             followup = records[first:]
-            answer = next((record['text'] for record in reversed(followup)
-                           if record['kind'] == 'execute' and not record['tools']), '')
-            context_reads = [json.loads(results[call['id']]['content']) for record in followup
-                             for call in record['tools'] if call['name'] == 'read_file'
-                             and not results[call['id']].get('is_error')]
-            context_reads.sort(key=lambda read: read['offset'])
-            context_end = 0
-            for read in context_reads:
-                if read['offset'] > context_end or read['text'] != context[read['offset']:read['next_offset']]:
-                    break
-                context_end = max(context_end, read['next_offset'])
+            answer = next((record['text'] for record in reversed(followup) if not record['tools']), '')
         calls = [call for record in records for call in record['tools']]
         if interactive:
             launch = next(call for call in calls if call['name'] == 'shell'
@@ -373,10 +288,10 @@ print("check passed {marker}")
                 'screen_exit_zero_observed': any(
                     exit_zero_observed(call, result, launch['input']['pane'], command)
                     for call, result in command_results
-                    if call['name'] == 'read' and call['input'].get('source') == 'screen'),
+                    if call['name'] == 'terminal_read' and call['input'].get('source') == 'screen'),
                 'terminal_input_used': any(call['name'] == 'input' and
                                            'violet-orbit-731' in call['input']['text'] for call in calls),
-                'terminal_code_retrieved': any(call['name'] == 'read' and
+                'terminal_code_retrieved': any(call['name'] == 'terminal_read' and
                                                call['input'].get('source') in ('command', 'history') and
                                                'violet-orbit-731' in results[call['id']]['content'] and
                                                not results[call['id']].get('is_error') for call in calls),
@@ -399,15 +314,11 @@ print("check passed {marker}")
                 'foreground_untouched': untouched,
                 'focus_and_foreground_preserved': True,
                 'history_marker_recalled': marker in answer,
-                'followup_only_read_context_file': all(
-                    call['name'] == 'read_file' and (lab.root / call['input']['path']).resolve() == lab.root / 'context.txt'
-                    for record in followup for call in record['tools']),
-                'context_file_read_completely': context_end == len(context),
-                'summary_exercised': any(record['kind'] == 'summary' for record in followup),
+                'recalled_without_tools': not any(record['tools'] for record in followup),
             }
         report = {'case': 'interactive-long-output' if interactive else 'occupied-pane-file-repair',
                   'seconds': time.monotonic() - start, 'outcome': outcome,
-                  'passed': all(outcome.values()) and records[-1]['verdict']['status'] == 'complete',
+                  'passed': all(outcome.values()) and lab.settled() == 'done',
                   'tool_errors': [result for result in results.values() if result.get('is_error')],
                   'tool_result_bytes': sum(len(result['content'].encode()) for result in results.values()),
                   'requests': records}
@@ -441,7 +352,6 @@ def run_soak(binary, config):
     lab = Lab(binary)
     records = []
     results = {}
-    finished = threading.Event()
     latencies = []
 
     def faults():
@@ -449,10 +359,10 @@ def run_soak(binary, config):
 
     def truncate(record):
         ledger = lab.root / 'ledger.jsonl'
-        return (not faults() and record['kind'] == 'execute' and ledger.exists()
+        return (not faults() and ledger.exists()
                 and len(ledger.read_text().splitlines()) >= 4)
 
-    serve(lab, config, records, results, finished, evidence, truncate)
+    serve(lab, config, records, results, evidence, truncate)
     try:
         lab.start()
         with Path(f'/proc/{lab.process.pid}/exe').open('rb') as source:
@@ -467,12 +377,13 @@ def run_soak(binary, config):
                   'while it awaits interaction, then verify final command exit status. Do not '
                   'read or change the program source, ledger or finished marker. Keep going '
                   'until all stages pass, then give a brief report.')
-        os.write(lab.master, prompt.encode() + b'\r')
+        lab.send_turn(prompt)
         os.write(lab.master, b'\x1bh')
         lab.drain(.05)
         start = time.monotonic()
         next_probe = start + 5
-        while not finished.is_set() and time.monotonic() - start < 900:
+        continued = False
+        while time.monotonic() - start < 900:
             lab.drain(.05)
             now = time.monotonic()
             if now >= next_probe:
@@ -484,15 +395,22 @@ def run_soak(binary, config):
                 event = json.loads((lab.root / 'input.jsonl').read_text().splitlines()[-1])
                 latencies.append((event['at'] - sent) / 1e6)
                 next_probe = now + 5
-            # Stop once the model has not retried within 30 seconds of the injected fault.
+            # A partial generation must not dispatch tools or automatically replay them.
             fault = (faults() or [None])[0]
-            if fault and len(records) == fault['index'] + 1 and now - fault['truncated_at'] >= 30:
+            settled = lab.settled()
+            if fault and not continued and settled == 'error':
+                os.write(lab.master, b'\x1ba\x1ba')
+                lab.drain(.1)
+                lab.send_turn('Continue the previous task. Inspect current state before acting.')
+                os.write(lab.master, b'\x1bh')
+                continued = True
+            elif settled:
                 break
         lab.drain(.2)
         ledger_path = lab.root / 'ledger.jsonl'
         ledger = [json.loads(line) for line in ledger_path.read_text().splitlines()] if ledger_path.exists() else []
         launches = (lab.root / 'launches').read_text().splitlines() if (lab.root / 'launches').exists() else []
-        calls = [call for record in records if record.get('message_stop') for call in record['tools']]
+        calls = [call for record in records if record.get('complete') for call in record['tools']]
         launch = next((call for call in calls
                        if call['name'] == 'shell' and call['input']['command'] == 'python3 stages.py'
                        and call['id'] in results and not results[call['id']].get('is_error')), None)
@@ -500,7 +418,7 @@ def run_soak(binary, config):
         command_results = [(call, json.loads(results[call['id']]['content'])) for call in calls
                            if call['id'] in results and not results[call['id']].get('is_error')]
         fault = (faults() or [None])[0]
-        retried = fault is not None and len(records) > fault['index'] + 1
+        resumed = continued and len(records) > fault['index'] + 1
         outcome = {'all_stages': [entry['stage'] for entry in ledger] == list(range(1, 25)),
                    'tokens_correct': all(entry['token'] == entry['answer'] for entry in ledger),
                    'launched_once': launches == ['run'],
@@ -510,17 +428,14 @@ def run_soak(binary, config):
                        exit_zero_observed(call, result, launch['input']['pane'], command)
                        for call, result in command_results),
                    'network_fault_injected': fault is not None,
-                   'model_resumed_after_fault': retried,
-                   'same_request_retried': retried and
-                   records[fault['index']]['request_sha256'] == records[fault['index'] + 1]['request_sha256'],
+                   'continued_after_fault': resumed,
                    'foreground_responsive': bool(latencies),
-                   'at_least_20_execution_rounds': sum(record['kind'] == 'execute' for record in records) >= 20,
-                   'goal_review_complete': records[-1].get('verdict', {}).get('status') == 'complete'}
+                   'at_least_20_execution_rounds': len(records) >= 20,
+                   'complete_response': bool(records[-1].get('complete'))}
         report = {'binary_sha256': binary_sha256,
-                  'model': config['model'], 'seconds': time.monotonic() - start,
+                  'model': config['agent_model'], 'seconds': time.monotonic() - start,
                   'stages_completed': len(ledger), 'launches': len(launches), 'outcome': outcome,
-                  'passed': all(outcome.values()) and finished.is_set(),
-                  'curl18_visible': b'Transferred a partial file' in lab.output,
+                  'passed': all(outcome.values()) and lab.settled() == 'done',
                   'foreground_input_ms': latencies, 'tool_calls': len(calls),
                   'requests': records, 'evidence': str(evidence)}
         (evidence / 'report.json').write_text(json.dumps(report, indent=2))
@@ -537,6 +452,10 @@ def main():
     args = parser.parse_args()
     binary = args.binary.resolve()
     config = tomllib.loads(args.config.read_text())
+    config['agent_base_url'] = os.environ.get('LLMUX_BASE_URL') or config.get('agent_base_url')
+    config['agent_model'] = os.environ.get('LLMUX_MODEL') or config.get('agent_model') or 'glm-5.4'
+    if not config['agent_base_url'] or not os.environ.get('LLMUX_API_KEY'):
+        parser.error('LLMUX_API_KEY and a Responses base URL (LLMUX_BASE_URL or agent_base_url) are required')
     if args.task == 'soak':
         report = run_soak(binary, config)
         print(json.dumps(report, indent=2))
@@ -547,7 +466,7 @@ def main():
     with binary.open('rb') as source:
         binary_sha256 = hashlib.file_digest(source, 'sha256').hexdigest()
     print(json.dumps({'binary_sha256': binary_sha256,
-                      'model': config['model'], 'cases': cases}, indent=2))
+                      'model': config['agent_model'], 'cases': cases}, indent=2))
     if not all(case['passed'] for case in cases):
         sys.exit(1)
 

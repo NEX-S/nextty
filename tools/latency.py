@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure TUI echo, GUI presentation, and local agent-streaming input latency."""
+"""Measure TUI echo, GUI presentation, and input latency during a local model request."""
 import argparse
 from contextlib import nullcontext
 import errno
@@ -447,8 +447,9 @@ def run_agent(binary):
         runtime.mkdir(mode=0o700)
         env = environment(root)
         env.update(XDG_RUNTIME_DIR=str(runtime), TERM='xterm-256color',
-                   ANTHROPIC_AUTH_TOKEN='benchmark', SHELL='/bin/bash')
-        started, go, done = threading.Event(), threading.Event(), threading.Event()
+                   LLMUX_API_KEY='benchmark', LLMUX_MODEL='benchmark',
+                   XDG_STATE_HOME=str(root / 'state'), SHELL='/bin/bash')
+        started, go = threading.Event(), threading.Event()
         errors = []
 
         class Model(http.server.BaseHTTPRequestHandler):
@@ -457,49 +458,28 @@ def run_agent(binary):
 
             def do_POST(self):
                 try:
-                    body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-                    review = body.get('tool_choice', {}).get('type') == 'none'
-                    if not review:
-                        started.set()
-                        if not go.wait(10):
-                            raise TimeoutError('driver did not start agent stream')
+                    assert self.path == '/v1/responses'
+                    json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                    started.set()
+                    if not go.wait(12):
+                        raise TimeoutError('driver did not finish input probes')
+                    body = json.dumps({'status': 'completed', 'output': [{'type': 'message',
+                        'content': [{'type': 'output_text', 'text': 'latency-probe-finished'}]}]}).encode()
                     self.send_response(200)
-                    self.send_header('Content-Type', 'text/event-stream')
-                    self.send_header('Connection', 'close')
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(body)))
                     self.end_headers()
-
-                    def emit(event):
-                        self.wfile.write(('data: ' + json.dumps(event) + '\n\n').encode())
-                        self.wfile.flush()
-
-                    emit({'type': 'message_start', 'message': {'role': 'assistant', 'content': []}})
-                    if review:
-                        text = json.dumps({'status': 'complete', 'reason': 'Latency measurement finished.'})
-                        emit({'type': 'content_block_start', 'index': 0,
-                              'content_block': {'type': 'text', 'text': text}})
-                    else:
-                        emit({'type': 'content_block_start', 'index': 0,
-                              'content_block': {'type': 'text', 'text': ''}})
-                        start = time.monotonic()
-                        for index in range(200):
-                            emit({'type': 'content_block_delta', 'index': 0,
-                                  'delta': {'type': 'text_delta', 'text': 'incremental agent text.\n'}})
-                            time.sleep(max(0, start + (index + 1) / 50 - time.monotonic()))
-                    emit({'type': 'content_block_stop', 'index': 0})
-                    emit({'type': 'message_delta', 'delta': {'stop_reason': 'end_turn'}})
-                    emit({'type': 'message_stop'})
-                    done.set()
+                    self.wfile.write(body)
                 except Exception as error:
                     errors.append(repr(error))
-                    done.set()
+                    self.send_error(500)
 
         server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Model)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
-        config = root / 'agent.toml'
-        config.write_text(f'base_url = "http://127.0.0.1:{server.server_port}"\nmodel = "benchmark"\n')
+        env['LLMUX_BASE_URL'] = f'http://127.0.0.1:{server.server_port}/v1'
         workspace = f'agent-latency-{os.getpid()}'
-        args = ['new', workspace, '--tui', '--config', str(config), '-e', sys.executable,
+        args = ['new', workspace, '--tui', '-e', sys.executable,
                 str(Path(__file__).resolve()), '--agent-fixture', str(root)]
         terminal = OuterTerminal(binary, args, env, root)
         inputs = None
@@ -509,11 +489,10 @@ def run_agent(binary):
             assert json.loads(inputs.readline())['ready']
             terminal.send(b'\x1ba')
             drain(terminal, .1)
-            terminal.send(b'benchmark streaming\r')
+            terminal.send(b'benchmark model wait\r')
             wait_for(started.is_set, 'local model request', terminal.process)
             terminal.send(b'\x1bh')
             drain(terminal, .05)
-            go.set()
             latency = []
             randomizer = random.Random(0)
             start = time.monotonic()
@@ -531,17 +510,16 @@ def run_agent(binary):
                     terminal.read(.001)
                     return row
 
-                wait_for(received, 'raw input delivered during agent stream', terminal.process)
+                wait_for(received, 'raw input delivered during model request', terminal.process)
                 if row[0]['at'] < sent:
                     raise RuntimeError('a control key reached the PTY fixture')
                 latency.append((row[0]['at'] - sent) / 1e6)
-                if index == 40 and b'incremental agent text.' not in terminal.output:
-                    raise RuntimeError('agent stream did not render while active')
-            wait_for(done.is_set, 'local model stream completion', terminal.process)
+            go.set()
+            terminal.expect(b'latency-probe-finished')
             if errors:
                 raise RuntimeError(errors)
-            report('Local TUI input delivery during agent streaming', latency, 'milliseconds')
-            print('  path: outer PTY → frontend → daemon → child raw read; real owner/daemon and local SSE model; 80 probes')
+            report('Local TUI input delivery during a model request', latency, 'milliseconds')
+            print('  path: outer PTY → frontend → daemon → child raw read; real owner/daemon and local Responses model; 80 probes')
         finally:
             go.set()
             try:
@@ -564,7 +542,7 @@ def main():
     gui = commands.add_parser('gui', help='Wayland key and PTY output to presentation in isolated Mutter')
     gui.add_argument('--session-record', type=Path, required=True,
                      help='JSON env record for the isolated Mutter session')
-    commands.add_parser('agent', help='local input latency while a local SSE agent response streams')
+    commands.add_parser('agent', help='local input latency while a local Responses request is pending')
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     if args.command == 'tui':

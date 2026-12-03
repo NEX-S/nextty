@@ -18,7 +18,7 @@ use crate::workspace::{
 };
 use std::borrow::Cow;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Lines one wheel notch scrolls.
@@ -390,12 +390,18 @@ pub(crate) struct Ui {
     // Where the last frame drew what the pointer can hit.
     tabs: Option<TabBar>,
     file_rects: (Rect, Rect),
+    file_press: Option<(PathBuf, u16, u16)>,
     close_rect: Rect,
 }
 
 impl Ui {
     pub fn panel_state(&self) -> impl PartialEq + use<> {
-        (self.resources.open, self.files_open, self.agent.open)
+        (
+            self.resources.open,
+            self.files_open,
+            self.file_preview_open(),
+            self.agent.open,
+        )
     }
 
     pub fn new() -> io::Result<Self> {
@@ -412,6 +418,7 @@ impl Ui {
             click: None,
             tabs: None,
             file_rects: Default::default(),
+            file_press: None,
             close_rect: Rect::default(),
         })
     }
@@ -449,9 +456,48 @@ impl Ui {
             }
             return Ok(Effect::None);
         }
-        if self.file_preview_open() {
-            self.file_pointer(kind, column, row)?;
+        if self.file_press.is_some()
+            && matches!(kind, PointerKind::Motion | PointerKind::Release(LEFT))
+        {
+            if kind == PointerKind::Release(LEFT) {
+                let (path, x, y) = self.file_press.take().unwrap();
+                if area == Area::Agent && self.agent.open && client.controller() {
+                    if let Some(path) = path.to_str() {
+                        let session = self.agent.active();
+                        let model = &session.model;
+                        let at = model.selection().map_or(model.cursor, |range| range.start);
+                        let space = if model.input[..at].ends_with(|c: char| !c.is_whitespace()) {
+                            " "
+                        } else {
+                            ""
+                        };
+                        let path = if path.contains(|c: char| {
+                            c.is_whitespace() || c.is_control() || matches!(c, '"' | '\\' | '\'')
+                        }) {
+                            serde_json::to_string(path)?
+                        } else {
+                            path.into()
+                        };
+                        if let Err(error) =
+                            self.agent.insert(session.id, &format!("{space}@{path} "))
+                        {
+                            self.message(error);
+                        }
+                        self.focus = Focus::Editor;
+                    } else {
+                        self.message("Agent references require a UTF-8 path");
+                    }
+                } else if area == Area::Files && (x, y) == (column, row) && self.files_open {
+                    let files = self.files.as_mut().unwrap();
+                    if files.selected().is_some_and(|entry| entry.path == path) {
+                        files.focus_preview()?;
+                    }
+                }
+            }
             return Ok(Effect::None);
+        }
+        if matches!(kind, PointerKind::Press(_)) {
+            self.file_press = None;
         }
         match self.capture() {
             Some(Area::Terminal) => return self.pane_pointer(client, pointer),
@@ -726,12 +772,15 @@ impl Ui {
 
     pub fn file_preview_open(&self) -> bool {
         self.files_open
-            && (self.files.as_ref()).is_some_and(|files| files.focus() == FileFocus::Preview)
+            && self
+                .files
+                .as_ref()
+                .is_some_and(|files| files.preview_path.is_some())
     }
 
     /// A popup that takes every key and click until dismissed.
     pub fn modal(&self) -> bool {
-        self.close_prompt.is_some() || self.file_preview_open()
+        self.close_prompt.is_some()
     }
 
     /// The panel that receives typed input, in order of precedence; `None` is the terminal.
@@ -740,7 +789,6 @@ impl Ui {
         let monitor = self.resources.open && self.focus == Focus::Monitor;
         let files = self.browsing_files();
         [
-            (self.file_preview_open(), PasteTarget::Files),
             (self.agent.active().context.preview.is_some(), agent),
             (self.search.open, PasteTarget::Search),
             (monitor, PasteTarget::Monitor),
@@ -753,6 +801,12 @@ impl Ui {
 
     pub fn paste_target(&self) -> Option<PasteTarget> {
         match self.input_target()? {
+            PasteTarget::Files
+                if self.files.as_ref()?.focus() == FileFocus::Preview
+                    && self.files.as_ref()?.preview.doc.is_none() =>
+            {
+                None
+            }
             PasteTarget::Monitor if !self.resources.searching => None,
             PasteTarget::Agent(_) if self.focus != Focus::Editor => None,
             target => Some(target),
@@ -762,8 +816,10 @@ impl Ui {
     pub fn text_target(&self) -> Option<PasteTarget> {
         self.paste_target().filter(|target| {
             *target != PasteTarget::Files
-                || (self.files.as_ref())
-                    .is_some_and(|files| files.is_search() && files.focus() == FileFocus::List)
+                || (self.files.as_ref()).is_some_and(|files| match files.focus() {
+                    FileFocus::List => files.is_search(),
+                    FileFocus::Preview => files.preview.doc.is_some(),
+                })
         })
     }
 
@@ -824,16 +880,38 @@ impl Ui {
 
     fn file_key(&mut self, client: &mut Client, key: &Key<'_>) -> io::Result<KeyResult> {
         if key.paste() {
-            return Ok(if self.file_preview_open() {
+            return Ok(if self.paste_target().is_none() {
                 KeyResult::Handled
             } else {
                 KeyResult::Paste
             });
         }
         // Only the preview scrolls by its height.
-        let rows = usize::from(crate::panel::popup_body(self.file_rects.1).rows);
+        let rows = usize::from(self.file_rects.1.rows.saturating_sub(2));
         let files = self.files.as_mut().unwrap();
         let preview = files.focus() == FileFocus::Preview;
+        if preview
+            && key.symbol != keysym::ESCAPE
+            && let Some(doc) = &mut files.preview.doc
+        {
+            if key.control() && key.letter() == Some('s') {
+                if !client.controller() {
+                    self.message(READ_ONLY);
+                } else if let Err(error) = doc.save(files.preview_path.as_ref().unwrap()) {
+                    self.message(format!("Save failed: {error}"));
+                } else {
+                    self.message("Saved");
+                }
+            } else if !key.control() {
+                if !key.text.is_empty() && !key.text.chars().any(char::is_control) {
+                    doc.insert(key.text);
+                } else {
+                    doc.key(key.symbol, rows);
+                }
+                files.follow_cursor(rows, usize::from(self.file_rects.1.cols.saturating_sub(1)));
+            }
+            return Ok(KeyResult::Handled);
+        }
         let search = files.is_search();
         let typing = search && !preview;
         // Unless a query is being typed, h/j/k/l move like the arrow keys and / starts a query.
@@ -851,7 +929,8 @@ impl Ui {
         match symbol {
             keysym::TAB | keysym::LEFT_TAB if preview => files.focus_list(),
             keysym::TAB | keysym::LEFT_TAB => files.focus_preview()?,
-            keysym::ESCAPE | keysym::BACKSPACE | keysym::LEFT if preview => files.focus_list(),
+            keysym::ESCAPE if preview => files.close_preview(),
+            keysym::BACKSPACE | keysym::LEFT if preview => files.focus_list(),
             keysym::ESCAPE if search => files.stop_search(),
             keysym::ESCAPE => {
                 self.files_open = false;
@@ -871,8 +950,13 @@ impl Ui {
                 }
             }
             keysym::RETURN | keysym::KP_ENTER => {
-                if let Some(entry) = files.selected() {
-                    let data = entry.path.to_string_lossy().into_owned().into_bytes();
+                let path = if preview {
+                    files.preview_path.as_ref()
+                } else {
+                    files.selected().map(|entry| &entry.path)
+                };
+                if let Some(path) = path {
+                    let data = path.to_string_lossy().into_owned().into_bytes();
                     files.focus_list();
                     if let Some(pane) = client.focused() {
                         client.send(Action::Input { pane, data })?;
@@ -896,6 +980,17 @@ impl Ui {
             (Some(_), false) => (),
         }
         Ok(KeyResult::Handled)
+    }
+
+    pub fn request_detach(&mut self) -> bool {
+        if !self.files.as_ref().is_some_and(FileNav::has_unsaved) {
+            return true;
+        }
+        self.close_prompt = Some(ClosePrompt {
+            tab: None,
+            terminate: false,
+        });
+        false
     }
 
     /// Sends a navigation action after dismissing what it would leave stale.
@@ -970,7 +1065,6 @@ impl Ui {
         Ok(true)
     }
 
-    /// The file list and its open preview popup, whose places the pointer and keys then use.
     pub fn file_grids(
         &mut self,
         list: Rect,
@@ -980,38 +1074,61 @@ impl Ui {
     ) -> (Grid, Option<Grid>) {
         self.file_rects = (list, preview);
         let files = self.files.as_mut().unwrap();
-        let open = files.focus() == FileFocus::Preview;
-        let focused = self.focus == Focus::Files && !open;
+        let open = files.preview_path.is_some();
+        let focused = self.focus == Focus::Files && files.focus() == FileFocus::List;
         let grid = crate::file_panel::list(files, list, preedit, focused, config);
         (
             grid,
-            open.then(|| crate::file_panel::preview(files, preview, config)),
+            open.then(|| {
+                crate::file_panel::preview(
+                    files,
+                    preview,
+                    self.focus == Focus::Files && files.focus() == FileFocus::Preview,
+                    config,
+                )
+            }),
         )
     }
 
-    /// A left press or the wheel on the file panel; the open preview popup takes all of them.
     fn file_pointer(&mut self, kind: PointerKind, column: u16, row: u16) -> io::Result<()> {
         let (list, preview) = self.file_rects;
         let files = self.files.as_mut().unwrap();
-        let open = files.focus() == FileFocus::Preview;
+        let document = preview.contains(column, row) && files.preview_path.is_some();
         match kind {
-            PointerKind::Press(LEFT) if open => {
-                if !preview.contains(column, row)
-                    || crate::panel::popup_close(preview).contains(column, row)
-                {
-                    files.focus_list();
+            PointerKind::Press(LEFT) if document => {
+                if row == preview.y && column + 1 == preview.x + preview.cols {
+                    files.close_preview();
+                } else {
+                    files.focus_document();
+                    if row > preview.y
+                        && row + 1 < preview.y + preview.rows
+                        && let Some(doc) = &mut files.preview.doc
+                    {
+                        doc.place(
+                            files.preview_scroll + usize::from(row - preview.y - 1),
+                            files.preview_left + usize::from(column.saturating_sub(preview.x + 1)),
+                        );
+                    }
                 }
             }
             PointerKind::Press(LEFT) => {
+                files.focus_list();
                 let layout = crate::file_panel::Layout::new(list, files);
                 if let Some(index) = layout.entry_at(files, column, row) {
                     files.move_selection(index as isize - files.selection() as isize);
-                    files.focus_preview()?;
+                    if !files.enter_selected() {
+                        self.file_press =
+                            Some((files.selected().unwrap().path.clone(), column, row));
+                    }
                 }
             }
             PointerKind::Wheel(lines) => {
-                let rows = crate::panel::popup_body(preview).rows;
-                files.scroll(-(lines * WHEEL_LINES) as isize, usize::from(rows));
+                let delta = -(lines * WHEEL_LINES) as isize;
+                if document {
+                    files.scroll_preview(delta, usize::from(preview.rows.saturating_sub(2)));
+                } else {
+                    files.move_selection(delta);
+                }
             }
             _ => (),
         }
@@ -1046,7 +1163,7 @@ impl Ui {
         let action = match hit {
             TabHit::Close(id) => {
                 let tab = snapshot.tabs.iter().find(|tab| tab.id == id).unwrap();
-                if !self.request_close_tab(tab) {
+                if !self.request_close_tab(tab, snapshot.tabs.len() == 1) {
                     return Ok(());
                 }
                 Action::CloseTab(id)
@@ -1102,7 +1219,20 @@ impl Ui {
         match target {
             PasteTarget::Search => self.search.edit(client, text)?,
             PasteTarget::Monitor => self.resources.insert_query(text),
-            PasteTarget::Files => self.files.as_mut().unwrap().insert_query(text),
+            PasteTarget::Files => {
+                let files = self.files.as_mut().unwrap();
+                if files.focus() == FileFocus::Preview {
+                    if let Some(doc) = &mut files.preview.doc {
+                        doc.insert(text);
+                        files.follow_cursor(
+                            usize::from(self.file_rects.1.rows.saturating_sub(2)),
+                            usize::from(self.file_rects.1.cols.saturating_sub(1)),
+                        );
+                    }
+                } else {
+                    files.insert_query(text);
+                }
+            }
             PasteTarget::Agent(id) => {
                 if let Err(error) = self.agent.insert(id, text) {
                     self.message(error);
@@ -1182,15 +1312,16 @@ impl Ui {
     }
 
     /// Whether `tab` may close at once; otherwise this asks for confirmation first.
-    pub fn request_close_tab(&mut self, tab: &TabView) -> bool {
-        let busy = matches!(tab.activity, TabActivity::Running | TabActivity::Unknown);
-        if busy {
+    pub fn request_close_tab(&mut self, tab: &TabView, last: bool) -> bool {
+        let confirm = matches!(tab.activity, TabActivity::Running | TabActivity::Unknown)
+            || last && self.files.as_ref().is_some_and(FileNav::has_unsaved);
+        if confirm {
             self.close_prompt = Some(ClosePrompt {
                 tab: Some(tab.id),
                 terminate: false,
             });
         }
-        !busy
+        !confirm
     }
 
     pub fn message(&mut self, message: impl Into<String>) {
@@ -1307,6 +1438,15 @@ impl Ui {
             (0, title.as_str(), config.foreground),
             (2, detail, muted),
             (3, effect.as_str(), muted),
+            (
+                4,
+                if self.files.as_ref().is_some_and(FileNav::has_unsaved) {
+                    "Unsaved file edits are lost when this window closes"
+                } else {
+                    ""
+                },
+                DANGER,
+            ),
             (5, "Tab select   Enter confirm   Esc cancel", muted),
         ] {
             if row < rect.rows.saturating_sub(1) {
@@ -1827,11 +1967,11 @@ pub(crate) mod tests {
                 KeyResult::Handled
             ));
         };
-        assert!(!ui.request_close_tab(&tab));
+        assert!(!ui.request_close_tab(&tab, false));
         press(&mut ui, u32::from('x'), "x");
         press(&mut ui, keysym::RETURN, "");
         assert!(ui.close_prompt.is_none());
-        assert!(!ui.request_close_tab(&tab));
+        assert!(!ui.request_close_tab(&tab, false));
         press(&mut ui, keysym::TAB, "");
         press(&mut ui, keysym::RETURN, "");
         assert!(matches!(

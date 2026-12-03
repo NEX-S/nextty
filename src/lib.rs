@@ -5,6 +5,7 @@ pub mod bridge;
 pub mod config;
 mod context;
 pub mod core;
+mod editor;
 mod file_panel;
 mod files;
 pub mod history;

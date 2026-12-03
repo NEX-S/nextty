@@ -12,16 +12,18 @@ use std::time::{Duration, Instant};
 struct OwnerInit {
     endpoint: ClientEndpoint,
     name: String,
-    base_url: String,
-    model: String,
+    agent_base_url: String,
+    agent_model: String,
+    agent_profile: String,
 }
 
 pub(crate) fn spawn(client: &Client, config: &Config) -> io::Result<()> {
     let init = OwnerInit {
         endpoint: client.endpoint().clone(),
         name: client.snapshot().unwrap().name.clone(),
-        base_url: config.base_url.clone(),
-        model: config.model.clone(),
+        agent_base_url: config.agent_base_url.clone(),
+        agent_model: config.agent_model.clone(),
+        agent_profile: config.agent_profile.clone(),
     };
     // Keep using the running binary even if an upgrade has unlinked it.
     let mut command = Command::new("/proc/self/exe");
@@ -41,8 +43,9 @@ pub fn run() -> io::Result<()> {
     let OwnerInit {
         endpoint,
         name,
-        base_url,
-        model,
+        agent_base_url,
+        agent_model,
+        agent_profile,
     } = postcard::from_bytes(&bytes).map_err(io::Error::other)?;
     let mut client = match endpoint {
         ClientEndpoint::Local(path) => Client::connect(&path)?,
@@ -57,8 +60,9 @@ pub fn run() -> io::Result<()> {
         }
     };
     let config = Config {
-        base_url,
-        model,
+        agent_base_url,
+        agent_model,
+        agent_profile,
         ..Config::default()
     };
     client.send(Action::AgentAttach { name })?;

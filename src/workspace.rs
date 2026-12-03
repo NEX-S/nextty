@@ -439,6 +439,18 @@ pub struct Client {
     ssh: Option<Child>,
 }
 impl Client {
+    #[cfg(feature = "ui-preview")]
+    pub(crate) fn preview(snapshot: Snapshot) -> io::Result<(Self, UnixStream)> {
+        let (socket, keepalive) = UnixStream::pair()?;
+        let mut client = Self::new(
+            Peer::new(socket)?,
+            None,
+            ClientEndpoint::Local(PathBuf::new()),
+        );
+        client.snapshot = Some(snapshot);
+        Ok((client, keepalive))
+    }
+
     fn new(peer: Peer, ssh: Option<Child>, endpoint: ClientEndpoint) -> Self {
         Self {
             peer,

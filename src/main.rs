@@ -24,6 +24,7 @@ fn run() -> Result<()> {
         };
         match arg.as_str() {
             "--agent-owner" => return nextty::agent::owner::run(),
+            "agent" if command.is_none() => return agent_cli(args, directory, config_path),
             "--help" | "-h" => {
                 help();
                 return Ok(());
@@ -149,6 +150,53 @@ fn run() -> Result<()> {
     nextty::tui::run(client, config)
 }
 
+const AGENT_USAGE: &str =
+    "nextty agent [--profile NAME] TASK\nnextty agent resume SESSION [MESSAGE]";
+
+fn agent_cli(
+    args: impl Iterator<Item = String>,
+    directory: Option<PathBuf>,
+    config_path: Option<PathBuf>,
+) -> Result<()> {
+    let mut args = args.peekable();
+    if args.peek().is_some_and(|s| s == "--help" || s == "-h") {
+        println!("{AGENT_USAGE}\n\nModel: LLMUX_BASE_URL, LLMUX_API_KEY, optional LLMUX_MODEL.");
+        return Ok(());
+    }
+    let profile = if args.next_if(|s| s == "--profile").is_some() {
+        Some(
+            args.next()
+                .ok_or_else(|| io::Error::other("--profile requires a name"))?,
+        )
+    } else {
+        None
+    };
+    let resume = if args.next_if(|s| s == "resume").is_some() {
+        Some(
+            args.next()
+                .ok_or_else(|| io::Error::other("resume requires a session ID"))?,
+        )
+    } else {
+        None
+    };
+    let task = args.collect::<Vec<_>>().join(" ");
+    if task.trim().is_empty() && resume.is_none() {
+        return Err(io::Error::other(AGENT_USAGE));
+    }
+    let config = Config::load(config_path)?;
+    let options = nextty_agent_core::Options {
+        root: directory.map_or_else(std::env::current_dir, Ok)?,
+        profile: profile.or_else(|| {
+            (resume.is_none() && !config.agent_profile.is_empty()).then_some(config.agent_profile)
+        }),
+        resume,
+        base_url: (!config.agent_base_url.is_empty()).then_some(config.agent_base_url),
+        model: (!config.agent_model.is_empty()).then_some(config.agent_model),
+        ..Default::default()
+    };
+    nextty_agent_core::cli(options, task).map_err(|e| io::Error::other(format!("{e:#}")))
+}
+
 fn control_reply(client: &mut Client, list: bool) -> Result<()> {
     use nextty::workspace::Response;
     loop {
@@ -193,6 +241,9 @@ fn control_reply(client: &mut Client, list: bool) -> Result<()> {
 }
 fn help() {
     println!("nextty — terminal\n\nUsage: nextty [OPTIONS] [-e COMMAND [ARG...]]");
+    println!(
+        "       nextty agent [--profile NAME] TASK\n       nextty agent resume SESSION [MESSAGE]"
+    );
 
     println!(
         "       nextty new [HOST] [NAME] [OPTIONS]\n       nextty attach [HOST] NAME [OPTIONS]\n       nextty list [HOST]\n       nextty terminate [HOST] NAME\n\nDefaults to the current terminal.\nHOST: [user@]host[:port] or ssh://[user@]host[:port]\nUse [IPv6]:port; SSH aliases work as HOST with NAME or ssh://alias."
@@ -220,7 +271,7 @@ fn help() {
     );
 
     println!(
-        "Alt+f            Files: left tree, l expands/previews, Enter inserts path (local sessions)"
+        "Alt+f            Files: open in center to edit, Ctrl+S saves; drag a file into Agent chat"
     );
     println!("\nCompiled features: gui={}", cfg!(feature = "gui"));
 }

@@ -1,0 +1,71 @@
+pub mod files;
+mod model;
+mod profile;
+mod session;
+mod store;
+mod tools;
+
+use anyhow::{Context, Result, ensure};
+use serde_json::Value;
+use std::{env, path::PathBuf};
+use tokio::sync::{mpsc, oneshot};
+
+pub use session::{Session, Update};
+
+#[derive(Default)]
+pub struct Options {
+    pub root: PathBuf,
+    pub profile: Option<String>,
+    pub resume: Option<String>,
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    pub remote: Option<String>,
+    pub workspace: Option<WorkspaceTools>,
+}
+
+pub struct WorkspaceTools {
+    pub schemas: Vec<Value>,
+    pub calls: mpsc::UnboundedSender<ToolCall>,
+}
+
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub args: Value,
+    pub reply: oneshot::Sender<Result<Value>>,
+}
+
+fn xdg(variable: &str, fallback: &str) -> Result<PathBuf> {
+    Ok(match env::var_os(variable).filter(|v| !v.is_empty()) {
+        Some(value) => PathBuf::from(value),
+        None => PathBuf::from(env::var_os("HOME").context("HOME is not set")?).join(fallback),
+    })
+}
+
+#[tokio::main(worker_threads = 2)]
+pub async fn cli(options: Options, task: String) -> Result<()> {
+    ensure!(
+        !task.trim().is_empty() || options.resume.is_some(),
+        "nextty agent requires a task or resume SESSION"
+    );
+    let (events, mut rx) = mpsc::unbounded_channel();
+    let log = tokio::spawn(async move {
+        while let Some(event) = rx.recv().await {
+            eprintln!("{event}");
+        }
+    });
+    let result = async {
+        let mut session = Session::open(options, events).await?;
+        if !task.is_empty() {
+            session.input(&task).await?;
+        }
+        let answer = tokio::select! {
+            answer = session.drive() => answer?,
+            sig = tokio::signal::ctrl_c() => { sig?; anyhow::bail!("已中断。会话 {} 可恢复。", session.id); }
+        };
+        println!("{answer}");
+        Ok(())
+    }.await;
+    log.await?;
+    result
+}

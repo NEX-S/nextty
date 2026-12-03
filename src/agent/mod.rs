@@ -1,6 +1,6 @@
 pub(crate) mod context;
 pub(crate) mod harness;
-pub(crate) mod http;
+
 pub(crate) mod markdown;
 pub mod owner;
 pub(crate) mod panel;
@@ -35,7 +35,7 @@ pub(crate) struct Agent {
     turn: u64,
     rewind: Option<String>,
     runtime: Option<Harness>,
-    response: Option<usize>,
+
     operation: Option<Operation>,
     observed_input: BTreeMap<u64, u64>,
     observed_activity: BTreeMap<u64, u64>,
@@ -116,18 +116,34 @@ impl Agent {
         };
         let target = terminal_context(client, pane)?;
         let activity = client.terminal_revision(pane)?;
-        if self.runtime.is_none() {
-            self.runtime = Some(Harness::start(config, self.turn)?);
+        let view = pane_view(client, pane)?;
+        let root = view
+            .cwd
+            .as_deref()
+            .filter(|cwd| cwd.is_absolute())
+            .ok_or_else(|| io::Error::other("The selected pane has no known working directory"))?;
+        if self.busy {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Agent is still responding",
+            ));
         }
-        let generation = pane_view(client, pane)?.input_generation;
-        self.turn = self.runtime.as_ref().unwrap().send(prompt, pane, target)?;
+        if self.runtime.is_none() {
+            self.runtime = Some(Harness::start(config, root, client.remote_target())?);
+        }
+        let generation = view.input_generation;
+        self.runtime
+            .as_ref()
+            .unwrap()
+            .send(self.turn + 1, prompt, pane, target, root)?;
+        self.turn += 1;
         self.observed_input.insert(pane, generation);
         self.observed_activity.insert(pane, activity);
         if !basket.is_empty() {
             self.sent_context.insert(self.turn, basket.to_vec());
         }
         self.message("You", std::mem::take(input));
-        self.response = None;
+
         self.busy = true;
         self.trim();
         Ok(())
@@ -142,21 +158,23 @@ impl Agent {
         let runtime = self.runtime.as_ref().ok_or_else(|| {
             io::Error::other("This conversation is no longer available in model context")
         })?;
+        if self.rewind.is_some() {
+            return Err(io::Error::other("Conversation is already rewinding"));
+        }
         runtime.rewind(turn)?;
         self.rewind = Some(message.text.clone());
         self.busy = true;
-        self.response = None;
+
         Ok(())
     }
 
     pub fn close(&mut self, client: &mut Client) -> io::Result<()> {
         let cancel = self.operation.take().and_then(|operation| {
             // Queue known execution facts before abort publishes cancellation and wakes the worker.
-            let _ = operation
-                .request
-                .reply
-                .send(failed(&operation, io::ErrorKind::Interrupted.into()));
-            cancel_action(&operation.stage)
+            let action = cancel_action(&operation.stage);
+            let result = failed(&operation, io::ErrorKind::Interrupted.into());
+            operation.request.respond(result);
+            action
         });
         if let Some(runtime) = &self.runtime {
             runtime.abort();
@@ -172,22 +190,7 @@ impl Agent {
         for event in events {
             self.dirty |= !matches!(event, Event::Request(_));
             match event {
-                Event::ResetText => {
-                    if let Some(index) = self.response.take() {
-                        self.messages.remove(index);
-                        self.revision += 1;
-                    }
-                }
-                Event::Text(text) => {
-                    if let Some(index) = self.response {
-                        self.messages[index].text.push_str(&text);
-                    } else {
-                        self.response = Some(self.messages.len());
-                        self.message("Agent", text);
-                    }
-                }
                 Event::Tool { id, role, text } => {
-                    self.response = None;
                     if let Some(message) = self
                         .messages
                         .iter_mut()
@@ -209,13 +212,12 @@ impl Agent {
                 }
                 Event::Request(request) => self.begin(request, client),
                 Event::Message(role, text) => {
-                    self.response = None;
                     self.message(role, text);
                 }
                 Event::Rewound { turn, error } => {
                     let text = self.rewind.take().unwrap();
                     self.busy = false;
-                    self.response = None;
+
                     if let Some(error) = error {
                         self.message("Error", error);
                     } else {
@@ -229,11 +231,9 @@ impl Agent {
                     self.runtime = None;
                     self.rewind = None;
                     self.busy = false;
-                    self.response = None;
                 }
                 Event::Settled => {
                     self.busy = self.rewind.is_some();
-                    self.response = None;
                 }
             }
             self.trim();
@@ -297,26 +297,14 @@ impl Agent {
     fn trim(&mut self) {
         let mut bytes = self.messages.iter().map(|m| m.text.len()).sum::<usize>();
         while self.messages.len() > 1 && (bytes > TRANSCRIPT_LIMIT || self.messages.len() > 128) {
-            // Keep the active objective and streamed reply during long tool loops.
-            let Some(index) = self
-                .messages
+            let Some(index) = self.messages[..self.messages.len() - 1]
                 .iter()
-                .enumerate()
-                .position(|(index, message)| {
-                    self.response != Some(index)
-                        && !(message.turn == self.turn && message.role == "You")
-                })
+                .position(|m| m.turn != self.turn || m.role != "You")
             else {
                 break;
             };
-            let message = self.messages.remove(index);
+            bytes -= self.messages.remove(index).text.len();
             self.revision += 1;
-            bytes -= message.text.len();
-            if let Some(response) = &mut self.response
-                && *response > index
-            {
-                *response -= 1;
-            }
         }
         if bytes > TRANSCRIPT_LIMIT {
             let index = self
@@ -325,10 +313,7 @@ impl Agent {
                 .position(|m| m.role != "You")
                 .unwrap_or(0);
             let message = &mut self.messages[index];
-            // Leave room for new deltas so trimming does not reset the whole transcript every time.
-            let start = message
-                .text
-                .ceil_char_boundary((bytes - TRANSCRIPT_LIMIT).max(TRANSCRIPT_LIMIT / 8));
+            let start = message.text.ceil_char_boundary(bytes - TRANSCRIPT_LIMIT);
             message.text.drain(..start);
             self.revision += 1;
         }
@@ -1005,63 +990,24 @@ mod tests {
     }
 
     #[test]
-    fn long_tool_loops_keep_the_current_user_message_and_reply() {
+    fn long_tool_loops_keep_the_current_user_message() {
         let mut agent = Agent {
             turn: 2,
             ..Agent::default()
         };
-        agent.messages.push(AgentMessage {
-            turn: 1,
-            role: "You".into(),
-            text: "old".into(),
-            id: None,
-        });
-        agent.messages.push(AgentMessage {
-            turn: 2,
-            role: "You".into(),
-            text: "inspect the debugger".into(),
-            id: None,
-        });
-        agent.messages.push(AgentMessage {
-            turn: 2,
-            role: "Agent".into(),
-            text: "working".into(),
-            id: None,
-        });
-        agent.response = Some(2);
-        for index in 0..160 {
-            agent.messages.push(AgentMessage {
-                turn: 2,
-                role: "read".into(),
-                text: "x".repeat(4096),
-                id: Some(index.to_string()),
-            });
+        agent.message("You", "inspect the debugger".into());
+        for _ in 0..160 {
+            agent.message("Tool · done", "x".repeat(4096));
             agent.trim();
         }
+        agent.message(
+            "Agent",
+            format!("{}verified", "界".repeat(TRANSCRIPT_LIMIT / 3)),
+        );
+        agent.trim();
         assert_eq!(agent.messages[0].text, "inspect the debugger");
-        assert_eq!(agent.messages[agent.response.unwrap()].text, "working");
+        assert!(agent.messages.last().unwrap().text.ends_with("verified"));
         assert!(agent.messages.iter().map(|m| m.text.len()).sum::<usize>() <= TRANSCRIPT_LIMIT);
         assert!(agent.messages.len() <= 128);
-
-        agent.messages[agent.response.unwrap()]
-            .text
-            .push_str(&"🙂中文".repeat(TRANSCRIPT_LIMIT / 10 + 1));
-        agent.trim();
-        assert_eq!(agent.messages[0].text, "inspect the debugger");
-        let response = agent.response.unwrap();
-        assert_eq!(response, 1);
-        let revision = agent.revision;
-        for _ in 0..100 {
-            agent.messages[response].text.push_str("增量🙂");
-            agent.trim();
-        }
-        assert_eq!(agent.revision, revision);
-        agent.messages[response]
-            .text
-            .push_str(&"尾".repeat(TRANSCRIPT_LIMIT / 3));
-        agent.trim();
-        assert!(agent.messages.iter().map(|m| m.text.len()).sum::<usize>() <= TRANSCRIPT_LIMIT);
-        assert_eq!(agent.messages[0].text, "inspect the debugger");
-        assert_eq!(agent.response, Some(response));
     }
 }

@@ -1,6 +1,8 @@
 //! ANSI frontend for an existing workspace; the daemon owns PTYs and VT state.
 
 mod input;
+#[cfg(feature = "ui-preview")]
+pub mod preview;
 
 use crate::config::{Config, TabStyle};
 use crate::core::{Flags, Mode, Point, SelectionRange, Side, WindowSize};
@@ -333,19 +335,20 @@ impl Frontend {
         let panels = crate::ui::PanelLayout::new(available, available, self.ui.files_open);
         let monitor = &self.ui.resources;
         let chrome = monitor.rows(rows.saturating_sub(2)) + if monitor.open { 2 } else { 1 };
+        let body = rows.saturating_sub(chrome).max(2) - 1;
+        let document = crate::file_panel::document_rows(body, self.ui.file_preview_open());
         let view = WindowSize {
             num_cols: panels.terminal_columns,
-            num_lines: rows.saturating_sub(chrome).max(2),
+            num_lines: body + 1 - document,
             ..self.size
         };
-        let body = view.num_lines.saturating_sub(1);
         let canvas = rect(0, 1, columns, rows.saturating_sub(2));
         Layout {
             view,
             left: panels.file_width,
             canvas,
             files: rect(0, 1, panels.file_width, body),
-            preview: crate::file_panel::preview_rect(canvas),
+            preview: rect(panels.file_width, 1, panels.terminal_columns, document),
             agent: rect(columns - agent, 1, agent, body),
         }
     }
@@ -425,7 +428,7 @@ impl Frontend {
     fn draw_resources(&mut self, grid: &mut Grid) {
         use crate::panel::BACKGROUND;
         let (columns, rows) = (self.size.num_cols, self.size.num_lines);
-        let top = self.layout().view.num_lines;
+        let top = self.layout().files.rows + 1;
         let last = rows - 1;
         let focused = self.ui.focus == Focus::Monitor;
         let hover = self.pointer.map(|(column, row)| self.locate(column, row));
@@ -492,7 +495,7 @@ impl Frontend {
     /// cell in that area's grid.
     fn locate(&self, column: u16, row: u16) -> (Area, u16, u16) {
         let layout = self.layout();
-        let (top, last) = (layout.view.num_lines, self.size.num_lines - 1);
+        let (top, last) = (layout.files.rows + 1, self.size.num_lines - 1);
         let area = self.ui.capture().unwrap_or(if row == 0 {
             Area::Tabs
         } else if row == last {
@@ -503,13 +506,17 @@ impl Frontend {
             Area::Monitor
         } else if self.ui.agent.open && column >= layout.agent.x {
             Area::Agent
-        } else if column < layout.left {
+        } else if column < layout.left || layout.preview.contains(column, row) {
             Area::Files
         } else {
             Area::Terminal
         });
         match area {
-            Area::Terminal => (area, column.saturating_sub(layout.left), row),
+            Area::Terminal => (
+                area,
+                column.saturating_sub(layout.left),
+                row.saturating_sub(layout.preview.rows),
+            ),
             Area::Monitor => (area, column, row - top - 1),
             Area::Footer => (area, column, 0),
             _ => (area, column, row),
@@ -591,7 +598,7 @@ impl Frontend {
                 return write!(
                     output,
                     "\x1b[0m\x1b[{shape} q\x1b[{};{column}H\x1b[?25h",
-                    y + 1
+                    y + i32::from(layout.preview.rows) + 1
                 );
             }
         }
@@ -658,7 +665,8 @@ impl Frontend {
         let modal = self.ui.modal();
         if !modal && let Input::Alt(key) = event {
             if key == b'q' {
-                self.running = false;
+                self.running = !self.ui.request_detach();
+                self.dirty = true;
                 return Ok(());
             }
             if self.ui.alt(&mut self.client, char::from(key))? {
@@ -741,7 +749,10 @@ impl Frontend {
         };
         output.write_all(b"\x1b[?2026h")?;
         let Layout {
-            view: size, left, ..
+            view: size,
+            left,
+            preview,
+            ..
         } = self.layout();
         let host_columns = size.num_cols + left;
         let screen = rect(0, 0, self.size.num_cols, self.size.num_lines);
@@ -820,21 +831,26 @@ impl Frontend {
                             .is_some_and(|current| current.id == block)
                 });
                 let painted = (highlight, object);
-                paint_row(&mut frame, screen, pane, row, host_columns, painted, left);
+                paint_row(
+                    &mut frame,
+                    screen,
+                    pane,
+                    row,
+                    host_columns,
+                    painted,
+                    (left, preview.rows),
+                );
             }
         }
         let mut cursor = None;
         if !incremental {
-            draw_separators(&mut frame, snapshot, size, left);
+            draw_separators(&mut frame, snapshot, size, left, preview.rows);
             self.draw_resources(&mut frame);
-            if self.ui.files_open && !self.ui.file_preview_open() {
+            if self.ui.files_open {
                 self.draw_files(&mut frame);
             }
             if self.ui.agent.open {
                 cursor = self.draw_agent(&mut frame)?;
-            }
-            if self.ui.file_preview_open() {
-                self.draw_files(&mut frame);
             }
             if self.ui.search.open {
                 let columns = self.size.num_cols;
@@ -965,13 +981,13 @@ fn paint_row(
     row: usize,
     host_columns: u16,
     (highlight, object): (bool, Option<SelectionRange>),
-    left: u16,
+    (left, top): (u16, u16),
 ) {
     let x = pane.rect.x + left;
     if x >= host_columns {
         return;
     }
-    let y = pane.rect.y + row as u16;
+    let y = top + pane.rect.y + row as u16;
     let physical_columns = usize::from(pane.rect.cols.min(host_columns - x));
     let columns = screen.columns().min(physical_columns);
     let data = screen.row(row);
@@ -1061,15 +1077,15 @@ fn draw_border(frame: &mut Grid, x: u16, y: u16, count: u16, vertical: bool) {
     }
 }
 
-fn draw_separators(frame: &mut Grid, snapshot: &Snapshot, size: WindowSize, left: u16) {
+fn draw_separators(frame: &mut Grid, snapshot: &Snapshot, size: WindowSize, left: u16, top: u16) {
     for PaneView { rect, .. } in &snapshot.panes {
         if rect.x > 0 && rect.x <= size.num_cols {
             let rows = rect.rows.min(size.num_lines.saturating_sub(rect.y));
-            draw_border(frame, rect.x + left - 1, rect.y, rows, true);
+            draw_border(frame, rect.x + left - 1, top + rect.y, rows, true);
         }
         if rect.y > 1 && rect.y <= size.num_lines {
             let columns = rect.cols.min(size.num_cols.saturating_sub(rect.x));
-            draw_border(frame, rect.x + left, rect.y - 1, columns, false);
+            draw_border(frame, rect.x + left, top + rect.y - 1, columns, false);
         }
     }
 }
