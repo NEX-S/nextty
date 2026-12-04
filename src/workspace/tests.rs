@@ -617,10 +617,13 @@ fn agent_owner_restores_state_and_keeps_background_pty_without_control() {
         ..edited_view.clone()
     };
     let first_request = AgentRequest::Abort { session: 1 };
-    let next_request = AgentRequest::Rewind {
+    let next_request = AgentRequest::Send(AgentSend {
         session: 1,
-        turn: 2,
-    };
+        pane,
+        rewind: Some(2),
+        input: "updated".into(),
+        basket: Vec::new(),
+    });
     frontend
         .send(Action::AgentView(draft_view.clone()))
         .unwrap();
@@ -658,6 +661,7 @@ fn agent_owner_restores_state_and_keeps_background_pty_without_control() {
         role: "Agent".into(),
         text: text.into(),
         id: None,
+        tool: None,
     };
     let initial = AgentModelPatch {
         session: 1,

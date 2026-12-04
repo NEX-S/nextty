@@ -453,7 +453,7 @@ def main():
     binary = args.binary.resolve()
     config = tomllib.loads(args.config.read_text())
     config['agent_base_url'] = os.environ.get('LLMUX_BASE_URL') or config.get('agent_base_url')
-    config['agent_model'] = os.environ.get('LLMUX_MODEL') or config.get('agent_model') or 'glm-5.4'
+    config['agent_model'] = os.environ.get('LLMUX_MODEL') or config.get('agent_model') or 'deepseek-flash'
     if not config['agent_base_url'] or not os.environ.get('LLMUX_API_KEY'):
         parser.error('LLMUX_API_KEY and a Responses base URL (LLMUX_BASE_URL or agent_base_url) are required')
     if args.task == 'soak':

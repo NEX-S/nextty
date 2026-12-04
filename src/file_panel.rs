@@ -136,15 +136,26 @@ pub(crate) fn preview(files: &FileNav, rect: Rect, focused: bool, config: &Confi
     let mut grid = Grid::new(rect, config.foreground, background);
     let width = rect.cols.saturating_sub(1);
     grid.text(rect.x, rect.y, rect.cols, "", muted, bar);
+    let warning = if files.preview.doc.as_ref().is_some_and(|d| d.disk_changed) {
+        "Changed on disk"
+    } else {
+        ""
+    };
+    let note = crate::width::text_width(warning) as u16;
+    let title_width = width.saturating_sub(2 + note + u16::from(note != 0));
     grid.text(
         rect.x + 1,
         rect.y,
-        width.saturating_sub(2),
-        &crate::width::fit_middle(&title, width.saturating_sub(2)),
+        title_width,
+        &crate::width::fit_middle(&title, title_width),
         config.foreground,
         bar,
     );
     grid.text(rect.x + width, rect.y, 1, "×", muted, bar);
+    if note != 0 {
+        let cols = note.min(width.saturating_sub(1));
+        grid.text(rect.x + width - cols, rect.y, cols, warning, DANGER, bar);
+    }
     if files.preview.doc.as_ref().is_some_and(|doc| doc.dirty()) {
         grid.text(rect.x, rect.y, 1, "●", ACCENT, bar);
     }
@@ -194,6 +205,226 @@ pub(crate) fn preview(files: &FileNav, rect: Rect, focused: bool, config: &Confi
         grid.text(body.x, y, 15, "View truncated", muted, background);
     }
     grid
+}
+
+pub(crate) struct RecordedDiff {
+    session: u64,
+    path: std::path::PathBuf,
+    edit: Option<(u64, String)>,
+    rows: Vec<DiffLine>,
+    digits: usize,
+    longest: usize,
+    pub top: usize,
+    pub left: usize,
+}
+
+struct DiffLine {
+    number: Option<usize>,
+    mark: u8,
+    text: String,
+}
+
+impl RecordedDiff {
+    pub fn new(
+        session: u64,
+        changes: &[crate::workspace::AgentChange],
+        index: usize,
+        all: bool,
+    ) -> Option<Self> {
+        let change = changes.get(index)?;
+        let mut rows = Vec::new();
+        let mut push = |number, mark, text: &str| {
+            rows.push(DiffLine {
+                number,
+                mark,
+                text: text.to_owned(),
+            })
+        };
+        for (_, entry) in changes.iter().enumerate().filter(|(at, e)| {
+            if all {
+                e.path == change.path
+            } else {
+                *at == index
+            }
+        }) {
+            if all {
+                push(
+                    None,
+                    0,
+                    &format!("Turn {} · +{} -{}", entry.turn, entry.added, entry.removed),
+                );
+            }
+            let mut numbers = None;
+            for line in entry.diff.lines() {
+                if let Some(range) = line.strip_prefix("@@ -") {
+                    numbers = range.split_once(" +").and_then(|(old, new)| {
+                        let start = |s: &str| s.split([',', ' ']).next()?.parse::<usize>().ok();
+                        Some((start(old)?, start(new)?))
+                    });
+                    push(None, 0, line);
+                } else if let Some((old, new)) = &mut numbers
+                    && let Some(text) = line.strip_prefix([' ', '+', '-'])
+                {
+                    let mark = line.as_bytes()[0];
+                    push(Some(if mark == b'-' { *old } else { *new }), mark, text);
+                    *old += usize::from(mark != b'+');
+                    *new += usize::from(mark != b'-');
+                } else if numbers.is_some()
+                    || !(line.starts_with("--- ") || line.starts_with("+++ "))
+                {
+                    push(None, 0, line);
+                }
+            }
+            if entry.truncated {
+                push(None, 0, "[Diff truncated]");
+            }
+            if entry.diff.is_empty() && !entry.truncated {
+                push(None, 0, "No line changes");
+            }
+        }
+        let digits = rows
+            .iter()
+            .filter_map(|row| row.number)
+            .max()
+            .unwrap_or(1)
+            .to_string()
+            .len()
+            .max(2);
+        let longest = rows
+            .iter()
+            .map(|row| crate::editor::line_width(&row.text))
+            .max()
+            .unwrap_or(0);
+        Some(Self {
+            session,
+            path: change.path.clone(),
+            edit: (!all).then(|| (change.turn, change.tool_id.clone())),
+            rows,
+            digits,
+            longest,
+            top: 0,
+            left: 0,
+        })
+    }
+
+    pub fn source(
+        &self,
+        session: u64,
+        changes: &[crate::workspace::AgentChange],
+    ) -> Option<crate::agent::panel::AgentAction> {
+        use crate::agent::panel::AgentAction;
+        if self.session != session {
+            return None;
+        }
+        match &self.edit {
+            Some((turn, tool)) => changes
+                .iter()
+                .position(|c| c.path == self.path && c.turn == *turn && c.tool_id == *tool)
+                .map(AgentAction::EditDiff),
+            None => changes
+                .iter()
+                .position(|c| c.path == self.path)
+                .map(AgentAction::ChangedFile),
+        }
+    }
+
+    pub fn is_edit(&self, session: u64, turn: u64, tool: &str, path: &std::path::Path) -> bool {
+        self.session == session
+            && self.path == path
+            && self
+                .edit
+                .as_ref()
+                .is_some_and(|(t, id)| *t == turn && id == tool)
+    }
+
+    pub fn text_columns(&self, columns: u16) -> u16 {
+        columns.saturating_sub(self.digits as u16 + 4)
+    }
+
+    pub fn grid(&mut self, area: Rect, config: &Config) -> Grid {
+        let (fg, bg) = (config.foreground, config.background);
+        let (green, red) = crate::panel::diff_colors(fg);
+        let muted = mix_color(fg, bg, MIX_MUTED);
+        let bar = mix_color(fg, bg, MIX_POPUP);
+        let mut g = Grid::new(area, fg, bg);
+        if area.rows == 0 || area.cols == 0 {
+            return g;
+        }
+        let width = area.cols.saturating_sub(1);
+        g.text(area.x, area.y, area.cols, "▎", green, bar);
+        let kind = if self.edit.is_some() {
+            "Single write"
+        } else {
+            "Edit history"
+        };
+        let title = format!("{}  ·  {kind}", self.path.display());
+        g.text(
+            area.x + 1,
+            area.y,
+            width.saturating_sub(1),
+            &crate::width::fit_middle(&title, width.saturating_sub(1)),
+            fg,
+            bar,
+        );
+        g.text(area.x + width, area.y, 1, "×", muted, bar);
+        let rows = area.rows.saturating_sub(2) as usize;
+        let cols = self.text_columns(area.cols);
+        let gutter = area.cols - cols;
+        let cols = usize::from(cols);
+        self.top = self.top.min(self.rows.len().saturating_sub(rows));
+        self.left = self.left.min(self.longest.saturating_sub(cols));
+        for (i, row) in self.rows.iter().skip(self.top).take(rows).enumerate() {
+            let y = area.y + 1 + i as u16;
+            let color = match row.mark {
+                b'+' => green,
+                b'-' => red,
+                _ => fg,
+            };
+            let paper = if matches!(row.mark, b'+' | b'-') {
+                mix_color(color, bg, 20)
+            } else {
+                bg
+            };
+            g.text(area.x, y, area.cols, "", fg, paper);
+            if let Some(number) = row.number {
+                g.text(
+                    area.x + 1,
+                    y,
+                    self.digits as u16,
+                    &format!("{number:>width$}", width = self.digits),
+                    muted,
+                    paper,
+                );
+                g.text(
+                    area.x + gutter.saturating_sub(2),
+                    y,
+                    1,
+                    &char::from(row.mark).to_string(),
+                    color,
+                    paper,
+                );
+                g.text(
+                    area.x + gutter,
+                    y,
+                    cols as u16,
+                    &crate::editor::line_view(&row.text, self.left, cols),
+                    fg,
+                    paper,
+                );
+            } else {
+                g.text(area.x + 1, y, width, &row.text, muted, bg);
+            }
+        }
+        g.text(
+            area.x,
+            area.y + area.rows - 1,
+            area.cols,
+            &"─".repeat(area.cols.into()),
+            muted,
+            bg,
+        );
+        g
+    }
 }
 
 #[cfg(test)]

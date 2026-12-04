@@ -94,7 +94,19 @@ pub struct AgentMessage {
     pub role: String,
     pub text: String,
     pub id: Option<String>,
+    pub tool: Option<AgentTool>,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentTool {
+    pub name: String,
+    pub label: String,
+    pub status: ToolStatus,
+    pub elapsed_ms: Option<u64>,
+    pub exit_code: Option<i32>,
+}
+
+pub use nextty_agent_core::ToolStatus;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentDraft {
@@ -113,6 +125,7 @@ pub struct AgentDrafts {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSend {
     pub session: u64,
+    pub rewind: Option<u64>,
     pub pane: PaneId,
     pub input: String,
     pub basket: Vec<ContextItem>,
@@ -122,16 +135,14 @@ pub struct AgentSend {
 pub enum AgentRequest {
     Send(AgentSend),
     Abort { session: u64 },
-    Rewind { session: u64, turn: u64 },
 }
 
 /// Sent once when a rewind or a send did not happen: by the owner, or by the daemon when the
-/// owner never started. A rewind replaces the editor and context; a failed send is merged into
-/// what was typed since.
+/// owner never started. The turn distinguishes an inline edit from a composer draft.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentRecovery {
     pub session: u64,
-    pub rewind: bool,
+    pub rewind: Option<u64>,
     pub input: String,
     pub basket: Vec<ContextItem>,
 }
@@ -166,6 +177,7 @@ impl AgentModelPatch {
             message.text.push_str(&update.text);
             message.role.clone_from(&update.role);
             message.id.clone_from(&update.id);
+            message.tool.clone_from(&update.tool);
             message.turn = update.turn;
         }
         let skip = usize::from(prefix != 0);
@@ -1404,20 +1416,8 @@ fn expire_agent(workspace: &mut Workspace, clients: &mut [Connection]) {
     workspace.agent.starting = None;
     for request in std::mem::take(&mut workspace.agent.pending) {
         let (session, rewind, input, basket) = match request {
-            AgentRequest::Send(send) => (send.session, false, send.input, send.basket),
-            AgentRequest::Rewind { session, turn } => {
-                let draft = (workspace.agent.view.as_ref())
-                    .and_then(|view| view.sessions.iter().find(|draft| draft.id == session));
-                let you = |message: &&AgentMessage| message.turn == turn && message.role == "You";
-                let input = (workspace.agent.models.get(&session))
-                    .and_then(|model| model.messages.iter().find(you))
-                    .map(|message| message.text.clone())
-                    .or_else(|| draft.map(|draft| draft.input.clone()))
-                    .unwrap_or_default();
-                let basket = draft.map(|draft| draft.basket.clone());
-                (session, true, input, basket.unwrap_or_default())
-            }
-            AgentRequest::Abort { session } => (session, false, String::new(), Vec::new()),
+            AgentRequest::Send(send) => (send.session, send.rewind, send.input, send.basket),
+            AgentRequest::Abort { session } => (session, None, String::new(), Vec::new()),
         };
         let recovery = AgentRecovery {
             session,

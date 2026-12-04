@@ -13,6 +13,7 @@ struct OwnerInit {
     endpoint: ClientEndpoint,
     name: String,
     agent_base_url: String,
+    agent_key_file: Option<std::path::PathBuf>,
     agent_model: String,
     agent_profile: String,
 }
@@ -22,6 +23,7 @@ pub(crate) fn spawn(client: &Client, config: &Config) -> io::Result<()> {
         endpoint: client.endpoint().clone(),
         name: client.snapshot().unwrap().name.clone(),
         agent_base_url: config.agent_base_url.clone(),
+        agent_key_file: config.agent_key_file.clone(),
         agent_model: config.agent_model.clone(),
         agent_profile: config.agent_profile.clone(),
     };
@@ -44,6 +46,7 @@ pub fn run() -> io::Result<()> {
         endpoint,
         name,
         agent_base_url,
+        agent_key_file,
         agent_model,
         agent_profile,
     } = postcard::from_bytes(&bytes).map_err(io::Error::other)?;
@@ -61,6 +64,7 @@ pub fn run() -> io::Result<()> {
     };
     let config = Config {
         agent_base_url,
+        agent_key_file,
         agent_model,
         agent_profile,
         ..Config::default()
@@ -131,18 +135,22 @@ pub fn run() -> io::Result<()> {
                 AgentEvent::Request(request) => {
                     let id = match &request {
                         AgentRequest::Send(send) => send.session,
-                        AgentRequest::Abort { session } | AgentRequest::Rewind { session, .. } => {
-                            *session
-                        }
+                        AgentRequest::Abort { session } => *session,
                     };
                     let Some(agent) = agents.iter_mut().find(|agent| agent.id == id) else {
                         continue;
                     };
-                    if let AgentRequest::Send(send) = request {
-                        agent.pending_send = Some(send);
-                        client.refresh_screen()?;
-                    } else {
-                        agent.request(request, &config, &mut client);
+                    match request {
+                        AgentRequest::Send(send)
+                            if send.rewind.is_some()
+                                || super::settings_command(&send.input).is_none() =>
+                        {
+                            if let Some(old) = agent.pending_send.replace(send) {
+                                agent.recover(&mut client, old.rewind, old.input, old.basket)?;
+                            }
+                            client.refresh_screen()?;
+                        }
+                        request => agent.request(request, &config, &mut client),
                     }
                 }
                 _ => (),
@@ -186,6 +194,7 @@ mod tests {
             turn: 1,
             role: role.into(),
             id: None,
+            tool: None,
             text,
         };
         agent.messages = vec![
@@ -254,6 +263,7 @@ mod tests {
         }];
         let send = |input: &str| AgentSend {
             session: 0,
+            rewind: None,
             pane: 1,
             input: input.into(),
             basket: basket.clone(),
@@ -262,7 +272,7 @@ mod tests {
             client.flush().unwrap();
             let expected = AgentRecovery {
                 session: 0,
-                rewind: false,
+                rewind: None,
                 input: input.into(),
                 basket: basket.clone(),
             };

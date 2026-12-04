@@ -1,25 +1,25 @@
-# 模型应该判断什么，工具应该直接告诉它什么
+# Which facts should tools provide, and what should the model judge?
 
-用户问「哪一项失败，在哪里，为什么」。前两问通常编译器或测试运行器已经答了；第三问可能需要读代码。好的工具把这两类工作分开：交出进程的真实状态、具体诊断、可追索的位置，让模型把预算花在判断上。它不会为了省一次读取，把未展示的内容说成不存在。
+A user asks what failed, where and why. A compiler or runner usually answers the first two; the third may require reading code. Return actual process state, concrete diagnostics and traceable locations so the model spends its budget on judgment. Never describe omitted content as absent to save a read.
 
-## 从一次生成看设计约束
+## Constraints from a single generation
 
-**输入是 token 序列，不是字符数。** 子词分词会把不同标识符、路径和文本切成不同长度的序列；同样的字节数不意味着两个模型付出相同的 token。一个可读例子是 [BPE 论文](https://aclanthology.org/P16-1162/)第 3.2 节。省掉一段重复堆栈，能确定的是少传了多少字节；要说少用了多少 token，必须取该次服务返回的 usage。缓存命中属于输入，推理明细属于输出，不再加到总数上。
+**Input is tokens, not characters.** Subword tokenization gives different identifiers, paths and text different sequence lengths. Equal byte counts need not cost two models the same tokens; see §3.2 of the [BPE paper](https://aclanthology.org/P16-1162/). Removing a repeated stack trace establishes bytes saved; a token claim requires usage from that request. Cached tokens are input and reasoning details are output, not additions to total usage.
 
-**生成下一个 token 不等于执行了动作。** 在[固定版本的 GPT-2 实现](https://github.com/openai/gpt-2/blob/9b63575ef42771a015060c964af2c3da4cf7c8ab/src/model.py)里，每层用因果遮罩，只参考当前位置及之前的符号；将表征投影到词表，得到下一符号候选分数。历史 K/V 可以复用计算，但它们既不是工作树，也不是已经执行的工具记录。模型写出一句「测试通过」和写出表示工具调用的参数，都不会让进程真的运行。宿主只派发正常结束、参数完整的动作，并用对应调用的真实结果续接；跨轮保存 goal、版本、调用与收据，不从一段自然语言恢复副作用。这里只以 GPT-2 解释机制，不推断三个网关模型使用同样的网络或缓存策略。
+**Generating a token is not executing an action.** In a [pinned GPT-2 implementation](https://github.com/openai/gpt-2/blob/9b63575ef42771a015060c964af2c3da4cf7c8ab/src/model.py) each layer uses a causal mask, attending only to the current and previous symbols, and projects a representation onto vocabulary scores for the next symbol. Cached K/V can save computation but is neither a worktree nor a record of executed tools. Saying “tests passed” or generating call arguments runs no process. Dispatch only properly completed actions with complete arguments; continue with the actual corresponding result. Persist goals, versions, calls and receipts between turns rather than reconstructing effects from prose. GPT-2 illustrates the mechanism; this does not infer the networks or cache strategies of the three gateway models.
 
-**上下文长度是容量，不是检索保证。** [Lost in the Middle](https://aclanthology.org/2024.tacl-1.9/)让同一份答案材料出现在不同位置。在论文的若干多文档问答设置里，答案位于中间时，模型表现比位于开头或末尾差；任务、架构和上下文长度都会影响结果。对 CLI 来说，比「永远把重要段落放末尾」更可靠的做法是：保留当前问题和共享约定，删掉与它无关的进度刷屏，给被省掉的原文一个可读取的地址。删除有用的东西同样危险：本项目已有[团队对照](token-efficiency.md)，拿掉唯一的共享编号约定后，同一组题从 6/9 通过降到 0/9。
+**Context length is capacity, not a retrieval guarantee.** [Lost in the Middle](https://aclanthology.org/2024.tacl-1.9/) varied the position of the same evidence. In several multi-document QA settings performance was worse with evidence in the middle than at the ends; task, architecture and length all mattered. Rather than always placing important text last, preserve the current question and shared contract, remove irrelevant progress noise and leave an address to reread omitted material. Removing useful input also hurts: in our [team comparison](token-efficiency.md) deleting the only shared numbering contract dropped passes from 6/9 to 0/9.
 
-**结构正确只解决交接，不证明结论正确。** 工具 schema 能约束参数形状；正常结束、参数可解析、工具已运行、用户需求已满足，是四件不同的事。[三次留出题](token-efficiency.md)里，直接作答的模型给齐了两个字段，却三次都算错至少一个数值。宿主可以直接检查键和引用；能算的答案、能跑的回归应实际验证；有歧义的预期则保留问题，交给模型或人判断。另见 [Structured Outputs 的错误边界](https://developers.openai.com/api/docs/guides/structured-outputs)。
+**A valid structure enables handoff, not a correct answer.** Schema-valid arguments, normal termination, executed tools and user acceptance are distinct. In [three holdout trials](token-efficiency.md) direct answers included both fields, but each had at least one wrong value. The host can check keys and references, calculate known answers and run regressions. Leave ambiguous expectations for judgment by the model or a person. See also [Structured Outputs limitations](https://developers.openai.com/api/docs/guides/structured-outputs).
 
-## 把这些约束变成一次工具返回
+## Design one tool result
 
-- **小而完整的输出直接给原文。** 不为两行报错再开一个摘要模型。长输出展示真实退出状态、原件引用，以及当前结果究竟是原日志的某一段，还是从运行器提取的诊断。保留错误原文和运行器给出的代码、文件、行号；缺失字段就是未知值。压缩的是证据的呈现，不是代替模型猜原因。
-- **使相关结果一次到齐，但不让工具预知答案。** 给一条错误时同时给定位；多个独立错误不能只留最后一个。解析失败、超出展示边界、或用户的问题需要上下文时，再沿原件读取。若原件本身有落盘上限，就标出缺失范围，不能提供假装可恢复的引用。裁剪以当前工作需要为准，不自动给每个子任务整个仓库、所有工具及全部技能正文。
-- **下一轮只在有新事实时发生。** 一份可判定的成功结果直接验收；进程没退出，等原句柄；外部报告没变化，monitor 继续睡眠。不能机械判断改哪段代码时，才给模型当前位置与依据。固定前缀有机会用上服务缓存，但不为提高命中率保留无关材料。
+- **Return short, complete output verbatim.** Two error lines need no summarizing model. For long output include actual exit state, an original-log reference and whether the visible material is an excerpt or runner-extracted diagnostics. Preserve raw errors, codes, filenames and lines; absent fields are unknown. Condense presentation without guessing causes.
+- **Return related facts together without assuming the answer.** Include a location with an error; do not keep only the last of several independent errors. Read the original when parsing fails, excerpts omit necessary detail or the question needs context. If the stored original itself is capped, mark missing ranges rather than offering an unrecoverable reference. Do not send every child the entire repository, tool set and skill manuals.
+- **Start a new turn only on new facts.** Accept mechanically verifiable success, wait for the process handle when running and leave file monitoring asleep while the report is unchanged. Return evidence and locations to the model when choosing code to change requires judgment. Stable prefixes can help caches but are not grounds to retain irrelevant material.
 
-## 结果怎么读
+## Reading the results
 
-原型的终端观察对照在临时目录真实运行四个编译案例与一个未知格式进程。两种视图都能访问同一份原件，按退出状态、错误原文、错误码和位置核验。**两组最终都是 5/5；仅读末尾时确定性读取器需回读 4 次，先呈现运行器诊断时只需 1 次。** 剩下的一次是没有结构化诊断的自定义进程。成功编译本来就不需要补读。这证明了哪些事实已在首条消息里，不证明模型也会把 4 次降为 1 次，更不证明它能修好这些错误。
+The prototype ran four compile cases and one unknown-format process in a temporary directory. Both views could access the same originals; checks covered exit state, raw error, code and location. **Both eventually passed 5/5; a deterministic reader made 4 extra reads from a tail-only view and 1 with runner diagnostics first.** The remaining read was for a custom process without structured diagnostics; a successful compile needed no read. This establishes which facts reached the first message, not that a model will reduce reads from 4 to 1 or repair the failures.
 
-真实模型用量另见[同任务 llmux 对照](token-efficiency.md)：GLM 在两道可拆修复题的单人组，裁剪与全量都是 6/6，实际总用量从 2,913 降到 1,949；改成两名裁剪后的 worker，仍是 6/6，却要 3,071。它表明组织证据可能比多派人有效，**不是前述编译实验的 token 成绩**。生产验收要同题、同模型、同工具和同预算，同时记行为通过数、主动补读次数、所有请求实际用量（含失败、未知单列）。先看正确率，再谈节省。
+For live usage see the [llmux comparison](token-efficiency.md). On two decomposable repair tasks GLM single-agent full and focused inputs both passed 6/6 while total usage fell from 2,913 to 1,949. Two focused workers also passed 6/6 but used 3,071. Organizing evidence may matter more than adding workers. **These are not token figures for the compiler experiment.** For production compare the same tasks, models, tools and budgets, recording behavioral passes, extra reads and actual usage for all requests including failures, with unknown usage separate. Compare correctness before savings.

@@ -75,11 +75,13 @@ pub fn replace(path: &Path, base: &str, text: &str) -> Result<String> {
     let mut tmp = NamedTempFile::new_in(parent)?;
     tmp.write_all(text.as_bytes())?;
     if base != "missing" {
-        ensure!(
-            snapshot(&target)? == base,
-            "file changed since read: {}",
-            path.display()
-        );
+        if snapshot(&target)? != base {
+            return Err(std::io::Error::new(
+                ErrorKind::AlreadyExists,
+                format!("file changed since read: {}", path.display()),
+            )
+            .into());
+        }
         let mode = target.metadata()?.permissions().mode() & 0o777;
         tmp.as_file()
             .set_permissions(fs::Permissions::from_mode(mode))?;

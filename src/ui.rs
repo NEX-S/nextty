@@ -359,20 +359,54 @@ impl PanelLayout {
 
 #[derive(Clone, Copy)]
 pub(crate) struct ClosePrompt {
-    pub tab: Option<TabId>,
-    pub terminate: bool,
+    kind: CloseKind,
+    selected: usize,
 }
 
-fn close_buttons(area: Rect, tab: bool) -> [(Rect, &'static str); 2] {
-    let [cancel, confirm] = if tab {
-        [" Cancel ", " Close tab "]
-    } else {
-        [" Keep running ", " End session "]
-    };
-    let (x, y) = (area.x + 2, area.y + area.rows.saturating_sub(1));
-    let first = rect(x, y, cancel.len() as u16, 1);
-    let second = rect(x + first.cols + 2, y, confirm.len() as u16, 1);
-    [(first, cancel), (second, confirm)]
+#[derive(Clone, Copy)]
+enum CloseKind {
+    Drafts,
+    #[cfg_attr(not(feature = "gui"), expect(dead_code))]
+    Window,
+    Tab(TabId),
+}
+
+impl ClosePrompt {
+    fn labels(self) -> &'static [&'static str] {
+        match self.kind {
+            CloseKind::Drafts => &[" Keep editing ", " Save and close ", " Discard and close "],
+            CloseKind::Window => &[" Close window only ", " End session "],
+            CloseKind::Tab(_) => &[" Cancel ", " Close tab "],
+        }
+    }
+
+    fn button_width(self) -> u16 {
+        self.labels()
+            .iter()
+            .map(|label| text_width(label) as u16 + 1)
+            .sum::<u16>()
+            + 3
+    }
+
+    fn buttons(self, area: Rect) -> impl Iterator<Item = (Rect, &'static str)> {
+        let mut x = area.x + 2;
+        let stacked = area.cols < self.button_width();
+        let labels = self.labels();
+        labels.iter().enumerate().map(move |(i, &label)| {
+            let width = text_width(label) as u16;
+            let from_bottom = if stacked {
+                (labels.len() - i) as u16
+            } else {
+                1
+            };
+            let y = area.y + area.rows.saturating_sub(from_bottom);
+            let button = rect(x, y, width.min((area.x + area.cols).saturating_sub(x)), 1);
+            if !stacked {
+                x += width + 1;
+            }
+            (button, label)
+        })
+    }
 }
 
 pub(crate) struct Ui {
@@ -382,8 +416,10 @@ pub(crate) struct Ui {
     pub search: Search,
     pub agent: AgentPanel,
     pub resources: Monitor,
+    monitor_return: Focus,
     pub files: Option<FileNav>,
     pub files_open: bool,
+    pub diff: Option<crate::file_panel::RecordedDiff>,
     drag: Option<Drag>,
     /// The last press on the panes and how many quick presses there it ends.
     click: Option<(Instant, PaneId, Point, u8)>,
@@ -391,6 +427,7 @@ pub(crate) struct Ui {
     tabs: Option<TabBar>,
     file_rects: (Rect, Rect),
     file_press: Option<(PathBuf, u16, u16)>,
+    pub(crate) file_over_agent: bool,
     close_rect: Rect,
 }
 
@@ -400,8 +437,24 @@ impl Ui {
             self.resources.open,
             self.files_open,
             self.file_preview_open(),
+            self.diff.is_some(),
             self.agent.open,
         )
+    }
+
+    pub fn expand_diff(&self, columns: u16) -> bool {
+        self.diff
+            .as_ref()
+            .is_some_and(|diff| diff.text_columns(columns) < 40)
+    }
+
+    pub fn uncover_focus(&mut self, monitor_covers: bool, diff_covers: bool) {
+        if monitor_covers && self.resources.open && self.focus != Focus::Monitor {
+            self.resources.toggle();
+        }
+        if diff_covers && (self.focus == Focus::Files || self.focus.is_agent()) {
+            self.diff = None;
+        }
     }
 
     pub fn new() -> io::Result<Self> {
@@ -412,13 +465,16 @@ impl Ui {
             search: Search::default(),
             agent: AgentPanel::default(),
             resources: Monitor::new()?,
+            monitor_return: Focus::Terminal,
             files: None,
             files_open: false,
+            diff: None,
             drag: None,
             click: None,
             tabs: None,
             file_rects: Default::default(),
             file_press: None,
+            file_over_agent: false,
             close_rect: Rect::default(),
         })
     }
@@ -445,12 +501,12 @@ impl Ui {
             ..
         } = pointer;
         if let Some(prompt) = self.close_prompt {
-            let hit = close_buttons(self.close_rect, prompt.tab.is_some())
-                .iter()
+            let hit = prompt
+                .buttons(self.close_rect)
                 .position(|(button, _)| button.contains(column, row));
             if kind == PointerKind::Press(LEFT)
                 && let Some(index) = hit
-                && let KeyResult::Quit = self.choose_close(client, index == 1)?
+                && let KeyResult::Quit = self.choose_close(client, index)?
             {
                 return Ok(Effect::Quit);
             }
@@ -459,12 +515,20 @@ impl Ui {
         if self.file_press.is_some()
             && matches!(kind, PointerKind::Motion | PointerKind::Release(LEFT))
         {
+            self.file_over_agent = kind == PointerKind::Motion
+                && area == Area::Agent
+                && self.agent.open
+                && client.controller()
+                && self
+                    .file_press
+                    .as_ref()
+                    .is_some_and(|(path, _, _)| path.to_str().is_some());
             if kind == PointerKind::Release(LEFT) {
                 let (path, x, y) = self.file_press.take().unwrap();
                 if area == Area::Agent && self.agent.open && client.controller() {
                     if let Some(path) = path.to_str() {
                         let session = self.agent.active();
-                        let model = &session.model;
+                        let model = session.prompt();
                         let at = model.selection().map_or(model.cursor, |range| range.start);
                         let space = if model.input[..at].ends_with(|c: char| !c.is_whitespace()) {
                             " "
@@ -478,9 +542,11 @@ impl Ui {
                         } else {
                             path.into()
                         };
-                        if let Err(error) =
-                            self.agent.insert(session.id, &format!("{space}@{path} "))
-                        {
+                        if let Err(error) = self.agent.insert(
+                            session.id,
+                            session.rewind_turn(),
+                            &format!("{space}@{path} "),
+                        ) {
                             self.message(error);
                         }
                         self.focus = Focus::Editor;
@@ -491,6 +557,7 @@ impl Ui {
                     let files = self.files.as_mut().unwrap();
                     if files.selected().is_some_and(|entry| entry.path == path) {
                         files.focus_preview()?;
+                        self.diff = None;
                     }
                 }
             }
@@ -498,6 +565,7 @@ impl Ui {
         }
         if matches!(kind, PointerKind::Press(_)) {
             self.file_press = None;
+            self.file_over_agent = false;
         }
         match self.capture() {
             Some(Area::Terminal) => return self.pane_pointer(client, pointer),
@@ -556,9 +624,9 @@ impl Ui {
                 }
                 let action = self.resources.hit(area == Area::Footer, column, row);
                 match (button, action) {
-                    (LEFT, Some(action)) => self.monitor_action(client, action)?,
+                    (LEFT, Some(action)) => self.monitor_action(action),
                     (MIDDLE, Some(action @ crate::monitor::Action::Search)) => {
-                        self.monitor_action(client, action)?;
+                        self.monitor_action(action);
                         return Ok(Effect::Paste(PasteTarget::Monitor, true));
                     }
                     _ => (),
@@ -771,11 +839,12 @@ impl Ui {
     }
 
     pub fn file_preview_open(&self) -> bool {
-        self.files_open
-            && self
-                .files
-                .as_ref()
-                .is_some_and(|files| files.preview_path.is_some())
+        self.diff.is_some()
+            || self.files_open
+                && self
+                    .files
+                    .as_ref()
+                    .is_some_and(|files| files.preview_path.is_some())
     }
 
     /// A popup that takes every key and click until dismissed.
@@ -785,9 +854,10 @@ impl Ui {
 
     /// The panel that receives typed input, in order of precedence; `None` is the terminal.
     pub fn input_target(&self) -> Option<PasteTarget> {
-        let agent = PasteTarget::Agent(self.agent.active().id);
+        let session = self.agent.active();
+        let agent = PasteTarget::Agent(session.id, session.rewind_turn());
         let monitor = self.resources.open && self.focus == Focus::Monitor;
-        let files = self.browsing_files();
+        let files = self.browsing_files() || self.focus == Focus::Diff;
         [
             (self.agent.active().context.preview.is_some(), agent),
             (self.search.open, PasteTarget::Search),
@@ -801,6 +871,7 @@ impl Ui {
 
     pub fn paste_target(&self) -> Option<PasteTarget> {
         match self.input_target()? {
+            PasteTarget::Files if self.focus == Focus::Diff => None,
             PasteTarget::Files
                 if self.files.as_ref()?.focus() == FileFocus::Preview
                     && self.files.as_ref()?.preview.doc.is_none() =>
@@ -808,7 +879,7 @@ impl Ui {
                 None
             }
             PasteTarget::Monitor if !self.resources.searching => None,
-            PasteTarget::Agent(_) if self.focus != Focus::Editor => None,
+            PasteTarget::Agent(..) if self.focus != Focus::Editor => None,
             target => Some(target),
         }
     }
@@ -830,14 +901,20 @@ impl Ui {
         let (control, shift, paste) = (key.control(), key.shift(), key.paste());
 
         if let Some(prompt) = &mut self.close_prompt {
+            let count = prompt.labels().len();
             match key.symbol {
+                keysym::ESCAPE if matches!(prompt.kind, CloseKind::Drafts) => {
+                    return self.choose_close(client, 0);
+                }
                 keysym::ESCAPE => self.close_prompt = None,
-                keysym::LEFT => prompt.terminate = false,
-                keysym::RIGHT => prompt.terminate = true,
-                keysym::TAB | keysym::LEFT_TAB => prompt.terminate = !prompt.terminate,
+                keysym::LEFT | keysym::LEFT_TAB => {
+                    prompt.selected = (prompt.selected + count - 1) % count
+                }
+                keysym::TAB if shift => prompt.selected = (prompt.selected + count - 1) % count,
+                keysym::RIGHT | keysym::TAB => prompt.selected = (prompt.selected + 1) % count,
                 keysym::RETURN | keysym::KP_ENTER => {
-                    let terminate = prompt.terminate;
-                    return self.choose_close(client, terminate);
+                    let index = prompt.selected;
+                    return self.choose_close(client, index);
                 }
                 _ => (),
             }
@@ -866,9 +943,26 @@ impl Ui {
                 key.symbol
             };
             self.resources.key(symbol, key.text, control);
-            self.monitor_jump(client)?;
             if !self.resources.open {
-                self.focus = Focus::Terminal;
+                self.focus_monitor();
+            }
+            return Ok(KeyResult::Handled);
+        }
+        if self.focus == Focus::Diff
+            && let Some(diff) = &mut self.diff
+        {
+            let page = usize::from(self.file_rects.1.rows.saturating_sub(2));
+            match key.symbol {
+                keysym::ESCAPE => self.close_agent_diff(),
+                keysym::UP => diff.top = diff.top.saturating_sub(1),
+                keysym::DOWN => diff.top = diff.top.saturating_add(1),
+                keysym::PAGE_UP => diff.top = diff.top.saturating_sub(page),
+                keysym::PAGE_DOWN => diff.top = diff.top.saturating_add(page),
+                keysym::LEFT => diff.left = diff.left.saturating_sub(4),
+                keysym::RIGHT => diff.left = diff.left.saturating_add(4),
+                keysym::HOME => diff.top = 0,
+                keysym::END => diff.top = usize::MAX,
+                _ => (),
             }
             return Ok(KeyResult::Handled);
         }
@@ -903,7 +997,22 @@ impl Ui {
                     self.message("Saved");
                 }
             } else if !key.control() {
-                if !key.text.is_empty() && !key.text.chars().any(char::is_control) {
+                let insert = !key.text.is_empty() && !key.text.chars().any(char::is_control);
+                if !client.controller()
+                    && (insert
+                        || matches!(
+                            key.symbol,
+                            keysym::BACKSPACE
+                                | keysym::DELETE
+                                | keysym::RETURN
+                                | keysym::KP_ENTER
+                                | keysym::TAB
+                        ))
+                {
+                    self.message(READ_ONLY);
+                    return Ok(KeyResult::Handled);
+                }
+                if insert {
                     doc.insert(key.text);
                 } else {
                     doc.key(key.symbol, rows);
@@ -928,7 +1037,10 @@ impl Ui {
         };
         match symbol {
             keysym::TAB | keysym::LEFT_TAB if preview => files.focus_list(),
-            keysym::TAB | keysym::LEFT_TAB => files.focus_preview()?,
+            keysym::TAB | keysym::LEFT_TAB => {
+                files.focus_preview()?;
+                self.diff = None;
+            }
             keysym::ESCAPE if preview => files.close_preview(),
             keysym::BACKSPACE | keysym::LEFT if preview => files.focus_list(),
             keysym::ESCAPE if search => files.stop_search(),
@@ -944,24 +1056,29 @@ impl Ui {
             keysym::BACKSPACE | keysym::LEFT => files.parent(),
             keysym::UP => files.scroll(-1, rows),
             keysym::DOWN => files.scroll(1, rows),
-            keysym::RIGHT => {
-                if !files.enter_selected() {
-                    files.focus_preview()?;
-                }
-            }
-            keysym::RETURN | keysym::KP_ENTER => {
-                let path = if preview {
-                    files.preview_path.as_ref()
-                } else {
-                    files.selected().map(|entry| &entry.path)
-                };
-                if let Some(path) = path {
-                    let data = path.to_string_lossy().into_owned().into_bytes();
-                    files.focus_list();
-                    if let Some(pane) = client.focused() {
+            keysym::RETURN | keysym::KP_ENTER if key.shift() && !preview => {
+                if !client.controller() {
+                    self.message(READ_ONLY);
+                } else if let Some(entry) = files.selected()
+                    && let Some(pane) = client.focused()
+                {
+                    if let Some(path) = entry
+                        .path
+                        .to_str()
+                        .filter(|s| !s.chars().any(char::is_control))
+                    {
+                        let data = format!("'{}'", path.replace('\'', "'\\''")).into_bytes();
                         client.send(Action::Input { pane, data })?;
                         self.focus = Focus::Terminal;
+                    } else {
+                        self.message("Cannot insert this path into the terminal");
                     }
+                }
+            }
+            keysym::RIGHT | keysym::RETURN | keysym::KP_ENTER if !preview => {
+                if !files.enter_selected() {
+                    files.focus_preview()?;
+                    self.diff = None;
                 }
             }
             _ if typing && key.control() => files.key_query(symbol, true),
@@ -971,13 +1088,37 @@ impl Ui {
         Ok(KeyResult::Handled)
     }
 
-    fn choose_close(&mut self, client: &mut Client, terminate: bool) -> io::Result<KeyResult> {
+    fn choose_close(&mut self, client: &mut Client, index: usize) -> io::Result<KeyResult> {
         let prompt = self.close_prompt.take().unwrap();
-        match (prompt.tab, terminate) {
-            (Some(tab), true) => self.act(client, Action::CloseTab(tab))?,
-            (None, true) => client.send(Action::Terminate)?,
-            (None, false) => return Ok(KeyResult::Quit),
-            (Some(_), false) => (),
+        match (prompt.kind, index) {
+            (CloseKind::Drafts, 2) | (CloseKind::Window, 0) => return Ok(KeyResult::Quit),
+            (CloseKind::Drafts, _) => {
+                let files = self.files.as_mut().unwrap();
+                let mut notice = None;
+                if index == 1 && client.controller() {
+                    match files.save_drafts() {
+                        Ok(()) => return Ok(KeyResult::Quit),
+                        Err(error) => notice = Some(format!("Save failed: {error}")),
+                    }
+                } else if let Some(path) = files.unsaved_paths().into_iter().next() {
+                    files.show_draft(path);
+                    if index == 1 {
+                        notice = Some(READ_ONLY.to_owned());
+                    }
+                }
+                self.files_open = true;
+                self.diff = None;
+                self.focus = Focus::Files;
+                if self.resources.open {
+                    self.resources.toggle();
+                }
+                if let Some(text) = notice {
+                    self.message(text);
+                }
+            }
+            (CloseKind::Tab(tab), 1) => self.act(client, Action::CloseTab(tab))?,
+            (CloseKind::Window, 1) => client.send(Action::Terminate)?,
+            _ => (),
         }
         Ok(KeyResult::Handled)
     }
@@ -987,10 +1128,20 @@ impl Ui {
             return true;
         }
         self.close_prompt = Some(ClosePrompt {
-            tab: None,
-            terminate: false,
+            kind: CloseKind::Drafts,
+            selected: 0,
         });
         false
+    }
+
+    #[cfg(feature = "gui")]
+    pub fn request_window_close(&mut self) {
+        if self.request_detach() {
+            self.close_prompt = Some(ClosePrompt {
+                kind: CloseKind::Window,
+                selected: 0,
+            });
+        }
     }
 
     /// Sends a navigation action after dismissing what it would leave stale.
@@ -1044,6 +1195,16 @@ impl Ui {
             _ => return Ok(false),
         };
         self.search.close(client)?;
+        if matches!(key, 'a' | 'f') && self.diff.take().is_some() {
+            if key == 'a' && self.agent.open {
+                self.focus = Focus::Editor;
+                return Ok(true);
+            }
+            if key == 'f' && self.files_open {
+                self.focus = Focus::Files;
+                return Ok(true);
+            }
+        }
         match (key, action) {
             ('a', _) => self.toggle_agent(),
             ('f', _) => self.toggle_files(client)?,
@@ -1065,34 +1226,96 @@ impl Ui {
         Ok(true)
     }
 
+    pub(crate) fn show_agent_diff(&mut self, index: usize, all: bool) {
+        let session = self.agent.active();
+        if let Some(diff) =
+            crate::file_panel::RecordedDiff::new(session.id, &session.model.changes, index, all)
+        {
+            self.diff = Some(diff);
+            self.focus = Focus::Diff;
+        }
+    }
+
+    fn close_agent_diff(&mut self) {
+        let source = self.diff.take().and_then(|diff| {
+            let session = self.agent.active();
+            diff.source(session.id, &session.model.changes)
+        });
+        self.focus = if self.agent.open {
+            if let Some(action) = source {
+                self.agent.keyboard = action;
+                self.agent.reveal_diff_source(action);
+                Focus::Controls
+            } else {
+                Focus::Editor
+            }
+        } else if self.files_open {
+            Focus::Files
+        } else {
+            Focus::Terminal
+        };
+    }
+
     pub fn file_grids(
         &mut self,
         list: Rect,
         preview: Rect,
         preedit: &str,
         config: &Config,
-    ) -> (Grid, Option<Grid>) {
+    ) -> (Option<Grid>, Option<Grid>) {
         self.file_rects = (list, preview);
-        let files = self.files.as_mut().unwrap();
-        let open = files.preview_path.is_some();
-        let focused = self.focus == Focus::Files && files.focus() == FileFocus::List;
-        let grid = crate::file_panel::list(files, list, preedit, focused, config);
-        (
-            grid,
-            open.then(|| {
-                crate::file_panel::preview(
+        let files = self
+            .files
+            .as_mut()
+            .filter(|_| self.files_open && list.cols != 0);
+        let mut document = None;
+        let list = files.map(|files| {
+            if self.diff.is_none() && files.preview_path.is_some() {
+                document = Some(crate::file_panel::preview(
                     files,
                     preview,
                     self.focus == Focus::Files && files.focus() == FileFocus::Preview,
                     config,
-                )
-            }),
-        )
+                ));
+            }
+            crate::file_panel::list(
+                files,
+                list,
+                preedit,
+                self.focus == Focus::Files && files.focus() == FileFocus::List,
+                config,
+            )
+        });
+        if let Some(diff) = &mut self.diff {
+            document = Some(diff.grid(preview, config));
+        }
+        (list, document)
     }
 
     fn file_pointer(&mut self, kind: PointerKind, column: u16, row: u16) -> io::Result<()> {
         let (list, preview) = self.file_rects;
-        let files = self.files.as_mut().unwrap();
+        if let Some(diff) = &mut self.diff
+            && preview.contains(column, row)
+        {
+            match kind {
+                PointerKind::Press(LEFT)
+                    if row == preview.y && column + 1 == preview.x + preview.cols =>
+                {
+                    self.close_agent_diff()
+                }
+                PointerKind::Press(_) => self.focus = Focus::Diff,
+                PointerKind::Wheel(lines) => {
+                    diff.top = diff
+                        .top
+                        .saturating_add_signed(-(lines * WHEEL_LINES) as isize)
+                }
+                _ => (),
+            }
+            return Ok(());
+        }
+        let Some(files) = &mut self.files else {
+            return Ok(());
+        };
         let document = preview.contains(column, row) && files.preview_path.is_some();
         match kind {
             PointerKind::Press(LEFT) if document => {
@@ -1189,25 +1412,25 @@ impl Ui {
         self.focus_monitor();
     }
 
-    fn monitor_action(
-        &mut self,
-        client: &mut Client,
-        action: crate::monitor::Action,
-    ) -> io::Result<()> {
+    fn monitor_action(&mut self, action: crate::monitor::Action) {
         self.resources.action(action);
-        self.monitor_jump(client)?;
         self.focus_monitor();
-        Ok(())
     }
 
-    /// The monitor takes the focus while open, and closes the file panel either way.
     fn focus_monitor(&mut self) {
-        self.files_open = false;
-        self.focus = if self.resources.open {
-            Focus::Monitor
-        } else {
-            Focus::Terminal
-        };
+        if self.resources.open {
+            if self.focus != Focus::Monitor {
+                self.monitor_return = self.focus;
+                self.focus = Focus::Monitor;
+            }
+        } else if self.focus == Focus::Monitor {
+            self.focus = match self.monitor_return {
+                Focus::Files if !self.files_open => Focus::Terminal,
+                Focus::Diff if self.diff.is_none() => Focus::Terminal,
+                f if f.is_agent() && !self.agent.open => Focus::Terminal,
+                f => f,
+            };
+        }
     }
 
     pub fn paste(
@@ -1220,8 +1443,17 @@ impl Ui {
             PasteTarget::Search => self.search.edit(client, text)?,
             PasteTarget::Monitor => self.resources.insert_query(text),
             PasteTarget::Files => {
-                let files = self.files.as_mut().unwrap();
+                if self.focus == Focus::Diff {
+                    return Ok(());
+                }
+                let Some(files) = &mut self.files else {
+                    return Ok(());
+                };
                 if files.focus() == FileFocus::Preview {
+                    if !client.controller() {
+                        self.message(READ_ONLY);
+                        return Ok(());
+                    }
                     if let Some(doc) = &mut files.preview.doc {
                         doc.insert(text);
                         files.follow_cursor(
@@ -1233,8 +1465,8 @@ impl Ui {
                     files.insert_query(text);
                 }
             }
-            PasteTarget::Agent(id) => {
-                if let Err(error) = self.agent.insert(id, text) {
+            PasteTarget::Agent(id, turn) => {
+                if let Err(error) = self.agent.insert(id, turn, text) {
                     self.message(error);
                 }
             }
@@ -1286,9 +1518,6 @@ impl Ui {
             .is_some();
         let mut changed = (agent && self.agent.open) | layout | expired;
         if let Some(snapshot) = client.snapshot() {
-            if self.resources.open {
-                self.resources.set_workspace(snapshot);
-            }
             let directory = if client.is_remote() {
                 Some(Path::new("/"))
             } else if self.browsing_files() {
@@ -1313,12 +1542,14 @@ impl Ui {
 
     /// Whether `tab` may close at once; otherwise this asks for confirmation first.
     pub fn request_close_tab(&mut self, tab: &TabView, last: bool) -> bool {
-        let confirm = matches!(tab.activity, TabActivity::Running | TabActivity::Unknown)
-            || last && self.files.as_ref().is_some_and(FileNav::has_unsaved);
+        if last && !self.request_detach() {
+            return false;
+        }
+        let confirm = matches!(tab.activity, TabActivity::Running | TabActivity::Unknown);
         if confirm {
             self.close_prompt = Some(ClosePrompt {
-                tab: Some(tab.id),
-                terminate: false,
+                kind: CloseKind::Tab(tab.id),
+                selected: 0,
             });
         }
         !confirm
@@ -1405,59 +1636,54 @@ impl Ui {
         config: &Config,
     ) -> Option<Grid> {
         let prompt = self.close_prompt?;
-        let cols = columns.saturating_sub(4).min(64);
-        let height = rows.saturating_sub(2).min(7);
+        let title = match prompt.kind {
+            CloseKind::Drafts => {
+                let files = self.files.as_ref().unwrap();
+                let paths = files.unsaved_paths();
+                let which = match paths.as_slice() {
+                    [one] => one
+                        .strip_prefix(files.directory())
+                        .unwrap_or(one)
+                        .display()
+                        .to_string(),
+                    many => format!("{} files", many.len()),
+                };
+                format!("Unsaved changes · {which}")
+            }
+            CloseKind::Tab(_) => "Close this tab and end its processes?".into(),
+            CloseKind::Window => format!("Close window · {name}"),
+        };
+        let buttons = prompt.button_width();
+        let cols = columns
+            .saturating_sub(4)
+            .min(64)
+            .min(buttons.max((text_width(&title) + 4).min(64) as u16));
+        let height = rows.saturating_sub(2).min(if cols < buttons {
+            2 + prompt.labels().len() as u16
+        } else {
+            3
+        });
         let rect = rect((columns - cols) / 2, (rows - height) / 2, cols, height);
         self.close_rect = rect;
         let background = mix_color(config.foreground, config.background, MIX_POPUP);
         let muted = mix_color(config.foreground, config.background, MIX_MUTED);
         let mut grid = Grid::new(rect, config.foreground, background);
-        let columns = rect.cols.saturating_sub(4);
-        let (title, detail, effect) = if prompt.tab.is_some() {
-            (
-                format!("Close tab · {name}"),
-                "Programs may still be running in this tab",
-                "Closing terminates all panes in this tab".to_string(),
-            )
-        } else {
-            let quoted = if name
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
-            {
-                name.to_string()
-            } else {
-                format!("'{}'", name.replace('\'', "'\\''"))
-            };
-            (
-                format!("Close window · {name}"),
-                "End session to stop tasks and delete history",
-                format!("Resume with: nextty attach {quoted}"),
-            )
-        };
-        for (row, text, color) in [
-            (0, title.as_str(), config.foreground),
-            (2, detail, muted),
-            (3, effect.as_str(), muted),
-            (
-                4,
-                if self.files.as_ref().is_some_and(FileNav::has_unsaved) {
-                    "Unsaved file edits are lost when this window closes"
-                } else {
-                    ""
-                },
-                DANGER,
-            ),
-            (5, "Tab select   Enter confirm   Esc cancel", muted),
-        ] {
-            if row < rect.rows.saturating_sub(1) {
-                grid.text(rect.x + 2, rect.y + row, columns, text, color, background);
+        let width = cols.saturating_sub(4);
+        grid.text(
+            rect.x + 2,
+            rect.y,
+            width,
+            &crate::width::fit_middle(&title, width),
+            config.foreground,
+            background,
+        );
+        for (index, (button, label)) in prompt.buttons(rect).enumerate() {
+            if button.cols == 0 {
+                continue;
             }
-        }
-        let buttons = close_buttons(rect, prompt.tab.is_some());
-        for ((button, label), terminate) in buttons.into_iter().zip([false, true]) {
-            let lit = prompt.terminate == terminate
+            let lit = prompt.selected == index
                 || pointer.is_some_and(|(column, row)| button.contains(column, row));
-            let color = match (terminate, lit) {
+            let color = match (index + 1 == prompt.labels().len(), lit) {
                 (true, true) => DANGER,
                 (false, true) => ACCENT,
                 _ => muted,
@@ -1542,24 +1768,6 @@ impl Ui {
         draw(text(bar.label_x, width, &bar.label, label, row));
         self.tabs = Some(bar);
     }
-
-    fn monitor_jump(&mut self, client: &mut Client) -> io::Result<()> {
-        if let Some(pane) = self.resources.jump.take() {
-            let snapshot = client.snapshot().unwrap();
-            let Some(target) = snapshot.pane(pane).map(|pane| pane.tab) else {
-                self.message("Task pane closed");
-                return Ok(());
-            };
-            let index = |id| snapshot.tabs.iter().position(|tab| tab.id == id).unwrap();
-            let (current, target) = (index(snapshot.active_tab), index(target));
-            if target != current {
-                client.send(Action::Tab(target as i32 - current as i32))?;
-            }
-            client.send(Action::Focus(pane))?;
-            self.focus = Focus::Terminal;
-        }
-        Ok(())
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1570,6 +1778,7 @@ pub(crate) enum Focus {
     Controls,
     Monitor,
     Files,
+    Diff,
 }
 
 impl Focus {
@@ -1935,23 +2144,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn monitor_task_jump_switches_tabs_before_focusing_its_pane() {
-        let (mut client, mut peer) = pair(
-            &[
-                (10, "one", TabActivity::Idle),
-                (20, "two", TabActivity::Running),
-            ],
-            None,
-        );
-        let mut ui = Ui::new().unwrap();
-        ui.resources.jump = Some(2);
-        ui.monitor_jump(&mut client).unwrap();
-        let actions = actions(&mut client, &mut peer);
-        assert!(matches!(actions[..], [Action::Tab(1), Action::Focus(2)]));
-        assert!(ui.focus == Focus::Terminal);
-    }
-
-    #[test]
     fn running_tab_close_defaults_to_cancel_and_keeps_keys_from_the_pty() {
         let (mut client, mut peer) = pair(&[(7, "busy", TabActivity::Running)], None);
         let mut ui = Ui::new().unwrap();
@@ -1981,6 +2173,36 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn monitor_close_returns_to_the_input_that_opened_it() {
+        let (mut client, _peer) = pair(&[(1, "shell", TabActivity::Idle)], None);
+        let mut ui = Ui::new().unwrap();
+        ui.agent.open = true;
+        for origin in [
+            Focus::Terminal,
+            Focus::Editor,
+            Focus::Output,
+            Focus::Controls,
+        ] {
+            ui.focus = origin;
+            ui.alt(&mut client, 'm').unwrap();
+            ui.monitor_action(crate::monitor::Action::Tab(crate::monitor::Page::Memory));
+            ui.key(
+                &mut client,
+                Key {
+                    symbol: keysym::ESCAPE,
+                    modifiers: 0,
+                    text: "",
+                },
+            )
+            .unwrap();
+            assert!(!ui.resources.open && ui.focus == origin);
+            ui.monitor_action(crate::monitor::Action::Tab(crate::monitor::Page::Cpu));
+            ui.monitor_action(crate::monitor::Action::Close);
+            assert!(ui.focus == origin);
+        }
+    }
+
+    #[test]
     fn alt_shortcuts_keep_panels_and_drafts_and_close_the_other_panels() {
         let directory = std::env::current_dir().unwrap();
         let (mut client, mut peer) = pair(&[(1, "test", TabActivity::Idle)], Some(directory));
@@ -1990,7 +2212,7 @@ pub(crate) mod tests {
         assert!(ui.files_open && ui.agent.open && ui.focus == Focus::Editor);
         ui.paste(
             &mut client,
-            PasteTarget::Agent(ui.agent.active().id),
+            PasteTarget::Agent(ui.agent.active().id, None),
             "keep draft",
         )
         .unwrap();
@@ -1999,7 +2221,7 @@ pub(crate) mod tests {
         assert!(ui.alt(&mut client, 'a').unwrap());
         assert!(ui.alt(&mut client, 'v').unwrap());
         assert!(!ui.files_open && ui.focus == Focus::Terminal);
-        assert_eq!(ui.agent.active().model.input, "keep draft");
+        assert_eq!(ui.agent.active().composer.input, "keep draft");
         assert!(matches!(
             actions(&mut client, &mut peer)[..],
             [Action::Split {

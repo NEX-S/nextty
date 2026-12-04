@@ -104,7 +104,7 @@ impl WorkspaceView {
     }
     pub(super) fn draw_scrollbars(&mut self) {
         self.painter.clip(0., 0., 0., 0.);
-        if self.ui.files_open {
+        if self.ui.files_open || self.ui.diff.is_some() {
             self.scrollbars.clear();
             return;
         }
@@ -141,14 +141,17 @@ impl WorkspaceView {
         let top = layout.footer + 6.;
         let columns = ((layout.width - PADDING * 2.) / self.cell.0) as u16;
         let rows = ((summary_y - 6. - top) / self.cell.1) as u16;
-        let view = self.ui.resources.view(columns, rows, pointer);
+        let view = self
+            .ui
+            .resources
+            .view(columns, rows, self.client.is_remote(), pointer);
         let focused = self.ui.focus == Focus::Monitor;
         let body_left = PADDING + f32::from(view.body_x) * self.cell.0;
         self.painter.clip(
             body_left,
-            top,
+            top + 2. * self.cell.1,
             (layout.width - body_left - PADDING).max(0.),
-            f32::from(rows) * self.cell.1,
+            f32::from(rows.saturating_sub(2)) * self.cell.1,
         );
         for plot in view.plots {
             let x = PADDING + f32::from(plot.x) * self.cell.0;
@@ -313,14 +316,16 @@ impl WorkspaceView {
         let preview = self.file_preview_layout(layout);
         let (preedit, config) = (&self.preedit, &self.config);
         let (list, preview) = self.ui.file_grids(list, preview, preedit, config);
-        self.draw_panel(&list);
+        if let Some(list) = list {
+            self.draw_panel(&list);
+        }
         if let Some(preview) = preview {
             self.draw_panel(&preview);
         }
     }
 
     pub(super) fn draw_agent(&mut self, layout: GuiLayout) -> Result<()> {
-        if !self.ui.agent.open {
+        if layout.side == layout.width || layout.body_rows(self.cell) == 0 {
             return Ok(());
         }
         let side = rect(

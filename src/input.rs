@@ -63,7 +63,7 @@ impl Key<'_> {
 pub(crate) enum PasteTarget {
     Search,
     Monitor,
-    Agent(u64),
+    Agent(u64, Option<u64>),
     Pane {
         pane: crate::workspace::PaneId,
         bracketed: bool,

@@ -1,40 +1,58 @@
-# Nextty Agent 核心架构
+# nextty agent architecture
 
-第一条用户消息就是目标。解释一个函数可以直接结束；修改文件后要取得当前版本的验收证据。目标不等于单独的模式、固定的轮数或必须委派。工作区是起点，不是沙箱；仅在可信工作区中运行。
+The first user message is the goal. Explaining a function may need only an answer; editing a file requires acceptance evidence for its current version. A goal does not imply a separate mode, a fixed number of turns or mandatory delegation. The workspace is a starting directory, not a sandbox. Run only in trusted workspaces.
 
 ```text
-nextty agent ──────────────────────────────┐
-GUI / ANSI 面板 → 工作区 owner → harness ──┴→ Session → Responses
-                                     ↑          ├→ profile：Skills / MCP
-                              窗格工具请求与回执 ←┤
-                                                ├→ 本地文件、命令、等待
-                                                └→ SQLite、日志原件
+nextty agent ───────────────────────┐
+GUI / ANSI panel → owner → harness ─┴→ Session → Responses or Messages
+                            ↑             ├→ profile: Skills / MCP
+                   pane calls and results ←┤
+                                          ├→ local files, commands, waits
+                                          └→ SQLite and original logs
 ```
 
-[Session](../../agent-core/src/session.rs) 编排动作；[model](../../agent-core/src/model.rs) 只接受已完整结束的响应，将结果配回原调用 ID；[store](../../agent-core/src/store.rs) 顺序提交事实。每个本地面板会话在独立工作线程运行异步核心；[harness](../../src/agent/harness.rs) 把窗格调用交给既有 owner。CLI 不需要活动终端；面板则可读当前屏幕、操作带身份的 pane，不能仅凭屏幕安静判定完成。[终端宿主设计](../agent-design.md)给出输入冲突、观察、SSH 与取消的完整规则。
+[Session](../../agent-core/src/session.rs) is the only owner of the root decision loop. The [model client](../../agent-core/src/model.rs) decodes the explicitly selected provider protocol; only a complete reply may dispatch tools. For an action, commit its intent, dispatch, commit the result under the same call ID, then notify observers. A child receipt is committed before the parent publishes that child's progress. Neither a frontend nor a profile advances the journal. A stopped observation is not a stopped command; see the [terminal contract](../agent-design.md) for pane identity, input conflicts and SSH.
 
-## 怎样算完成
+## Where work runs
 
-本地 `read` 返回正文片段与内容版本；`edit` 依赖读取基线，成功后记录新版本。根任务可用 `run(check=true)` 验收；面板的 `shell(check=true)` 可以通过对应命令的结果验收。有可用验证工具时，在最后一次已登记修改后需要退出码为零的检查，不能用模型说“通过”代替。核心允许一次补证，交付前复核核心编辑的文件版本；没有验证工具则明确标为未验证。命令是否覆盖需求仍需判断。面板只有守护进程的 `edit_file` 回执能生成相应的 diff：shell 写盘和用户手工编辑不冒充 Agent 改动。
+- The [headless CLI](../../agent-core/src/lib.rs) runs Tokio with two executor threads. In a panel, the [harness](../../src/agent/harness.rs) gives each conversation a dedicated thread with a current-thread runtime. The [workspace owner](../../src/agent/owner.rs) services pane requests and notifications through its existing poll/eventfd loop. Model requests and waits do not run on the frontend input thread.
+- Up to two worker model requests overlap as futures on the session runtime and charge the same budget. Local filesystem reads, hashing and private staging use blocking tasks. A local `run` owns a subprocess group with no terminal stdin. Visible PTYs belong to the daemon; the agent must name the pane and use the observed input state before writing there. Dropping a model request cannot revoke input already queued in a PTY.
+- The [store](../../agent-core/src/store.rs) gives each open session one blocking SQLite connection on its own thread. Its queue holds eight pending jobs. Ordinary history reconstruction excludes private `WorkerResult` rows; only recovery of the active delegate looks up receipts by call and task slot. This keeps whole candidate files out of every turn's history scan without adding another database.
 
-## 谁拥有上下文和写权
+## What counts as done?
 
-本地 [profile](profiles.md) 选择工具、短指令、显式 MCP 工具与按需读取的 Skills。默认单 Agent。只有两个能独立交付的问题才用 `delegate`：根任务给出问题、交付键和输入文件；两个子任务各持自己的上下文，仅能读取，不能写文件、操作 PTY、调用 MCP 或递归委派。源文件版本随结论返回。若要求最终机械归并，宿主校验出处后按键交付，不再发一次总结请求；需要解释则交回父任务。键齐全不能证明结论为真。
+Local `read` returns an excerpt and content version. An `edit` requires a read baseline and records the new version on success. The root task can verify with `run(check=true)`; the panel can use the result of the corresponding `shell(check=true)` command. When a verification tool is available, a zero-exit check must follow the last registered change. A model's claim cannot substitute. The core allows one chance to supply missing evidence and rechecks versions of core-edited files before delivery. Without a verification tool, the result is explicitly unverified. Whether the command covers the requirement still takes judgment. Only a daemon `edit_file` receipt produces a panel diff; shell writes and manual edits do not count as such changes.
 
-父子共用模型预算；发送前预留，服务提供实际用量后结算。比较分工策略先看通过数，再看所有尝试（含失败）总用量除以通过数；没有成功不能声称节省。[原型对照](research/token-efficiency.md)说明为何短任务优先单人，而不设置自动路由或固定角色流水线。
+## Context and write ownership
 
-## 等待与取消
+A local [profile](profiles.md) selects tools, instructions, Skills and optional named workers. The same Session can answer directly, dispatch a single review, or expand a discovered list into 1–32 assignments per call. At most two workers run at once. The parent receives that batch's evidence before choosing another; there is no background graph executor. `final=true` can return a complete read-only result by key without another model call. A partial result is not a complete answer, and having every key does not prove the conclusions true.
 
-本地 `monitor(path, base)` 等的是**一次内容或存在性变化**。订阅父目录后重读与基线比对；同内容重写不等于新事件，一次等待只写一个结果。停机时改了又改回不能被还原。等待不轮询模型。面板监听命令则用 `terminal_read` 等已知 pane、command 的退出或期限；超时不是退出，也不自动杀程序。这两者和展示 CPU / 内存的系统监控面板无关。
+The root is trusted: a profile tool list is not a filesystem sandbox, and model-visible tool output goes to the selected provider. Use sanitized records for incident review and bounded source or license evidence for provenance. Root `inspect` runs `readelf -hSW -- <path>` on an owned ELF; it reads headers and sections without executing the sample. A worker needing that evidence gets a text excerpt, not authority to run the sample, use a pane or start an MCP service.
 
-CLI 取消会清理自己启动的作业组，不回滚已写入的数据；面板停止不向用户原来的前台程序发送 Ctrl+C。分离前端不等于终止 owner 或工作区。若命令仍在原 PTY 中，可以通过该窗格核对；从日志恢复不会重建 PTY。
+Parent and children share a model budget. The host reserves the serialized request byte count plus the output allowance before sending and settles against reported usage. The reservation is a conservative proxy, not a tokenizer or a price quote. Compare pass counts first, then total usage across all attempts divided by passes. With no passes, there is no savings claim. The [prototype comparison](research/token-efficiency.md) explains why short tasks favor one agent over automatic routing or fixed role pipelines.
 
-## 崩溃之后相信什么
+## Local coding workers
 
-每个会话在 `$XDG_STATE_HOME/agent/sessions/<id>/`（默认 `~/.local/state/agent/sessions/<id>/`）存放 SQLite 和长输出。单连接持有独占锁，避免两个客户端在相邻事务间接管同一会话。根事件依提交顺序重建输入、模型响应、工具意图和结果；回退对话不删除既有消耗，也不撤销文件。恢复核对工作区与已固定的 profile、技能和模型身份。
+1. **Assign.** The parent names distinct delivery keys and questions, each with `files: [{path, base}]`. If the profile declares delegates, each task must select a listed role. Optional `writes` grants a subset of those paths, disjoint across the batch; `check` grants one exact argv. Both parent and role must allow the corresponding tool. An SSH session cannot dispatch local workers.
+2. **Work privately.** Nextty stages the named regular UTF-8 files from the working tree, not HEAD (1 MiB total per worker, normalized relative paths, no symlinks). A missing write target may be created. A granted check runs in Linux bubblewrap with user, PID and network namespaces, a read-only staged tree and system tools, a clean environment and writable `/tmp`. Missing bubblewrap or disabled user namespaces fails the check; there is no unrestricted fallback. Checks that need the entire project, network or a writable build tree belong with the parent.
+3. **Return evidence.** The host reads the staged files to derive versioned replacements or creations. There are no worker deletes, renames or automatic merges. A granted check must exit zero after the child's last edit. A completed batch returns `deliveries`. A partial one returns `completed`, `failed` keys and the error, never a successful join. Sources are checked before showing an answer and again at join. Each worker's answer or error stays on the same expandable tool row.
+4. **Integrate.** The parent may reassign just the failed keys. On conflict, read the new base rather than overwriting it. The parent applies accepted candidates with its regular `edit` and checks the actual workspace. Private checks do not verify the integrated tree.
 
-- 仅有完整响应、还没有意图：该动作尚未派发。若新输入已使其过期则不启动。
-- 有意图但缺结果：派发与外部副作用不在同一事务。命令可能已经写入，未知不能当成未执行；先核对产物。文件 monitor 可以按原基线重新等待。
-- 已有结果：复用原调用的结果，不重跑。过时版本不能给新交付背书。服务已计费但本地还没提交响应时，不能承诺跨系统恰好一次。
+Use ordinary scripts for recurring deterministic batches. See the [interruption and stale-input experiment](research/workflow-eval.md) and the [release acceptance checks](development.md#local-workers-and-effort).
 
-[开发验收](development.md) · [研究索引](research/README.md)
+## Waiting and cancellation
+
+Local `monitor(path, base)` waits for **one change in content or existence**. It subscribes to the parent directory, rereads the file and compares it with the baseline. Rewriting identical content is not a new event; a wait records only one result. A change that was reverted during downtime cannot be recovered. Waiting does not poll the model. For a terminal command, the panel uses `terminal_read` to wait for a known pane and command to exit or reach its deadline. A timeout does not imply exit or kill the process. Neither wait is the CPU and memory system monitor.
+
+CLI cancellation cleans up job groups it starts, without rolling back writes. Stopping the panel does not send Ctrl+C to the user's original foreground program. Detaching a frontend does not terminate the owner or workspace. A command still in its original PTY can be checked there; restoring logs does not recreate PTYs.
+
+## What survives a crash?
+
+A session stores SQLite and long outputs in `$XDG_STATE_HOME/agent/sessions/<id>/` (default: `~/.local/state/agent/sessions/<id>/`). A single connection holds an exclusive lock so two clients cannot take turns owning the session between transactions. Root events reconstruct inputs, model responses, tool intents and results in commit order. Rewinding neither erases usage nor undoes file changes. Resume checks the workspace and pinned profile and skill identities, and restores the last selected model and reasoning effort.
+
+- **Complete response, no intent:** The action was not dispatched. Do not start it if new input has made it obsolete.
+- **Intent, no result:** Dispatch and external side effects are not one transaction. A command may have written data; unknown is not unexecuted. Check the artifacts first. A file monitor may wait again against its original baseline.
+- **Private delegate interrupted before join:** Each worker outcome is committed under its original call and slot before the panel or CLI announces it. Resume checks saved sources, reuses valid receipts, retains recorded errors, and restarts only slots without a receipt. A stale receipt fails its key; the parent needs a new assignment with fresh versions. An earlier release's delegate intent without private recovery metadata remains unknown. A rewind never imports discarded-branch receipts.
+- **Result recorded:** Reuse it for the original call without rerunning. A stale version cannot verify a new delivery. If the service bills before the local response commit, cross-system exactly-once behavior cannot be promised.
+
+[Development checks](development.md) · [Research index](research/README.md)

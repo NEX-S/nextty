@@ -22,6 +22,8 @@ struct Config {
     instructions: String,
     tools: Vec<String>,
     #[serde(default)]
+    delegates: Vec<String>,
+    #[serde(default)]
     mcp: BTreeMap<String, ServerConfig>,
 }
 
@@ -37,6 +39,15 @@ pub struct Skill {
     pub name: String,
     pub description: String,
     pub path: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Delegate {
+    pub instructions: String,
+    pub tools: Vec<String>,
+    pub skills: Vec<Skill>,
 }
 
 #[derive(Default)]
@@ -44,29 +55,23 @@ pub struct Profile {
     pub instructions: String,
     pub tools: Vec<String>,
     pub skills: Vec<Skill>,
+    pub(crate) delegates: BTreeMap<String, Delegate>,
     pub mcp_tools: Vec<Value>,
     config: BTreeMap<String, ServerConfig>,
     servers: BTreeMap<String, RunningService<RoleClient, ()>>,
 }
 
-impl Profile {
-    pub async fn load(
-        name: &str,
-        workspace: &Path,
-        saved: Option<&Value>,
-        seen: &BTreeMap<&str, &str>,
-    ) -> Result<Self> {
-        ensure!(
-            Path::new(name).file_name().is_some_and(|part| part == name),
-            "invalid profile name: {name}"
-        );
-        let root = crate::xdg("XDG_CONFIG_HOME", ".config")?;
-        ensure!(root.is_absolute(), "profile config root must be absolute");
-        let dir = root.join("agent/profiles").join(name);
-        let (cfg, skills) = match fs::symlink_metadata(&dir) {
+fn definition(root: &Path, name: &str) -> Result<(Config, Vec<Skill>)> {
+    ensure!(
+        Path::new(name).file_name().is_some_and(|part| part == name),
+        "invalid profile name: {name}"
+    );
+    let dir = root.join(name);
+    let (cfg, index) = match fs::symlink_metadata(&dir) {
             Err(e) if e.kind() == ErrorKind::NotFound && name == "dev" => (Config {
                 instructions: "Make the smallest change that meets the goal and verify it against the actual workspace.".into(),
                 tools: ["read", "edit", "run"].map(str::to_owned).into(),
+                delegates: Vec::new(),
                 mcp: BTreeMap::new(),
             }, Vec::new()),
             Err(e) => return Err(e).with_context(|| format!("profile {}", dir.display())),
@@ -77,8 +82,60 @@ impl Profile {
                 (cfg, skills(&dir.join("skills"))?)
             }
         };
+    let mut names = HashSet::new();
+    for tool in &cfg.tools {
+        ensure!(
+            BUILTINS.contains(&tool.as_str()),
+            "{name}: unknown built-in {tool}"
+        );
+        ensure!(names.insert(tool.as_str()), "{name}: duplicate tool {tool}");
+    }
+    ensure!(
+        index.is_empty() || names.contains("read"),
+        "{name}: skills require read"
+    );
+    Ok((cfg, index))
+}
+
+fn delegates(root: &Path, names: &[String]) -> Result<BTreeMap<String, Delegate>> {
+    let mut roles = BTreeMap::new();
+    for name in names {
+        ensure!(!roles.contains_key(name), "duplicate delegate: {name}");
+        let (cfg, mut skills) = definition(root, name)?;
+        for skill in &mut skills {
+            skill.base = Some(crate::files::snapshot(&skill.path)?);
+        }
+        roles.insert(
+            name.clone(),
+            Delegate {
+                instructions: cfg.instructions,
+                tools: cfg.tools,
+                skills,
+            },
+        );
+    }
+    Ok(roles)
+}
+
+impl Profile {
+    pub async fn load(
+        name: &str,
+        workspace: &Path,
+        saved: Option<&Value>,
+        seen: &BTreeMap<&str, &str>,
+    ) -> Result<Self> {
+        let root = crate::xdg("XDG_CONFIG_HOME", ".config")?.join("agent/profiles");
+        ensure!(root.is_absolute(), "profile config root must be absolute");
+        let (cfg, skills) = definition(&root, name)?;
+        let delegates = delegates(&root, &cfg.delegates)?;
+        let dir = root.join(name);
         // Reject a substituted command or handbook before starting any profile process.
         if let Some(old) = saved {
+            ensure!(
+                old.get("delegates")
+                    .map_or(delegates.is_empty(), |prior| *prior == json!(delegates)),
+                "delegate profiles or skill manuals changed; restore them or start a new session"
+            );
             ensure!(
                 old["instructions"] == cfg.instructions
                     && old["tools"] == json!(cfg.tools)
@@ -109,19 +166,7 @@ impl Profile {
                 .await
                 .context("previously read skill changed")?;
         }
-        let mut names = HashSet::new();
-        for tool in &cfg.tools {
-            ensure!(
-                BUILTINS.contains(&tool.as_str()),
-                "{name}: unknown built-in {tool}"
-            );
-            ensure!(names.insert(tool.as_str()), "{name}: duplicate tool {tool}");
-        }
-        ensure!(
-            skills.is_empty() || names.contains("read"),
-            "{name}: skills require read"
-        );
-        names.extend(BUILTINS.iter().copied());
+        let mut names: HashSet<_> = BUILTINS.iter().copied().collect();
         names.extend(["monitor", "delegate"]);
         let mut servers = BTreeMap::new();
         let mut mcp_tools = Vec::new();
@@ -186,6 +231,7 @@ impl Profile {
             instructions: cfg.instructions,
             tools: cfg.tools,
             skills,
+            delegates,
             mcp_tools,
             config: cfg.mcp,
             servers,
@@ -193,8 +239,12 @@ impl Profile {
     }
 
     pub fn identity(&self) -> Value {
-        json!({"instructions":self.instructions,"tools":self.tools,"skills":self.skills,
-               "mcp":self.config,"schemas":self.mcp_tools})
+        let mut identity = json!({"instructions":self.instructions,"tools":self.tools,"skills":self.skills,
+               "mcp":self.config,"schemas":self.mcp_tools});
+        if !self.delegates.is_empty() {
+            identity["delegates"] = json!(self.delegates);
+        }
+        identity
     }
 
     pub async fn call(&mut self, name: &str, args: Value) -> Result<Value> {
@@ -243,6 +293,7 @@ fn skills(dir: &Path) -> Result<Vec<Skill>> {
             name,
             description,
             path,
+            base: None,
         });
     }
     skills.sort_by(|a, b| a.name.cmp(&b.name));
@@ -272,4 +323,31 @@ fn frontmatter(path: &Path) -> Result<(String, String)> {
         yaml.push('\n');
     }
     bail!("unterminated YAML frontmatter")
+}
+
+#[cfg(test)]
+#[test]
+fn delegate_identity_tracks_manual_contents_without_activating_nested_profiles() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let profile = root.path().join("review");
+    let skill = profile.join("skills/guide");
+    fs::create_dir_all(&skill)?;
+    fs::write(
+        profile.join("profile.toml"),
+        "instructions='Review only'\ntools=['read']\ndelegates=['not-installed']\n[mcp.offline]\ncommand=['not-installed']\ntools=['unused']",
+    )?;
+    let path = skill.join("SKILL.md");
+    let header = "---\nname: guide\ndescription: Review one module.\n---\n";
+    fs::write(&path, format!("{header}First revision."))?;
+    let names = ["review".into()];
+    let before = json!(delegates(root.path(), &names)?);
+    fs::write(&path, format!("{header}Second revision."))?;
+    let after = json!(delegates(root.path(), &names)?);
+    assert_ne!(
+        before["review"]["skills"][0]["base"],
+        after["review"]["skills"][0]["base"]
+    );
+    assert_eq!(after["review"]["tools"], json!(["read"]));
+    assert!(after["review"].get("mcp").is_none() && after["review"].get("delegates").is_none());
+    Ok(())
 }

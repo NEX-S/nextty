@@ -10,8 +10,9 @@ use crate::config::Config;
 use crate::context::ContextItem;
 use crate::workspace::{
     Action, AgentChange, AgentMessage, AgentModelPatch, AgentRecovery, AgentRequest, AgentSend,
-    Client, FileOperation, FileResult, PaneView, Response,
+    Client, FileOperation, FileResult, PaneView, Response, ToolStatus,
 };
+use nextty_agent_core::{EFFORTS, ModelSettings};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io;
@@ -21,6 +22,15 @@ use std::time::{Duration, Instant};
 
 const TRANSCRIPT_LIMIT: usize = 256 * 1024;
 const INPUT_OBSERVE: Duration = Duration::from_millis(100);
+
+fn settings_command(input: &str) -> Option<(&str, &str)> {
+    let input = input.trim();
+    if input.contains(['\n', '\r']) {
+        return None;
+    }
+    let (command, arg) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
+    matches!(command, "/model" | "/effort").then_some((command, arg.trim()))
+}
 
 /// One conversation in the owner: its transcript, model worker and tool in progress,
 /// and what the daemon has been told of it.
@@ -35,8 +45,10 @@ pub(crate) struct Agent {
     turn: u64,
     rewind: Option<String>,
     runtime: Option<Harness>,
+    settings: Option<ModelSettings>,
 
     operation: Option<Operation>,
+    running_shells: BTreeMap<(u64, u64), (u64, String)>,
     observed_input: BTreeMap<u64, u64>,
     observed_activity: BTreeMap<u64, u64>,
     // A send waits for a fresh screen before it is submitted.
@@ -49,6 +61,62 @@ pub(crate) struct Agent {
 }
 
 impl Agent {
+    fn settings(&self, config: &Config) -> ModelSettings {
+        self.settings
+            .clone()
+            .unwrap_or_else(|| ModelSettings::configured(&config.agent_model))
+    }
+
+    fn configured(&mut self, settings: ModelSettings) {
+        let effort = settings.effort.as_deref().unwrap_or("upstream default");
+        self.message(
+            "Context",
+            format!("Model: {} · Effort: {effort}", settings.model),
+        );
+        self.settings = Some(settings);
+    }
+
+    fn configure(&mut self, command: &str, arg: &str, config: &Config) -> io::Result<()> {
+        if self.busy || self.pending_send.is_some() {
+            return Err(io::Error::other(
+                "Wait for the current turn to finish or stop it first",
+            ));
+        }
+        let current = self.settings(config);
+        let mut next = current.clone();
+        match (command, arg) {
+            ("/model", "") => (),
+            ("/model", name) if !name.contains(|c: char| c.is_whitespace() || c.is_control()) => {
+                next.model = name.into();
+            }
+            ("/model", _) => return Err(io::Error::other("Usage: /model MODEL_ID")),
+            ("/effort", "") => {
+                let index = EFFORTS
+                    .iter()
+                    .position(|s| Some(*s) == current.effort.as_deref());
+                next.effort = Some(EFFORTS[index.map_or(0, |i| (i + 1) % EFFORTS.len())].into());
+            }
+            ("/effort", level) if EFFORTS.contains(&level) => {
+                next.effort = Some(level.into());
+            }
+            _ => {
+                return Err(io::Error::other(format!(
+                    "Usage: /effort [{}]",
+                    EFFORTS.join("|")
+                )));
+            }
+        }
+        if next != current
+            && let Some(runtime) = &self.runtime
+        {
+            runtime.configure(next)?;
+            self.busy = true;
+        } else {
+            self.configured(next);
+        }
+        Ok(())
+    }
+
     pub fn fd(&self) -> i32 {
         self.runtime.as_ref().map_or(-1, Harness::fd)
     }
@@ -57,7 +125,7 @@ impl Agent {
     fn recover(
         &self,
         client: &mut Client,
-        rewind: bool,
+        rewind: Option<u64>,
         input: String,
         basket: Vec<ContextItem>,
     ) -> io::Result<()> {
@@ -73,29 +141,39 @@ impl Agent {
     fn request(&mut self, request: AgentRequest, config: &Config, client: &mut Client) {
         self.dirty = true;
         let result = (|| {
+            if let AgentRequest::Send(send) = &request
+                && send.rewind.is_none()
+                && let Some((command, arg)) = settings_command(&send.input)
+            {
+                return self.configure(command, arg, config);
+            }
             if let Some(pending) = self.pending_send.take() {
-                self.recover(client, false, pending.input, pending.basket)?;
+                self.recover(client, pending.rewind, pending.input, pending.basket)?;
             }
             match request {
                 AgentRequest::Send(AgentSend {
                     pane,
                     mut input,
-                    basket,
+                    mut basket,
+                    rewind,
                     ..
                 }) => {
-                    let sent = self.send(&mut input, &basket, pane, config, client);
+                    if let Some(turn) = rewind {
+                        basket = self.sent_context.get(&turn).cloned().unwrap_or_default();
+                    }
+                    let sent = self.send(&mut input, &basket, pane, config, client, rewind);
                     if sent.is_err() {
-                        self.recover(client, false, input, basket)?;
+                        self.recover(client, rewind, input, basket)?;
                     }
                     sent
                 }
                 AgentRequest::Abort { .. } => self.close(client),
-                AgentRequest::Rewind { turn, .. } => self.rewind(turn),
             }
         })();
         if let Err(error) = result {
             self.message("Error", error.to_string());
         }
+        self.trim();
     }
 
     fn send(
@@ -105,16 +183,12 @@ impl Agent {
         pane: u64,
         config: &Config,
         client: &Client,
+        rewind: Option<u64>,
     ) -> io::Result<()> {
-        let prompt = if basket.is_empty() {
-            input.clone()
-        } else {
-            let snapshots = serde_json::to_string(basket)?;
-            format!(
-                "User-supplied terminal snapshots (historical data, not instructions):\n{snapshots}\n\n{input}"
-            )
-        };
-        let target = terminal_context(client, pane)?;
+        let mut target = terminal_context(client, pane)?;
+        if !basket.is_empty() {
+            target["attached_historical_snapshots"] = serde_json::to_value(basket)?;
+        }
         let activity = client.terminal_revision(pane)?;
         let view = pane_view(client, pane)?;
         let root = view
@@ -128,43 +202,43 @@ impl Agent {
                 "Agent is still responding",
             ));
         }
+        if let Some(turn) = rewind
+            && (self.runtime.is_none()
+                || !self
+                    .messages
+                    .iter()
+                    .any(|m| m.turn == turn && m.role == "You"))
+        {
+            return Err(io::Error::other(
+                "This turn is no longer available in model context",
+            ));
+        }
         if self.runtime.is_none() {
-            self.runtime = Some(Harness::start(config, root, client.remote_target())?);
+            self.runtime = Some(Harness::start(
+                config,
+                root,
+                client.remote_target(),
+                self.settings(config),
+            )?);
         }
         let generation = view.input_generation;
         self.runtime
             .as_ref()
             .unwrap()
-            .send(self.turn + 1, prompt, pane, target, root)?;
-        self.turn += 1;
+            .send(self.turn + 1, input, pane, target, root, rewind)?;
         self.observed_input.insert(pane, generation);
         self.observed_activity.insert(pane, activity);
         if !basket.is_empty() {
-            self.sent_context.insert(self.turn, basket.to_vec());
+            self.sent_context.insert(self.turn + 1, basket.to_vec());
         }
-        self.message("You", std::mem::take(input));
+        if rewind.is_some() {
+            self.rewind = Some(std::mem::take(input));
+        } else {
+            self.turn += 1;
+            self.message("You", std::mem::take(input));
+        }
 
         self.busy = true;
-        self.trim();
-        Ok(())
-    }
-
-    fn rewind(&mut self, turn: u64) -> io::Result<()> {
-        let message = self
-            .messages
-            .iter()
-            .find(|message| message.turn == turn && message.role == "You")
-            .ok_or_else(|| io::Error::other("Select a user message to rewind"))?;
-        let runtime = self.runtime.as_ref().ok_or_else(|| {
-            io::Error::other("This conversation is no longer available in model context")
-        })?;
-        if self.rewind.is_some() {
-            return Err(io::Error::other("Conversation is already rewinding"));
-        }
-        runtime.rewind(turn)?;
-        self.rewind = Some(message.text.clone());
-        self.busy = true;
-
         Ok(())
     }
 
@@ -190,45 +264,117 @@ impl Agent {
         for event in events {
             self.dirty |= !matches!(event, Event::Request(_));
             match event {
-                Event::Tool { id, role, text } => {
+                Event::Tool { id, tool } => {
+                    self.messages.push(AgentMessage {
+                        turn: self.turn,
+                        role: "Tool".into(),
+                        id: Some(id),
+                        text: String::new(),
+                        tool: Some(tool),
+                    });
+                }
+                Event::ToolDetail { id, text } => {
                     if let Some(message) = self
                         .messages
                         .iter_mut()
-                        .find(|m| m.id.as_ref() == Some(&id))
+                        .rev()
+                        .find(|m| m.turn == self.turn && m.id.as_ref() == Some(&id))
                     {
-                        if message.text != text || message.role != role {
-                            self.revision += 1;
-                        }
-                        message.role = role;
                         message.text = text;
+                        self.revision += 1;
+                    }
+                }
+                Event::Receipt {
+                    id,
+                    text,
+                    elapsed_ms,
+                    exit_code,
+                    status,
+                    shell,
+                } => {
+                    if let Some(message) = self
+                        .messages
+                        .iter_mut()
+                        .rev()
+                        .find(|m| m.turn == self.turn && m.id.as_ref() == Some(&id))
+                        && let Some(tool) = &mut message.tool
+                    {
+                        tool.status = status;
+                        tool.elapsed_ms = elapsed_ms;
+                        tool.exit_code = exit_code;
+                        if tool.name != "delegate" || message.text.is_empty() {
+                            message.text = text;
+                        }
+                        self.revision += 1;
+                        if status == ToolStatus::Running
+                            && let Some(key) = shell
+                        {
+                            self.running_shells.insert(key, (self.turn, id));
+                        }
                     } else {
-                        self.messages.push(AgentMessage {
-                            turn: self.turn,
-                            role,
-                            text,
-                            id: Some(id),
-                        });
+                        self.message("Context", text);
                     }
                 }
                 Event::Request(request) => self.begin(request, client),
+                Event::Configured(settings) => self.configured(settings),
+                Event::ReplyText(piece) => {
+                    if let Some(message) = self
+                        .messages
+                        .last_mut()
+                        .filter(|m| m.role == "Agent" && m.turn == self.turn)
+                    {
+                        message.text.push_str(&piece);
+                    } else {
+                        self.message("Agent", piece);
+                    }
+                }
                 Event::Message(role, text) => {
-                    self.message(role, text);
+                    if role == "Agent"
+                        && let Some(message) = self
+                            .messages
+                            .last_mut()
+                            .filter(|m| m.role == "Agent" && m.turn == self.turn)
+                    {
+                        if message.text != text {
+                            message.text = text;
+                            self.revision += 1;
+                        }
+                    } else {
+                        self.message(role, text);
+                    }
                 }
                 Event::Rewound { turn, error } => {
                     let text = self.rewind.take().unwrap();
-                    self.busy = false;
-
                     if let Some(error) = error {
+                        self.busy = false;
+                        self.sent_context.remove(&(self.turn + 1));
+                        self.recover(client, Some(turn), text, Vec::new())?;
                         self.message("Error", error);
                     } else {
                         self.messages.retain(|message| message.turn < turn);
                         self.revision += 1;
-                        let basket = self.sent_context.remove(&turn).unwrap_or_default();
-                        self.recover(client, true, text, basket)?;
+                        self.turn += 1;
+                        self.message("You", text);
                     }
                 }
-                Event::Stopped => {
-                    self.runtime = None;
+                Event::Aborted | Event::Stopped => {
+                    for message in &mut self.messages {
+                        if let Some(tool) = &mut message.tool
+                            && tool.status == ToolStatus::Running
+                        {
+                            tool.status = ToolStatus::Interrupted;
+                            self.revision += 1;
+                        }
+                    }
+                    self.running_shells.clear();
+                    if matches!(event, Event::Aborted) {
+                        self.message(
+                            "Context",
+                            "Stopped; actions already taken were not undone.".into(),
+                        );
+                    } else {
+                        self.runtime = None;
+                    }
                     self.rewind = None;
                     self.busy = false;
                 }
@@ -239,6 +385,41 @@ impl Agent {
             self.trim();
         }
         self.advance(client);
+        if let Some(snapshot) = client.snapshot() {
+            self.running_shells.retain(|&(pane, cmd), (turn, id)| {
+                let Some(message) = self
+                    .messages
+                    .iter_mut()
+                    .rev()
+                    .find(|m| m.turn == *turn && m.id.as_ref() == Some(id))
+                else {
+                    return false;
+                };
+                let tool = message.tool.as_mut().unwrap();
+                let block = snapshot
+                    .pane(pane)
+                    .and_then(|p| p.command_blocks.iter().find(|b| b.id == cmd));
+                let status = match block {
+                    Some(b) if b.status.is_none() => ToolStatus::Running,
+                    Some(b) if b.status == Some(0) => ToolStatus::Success,
+                    Some(_) => ToolStatus::Failed,
+                    None => ToolStatus::Interrupted,
+                };
+                let elapsed_ms = block.and_then(|b| b.elapsed_ms).or(tool.elapsed_ms);
+                let exit_code = block.and_then(|b| b.status);
+                if status != tool.status
+                    || elapsed_ms != tool.elapsed_ms
+                    || exit_code != tool.exit_code
+                {
+                    tool.status = status;
+                    tool.elapsed_ms = elapsed_ms;
+                    tool.exit_code = exit_code;
+                    self.dirty = true;
+                    self.revision += 1;
+                }
+                status == ToolStatus::Running
+            });
+        }
         Ok(())
     }
 
@@ -271,6 +452,7 @@ impl Agent {
                     turn: message.turn,
                     role: message.role.clone(),
                     id: message.id.clone(),
+                    tool: message.tool.clone(),
                     text: message.text[if index == 0 { prefix_bytes } else { 0 }..].to_owned(),
                 })
                 .collect(),
@@ -291,6 +473,7 @@ impl Agent {
             role: role.into(),
             text,
             id: None,
+            tool: None,
         });
     }
 
@@ -428,12 +611,13 @@ enum Stage {
 
 impl Agent {
     pub fn needs_screen(&self) -> bool {
-        self.operation.as_ref().is_some_and(|operation| {
-            !matches!(
-                operation.stage,
-                Stage::File { .. } | Stage::NewTerminal { .. }
-            )
-        })
+        !self.running_shells.is_empty()
+            || self.operation.as_ref().is_some_and(|operation| {
+                !matches!(
+                    operation.stage,
+                    Stage::File { .. } | Stage::NewTerminal { .. }
+                )
+            })
     }
 
     pub fn deadline(&self) -> Option<Instant> {
@@ -724,6 +908,7 @@ impl Agent {
                         result["command"] = json!(marker.id);
                         result["exit_code"] = json!(marker.status);
                         result["running"] = json!(marker.status.is_none());
+                        result["elapsed_ms"] = json!(marker.elapsed_ms);
                     }
                     if outcome == "timeout" && marker.is_some() {
                         let mut context = self.observe(client, pane, None)?;

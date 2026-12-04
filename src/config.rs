@@ -21,6 +21,7 @@ pub struct Config {
     pub tab_style: TabStyle,
     pub history_limit_bytes: u64,
     pub agent_base_url: String,
+    pub agent_key_file: Option<PathBuf>,
     pub agent_model: String,
     pub agent_profile: String,
 }
@@ -37,6 +38,7 @@ impl Default for Config {
             tab_style: TabStyle::Angled,
             history_limit_bytes: 1 << 30,
             agent_base_url: String::new(),
+            agent_key_file: None,
             agent_model: String::new(),
             agent_profile: String::new(),
         }
@@ -125,6 +127,13 @@ impl Config {
         match key {
             "font_family" => self.font_family = string()?.to_owned().into(),
             "agent_base_url" => self.agent_base_url = string()?.to_owned(),
+            "agent_key_file" => {
+                let path = PathBuf::from(string()?);
+                if !path.is_absolute() {
+                    return Err(io::Error::other("agent_key_file must be an absolute path"));
+                }
+                self.agent_key_file = Some(path);
+            }
             "agent_model" => self.agent_model = string()?.to_owned(),
             "agent_profile" => self.agent_profile = string()?.to_owned(),
             // Old Messages endpoints are not Responses endpoints. Existing terminal configs

@@ -172,7 +172,7 @@ fn clipboard_stream_crosses_chunk_boundaries_without_truncation() {
 }
 
 #[test]
-fn file_paste_edits_only_local_query_and_enter_inserts_the_path() {
+fn file_paste_edits_only_the_query_and_only_shift_enter_inserts_the_path() {
     let directory = std::env::current_dir()
         .unwrap()
         .join(format!("target/tui-file-input-{}", std::process::id()));
@@ -204,7 +204,7 @@ fn file_paste_edits_only_local_query_and_enter_inserts_the_path() {
         std::thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(files.selected().unwrap().path, file);
-    frontend.panel_bytes(b"l").unwrap();
+    frontend.panel_bytes(b"\r").unwrap();
     assert!(frontend.ui.file_preview_open());
     frontend.input(Input::Bytes(b"\x1b"[..].into())).unwrap();
     assert!(!frontend.ui.file_preview_open());
@@ -212,12 +212,15 @@ fn file_paste_edits_only_local_query_and_enter_inserts_the_path() {
         actions(&mut frontend.client, &mut peer)[..],
         [Action::Resize(_)]
     ));
-    frontend.panel_bytes(b"\r").unwrap();
+    frontend.panel_bytes(b"\x1b[13;2u").unwrap();
     assert!(frontend.ui.files_open);
     let [Action::Input { data, .. }] = &actions(&mut frontend.client, &mut peer)[..] else {
-        panic!("Enter should insert the selected path once");
+        panic!("Shift+Enter should insert the selected path once");
     };
-    assert_eq!(data, file.to_string_lossy().as_bytes());
+    assert_eq!(
+        data,
+        format!("'{}'", file.display().to_string().replace('\'', "'\\''")).as_bytes()
+    );
     drop(frontend);
     std::fs::remove_dir_all(directory).unwrap();
 }
@@ -266,8 +269,8 @@ fn file_click_resizes_the_existing_pane_and_drag_only_edits_the_agent_draft() {
     frontend.panel_bytes(b"\x13").unwrap();
     assert_eq!(std::fs::read_to_string(&doc).unwrap(), "中first document");
     let session = frontend.ui.agent.active_mut();
-    session.model.insert("before after").unwrap();
-    session.model.cursor = 7;
+    session.composer.insert("before after").unwrap();
+    session.composer.cursor = 7;
     mouse(&mut frontend, PointerKind::Press(0), 2, 2);
     mouse(
         &mut frontend,
@@ -275,15 +278,19 @@ fn file_click_resizes_the_existing_pane_and_drag_only_edits_the_agent_draft() {
         layout.left + 1,
         full - 1,
     );
+    mouse(&mut frontend, PointerKind::Motion, layout.agent.x + 2, 2);
+    assert!(frontend.ui.file_over_agent);
+    assert!(frontend.ui.focus == Focus::Files);
     mouse(
         &mut frontend,
         PointerKind::Release(0),
         layout.agent.x + 2,
         2,
     );
+    assert!(!frontend.ui.file_over_agent);
     assert!(frontend.ui.focus == Focus::Editor);
     assert_eq!(
-        frontend.ui.agent.active().model.input,
+        frontend.ui.agent.active().composer.input,
         format!(
             "before @{} after",
             serde_json::to_string(&reference).unwrap()
@@ -308,7 +315,7 @@ fn agent_editor_takes_whole_characters_and_replaces_invalid_bytes() {
             frontend.input(event).unwrap();
         }
     }
-    assert_eq!(frontend.ui.agent.active().model.input, "a\u{fffd}中béx");
+    assert_eq!(frontend.ui.agent.active().composer.input, "a\u{fffd}中béx");
     assert!(frontend.running);
 }
 
@@ -387,7 +394,7 @@ fn modal_overlays_restore_terminal_and_agent_rows_without_clearing_the_screen() 
         .ui
         .agent
         .active_mut()
-        .model
+        .composer
         .insert("keep this Agent draft")
         .unwrap();
     let mut screen = Core::new(host, 0xcccccc, 0x202020);

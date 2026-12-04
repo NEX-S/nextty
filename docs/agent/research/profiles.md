@@ -1,16 +1,32 @@
-# 四套既有工作流提供了哪些设计依据
+# What four existing workflows taught us
 
-本文保留对四个本地仓库的取样，不定义它们的兼容格式。对外发布配置请使用[原生 profile 契约](../profiles.md)；下面的名字是使用场景，不是宿主内置的四种角色。
+This sample of four local repositories does not define a compatibility format. Publish configurations using the [native profile contract](../profiles.md). The names below are use cases, not four built-in host roles.
 
-## 从本机仓库实际看到了什么
+## Read-only observations
 
-以下是 2026-12-02 对 本地工作区中的四个目录的只读取样。dev 和 ba 的 README、部分模板有未提交改动；下文描述**当时的工作树**，不能用 HEAD 代替。没有执行安装器、加载 hooks，或读取凭据、流量和历史数据库。
+On 2026-12-02 we inspected four local directories read-only. The dev and ba READMEs and some templates had uncommitted edits: this describes the **working trees at the time**, not HEAD alone. No installers ran, no hooks loaded, and no credentials, traffic or history databases were read.
 
-- **claude-dev**：`README.md` 区分了三种宿主接入：Claude 用独立配置根，Codex 用 profile，Grok 注入规则。`templates/agents/review.md` 把只读审查与实施分开，`templates/skills/develop/SKILL.md` 是按需路线。根规则、一个明确的委派问题、验收标准值得保留；三个安装目标、每种客户端的 agent 格式以及原有宽权限启动参数不用迁入。基线 HEAD `1b3b2d446040`；工作树 README 的 SHA-256 为 `f2aca101ab4ec2a9bed18c158b89d27a9db4f9b1a0bbff299c6d1cc92c5fd006`。
-- **claude-rt**：固定树 `af6e3c674e03` 中，`.claude/agents/`、`.claude/skills/`、`hooks/`、`.mcp.json` 和 `records.ts` 共存。这足以区分静态指导材料、可执行集成和运行数据，无需打开任何秘密或导入工具。新 `rt` 只处理**用户已有的脱敏记录、告警分诊和防护缺口**。不移植攻击能力、外部连接、自动 hook、旧数据库或凭据；名称沿用，能力不是旧配置的超集。
-- **claude-ba**：`README.md` 的「程序数据面」把不可变 snapshot、绑定 snapshot 的 overlay 和可追到原行的有界查询分开，并指出截断不表示不存在。这比把反汇编全文塞入 prompt 更有用。迁入的是“样本摘要、位置、证据、未证实项”这种交付习惯；分析器及其缓存留在原项目。首版只查自有 ELF 元数据和已有离线报告，不运行样本。HEAD `68b4ca397416`；工作树 README 的 SHA-256 为 `be9081585b4deb0314beaecd8dbca1dc747393f678d2f1fb1685bea7ebfd91f5`。
-- **claude-oa**：取样目录无 Git 元数据。`README.md` 说明三份技能分别处理 resume、claim、record；`facts.ts` 列出 `component, claim, fact` 三个字段。这种“声明与终局观察分开”的习惯适合开源依赖审计；但终局记录不能恢复正在执行的命令，不宜兼任会话日志。首版输出组件版本、声明和出处，不另建 facts 服务，也不覆写原 JSONL。工作树 README 的 SHA-256 为 `9d2b2925d2765897e9b84f9464789d2363ef69d40b7f014613b1e444f17533fc`。
+- **claude-dev:** `README.md` distinguishes three integrations: an independent configuration root for Claude, profiles for Codex and injected rules for Grok. `templates/agents/review.md` separates read-only review from implementation; `templates/skills/develop/SKILL.md` is an on-demand procedure. Keep root rules, a clear delegated question and acceptance criteria. Do not port the three install targets, per-client agent formats or broad-permission startup flags. Baseline HEAD `1b3b2d446040`; worktree README SHA-256 `f2aca101ab4ec2a9bed18c158b89d27a9db4f9b1a0bbff299c6d1cc92c5fd006`.
+- **claude-rt:** At `af6e3c674e03`, `.claude/agents/`, `.claude/skills/`, `hooks/`, `.mcp.json` and `records.ts` coexist. This distinguishes static guides, executable integrations and runtime data without opening secrets or importing tools. The new `rt` scope is **existing sanitized records, alert triage and defensive gaps**. Do not port offensive capabilities, external connections, automatic hooks, old databases or credentials. Reusing a name does not make it a capability superset.
+- **claude-ba:** The README's program data plane separates immutable snapshots, snapshot-bound overlays and bounded queries traceable to original rows. Truncation is not evidence of absence. This is more useful than putting full disassembly in the prompt. Borrow the practice of reporting sample digest, location, evidence and unverified claims; leave the analyzer and cache in their project. The first version reads owned ELF metadata and existing offline reports without running samples. HEAD `68b4ca397416`; worktree README SHA-256 `be9081585b4deb0314beaecd8dbca1dc747393f678d2f1fb1685bea7ebfd91f5`.
+- **claude-oa:** No Git metadata was present. Its README describes three skills for resume, claim and record. `facts.ts` lists `component, claim, fact`. Separating claims and final observations suits open-source dependency audits, but an end-state record cannot resume a running command or double as a session log. Report component versions, claims and sources without creating another facts service or overwriting the original JSONL. Worktree README SHA-256 `9d2b2925d2765897e9b84f9464789d2363ef69d40b7f014613b1e444f17533fc`.
 
-## 对原生设计的影响
+## Effect on native profiles
 
-开发任务需要改文件、跑回归，而告警分诊和许可证核对都可以只读；二者的差别在交付标准，不一定在工具数量。长手册和可调用的外部工具解决不同问题，应分别进入 Skill 与 MCP。取样不代表自动迁移承诺，也不需要给这四套工作流造四个执行器。
+Development changes files and runs regressions; alert triage and license checks can be read-only. The difference is in delivery criteria, not necessarily tool count. Long manuals and callable external tools solve different problems and belong in Skills and MCP respectively. Sampling is not a promise of automatic migration or a reason to build four executors.
+
+## Is Claude Dynamic Workflows the missing layer?
+
+**No, not for selecting these four workflows.** In the [official guide](https://code.claude.com/docs/en/workflows.md) ([local snapshot](../../../references/agents/material/claude/workflows.md), 2026-12-04), a Skill supplies instructions that the model follows. A dynamic workflow is JavaScript executed by a background runtime: the script controls branching, fan-out and intermediate values. The script has no direct shell or filesystem access; workers perform actions under the session's tool permission checks. Approving the script is not permission to write anywhere. This describes the documented product, not the implementation of the archived CLI package.
+
+The difference matters on restart. In the guide's A/B/C/D example, B fails. Relaunch can reuse A but run B, C and D again, even if C and D finished. Earlier file changes survive. A repeatable plan does **not** make a command repeatable. By contrast, none of the four profile shapes requires an executable plan: change the dev acceptance test, the rt evidence requirement, the ba sample identity or the oa provenance requirement without changing the executor. A directory-only recheck on 2026-12-04 found the three recorded Git revisions unchanged and no Git metadata at the oa root; no local hooks or integrations were launched.
+
+Reconsider scripts for a recurrent repository migration with independent batches, versioned inputs and a machine-checkable join. Compare a checked-in script plus ordinary tools with parent-directed delegation on that same migration. Measure completeness, repeated writes after interruption, elapsed time and total tokens. The [offline comparison](workflow-eval.md) exercised interruption and changes to a shared input; retaining versioned results helped without a new script runtime. Explicit swarm selects the existing delegation mechanism, not a higher reasoning level or a script interpreter.
+
+## Native composition across five profiles
+
+The 2026-12-05 reassessment adds **claude-pa** (local README, HEAD `a8af48bf9fb2`). It chooses a Skill by package type, records facts in a workspace ledger and can hand an artifact to a different specialist. Its README explicitly rules out a graph runtime and a second task database. Device authorization and the package analyzer are separate domain integrations; neither was loaded or exercised.
+
+For **dev**, one independent reviewer is a first-class assignment; multi-module edits and a parent regression check need no standing team. For **pa**, select the applicable manual and pass versioned text findings to a named reviewer. For **ba**, keep its snapshot-bound evidence store at the root and give reviewers the relevant excerpts; a text worker is not a binary analyzer. For **rt**, a review of sanitized incident records can use the same pattern; lifecycle hooks are not implicit Skill steps or delegated privileges. For **oa**, existing records can substantiate an audit conclusion, but they are not receipts for an interrupted command.
+
+This covers the **coordination patterns**, not end-to-end parity for the five projects. No third-party hooks, devices, credentials, data stores, installers or original profile formats were imported. The [product experiment](workflow-eval.md#integrated-profile-experiment) tested these orchestration primitives with synthetic files, not those integrations.

@@ -1,10 +1,9 @@
 use crate::input::keysym;
 use crate::panel::{ACCENT as GREEN, INK, MUTED};
-use crate::system_stats::{MIB, Process, ResourceTrend, SystemStats, dash, percent};
+use crate::system_stats::{MIB, Process, ResourceTrend, SystemStats, dash, gib, percent};
 use crate::ui::TextField;
 use crate::width::{fit_label, scalar_width, text_width};
-use crate::workspace::{PaneId, Snapshot};
-use std::{io, time::Instant};
+use std::io;
 
 const RANGES: [(u32, &str); 4] = [(60, "60s"), (300, "5m"), (900, "15m"), (3600, "1h")];
 
@@ -17,24 +16,48 @@ pub(crate) fn series_color(name: &str) -> u32 {
 }
 
 fn trend_value(value: Option<f32>, unit: &str) -> String {
-    dash(value, |v| {
-        if unit == "MiB/s" && v < 1. {
-            format!("{:.0}KiB/s", v * 1024.)
-        } else {
-            format!("{v:.1}{unit}")
-        }
+    dash(value, |v| match unit {
+        "MiB/s" if v < 1. => format!("{:.0} KiB/s", v * 1024.),
+        "MiB/s" => format!("{v:.1} MiB/s"),
+        _ => format!("{v:.1}{unit}"),
     })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Page {
+    Cpu,
+    Memory,
+    Swap,
+    Disk,
+    Network,
+    Processes,
+}
+
+const PAGES: [(Page, &str, &str); 6] = [
+    (Page::Cpu, "CPU", "C"),
+    (Page::Memory, "MEM", "M"),
+    (Page::Swap, "SWAP", "S"),
+    (Page::Disk, "DISK", "D"),
+    (Page::Network, "NETWORK", "N"),
+    (Page::Processes, "PROCESS", "P"),
+];
+
+impl Page {
+    fn step(self, forward: bool) -> Self {
+        let i = PAGES.iter().position(|&(page, ..)| page == self).unwrap();
+        let delta = if forward { 1 } else { PAGES.len() - 1 };
+        PAGES[(i + delta) % PAGES.len()].0
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
     Close,
-    Tab(u8),
+    Tab(Page),
     Range(u32),
     Sort(u8),
     Search,
     Process(u32),
-    Task(PaneId),
 }
 
 pub(crate) struct Text {
@@ -176,6 +199,73 @@ impl View {
         }
         y
     }
+    fn facts(&mut self, x: u16, mut y: i32, width: u16, facts: &[(&str, String)]) -> i32 {
+        let mut offset = 0;
+        for (key, value) in facts.iter().filter(|(key, _)| !key.is_empty()) {
+            let label = text_width(key) as u16;
+            let cells = label + 1 + text_width(value) as u16;
+            if offset != 0 && offset + cells > width {
+                offset = 0;
+                y += 1;
+            }
+            if cells > width {
+                y = self.lines(x, y, width, key, MUTED);
+                y = self.lines(x, y, width, value, INK);
+            } else {
+                self.text(x + offset, y, label, *key, MUTED);
+                self.text(x + offset + label + 1, y, cells - label - 1, value, INK);
+                offset += cells + 3;
+            }
+        }
+        y + i32::from(offset != 0)
+    }
+    fn table<const N: usize>(
+        &mut self,
+        x: u16,
+        mut y: i32,
+        width: u16,
+        headings: [&str; N],
+        rows: &[[String; N]],
+    ) -> i32 {
+        let cells = || {
+            std::iter::once(headings)
+                .chain(rows.iter().map(|row| row.each_ref().map(String::as_str)))
+        };
+        let mut widths = [0; N];
+        for row in cells() {
+            for (w, value) in widths.iter_mut().zip(row) {
+                *w = (*w).max(text_width(value) as u16);
+            }
+        }
+        let needed = widths.iter().sum::<u16>() + 2 * (N as u16 - 1);
+        if needed > width {
+            for row in rows {
+                y = self.lines(x, y, width, &row[0], INK);
+                for i in 1..N {
+                    y = self.lines(
+                        x + 1,
+                        y,
+                        width - 1,
+                        &format!("{}  {}", headings[i], row[i]),
+                        MUTED,
+                    );
+                }
+            }
+            return y;
+        }
+        widths[0] += width - needed;
+        for (i, row) in cells().enumerate() {
+            let mut col = x;
+            for (j, value) in row.into_iter().enumerate() {
+                let len = text_width(value) as u16;
+                let inset = if j == 0 { 0 } else { widths[j] - len };
+                self.text(col + inset, y, len, value, if i == 0 { MUTED } else { INK });
+                col += widths[j] + 2;
+            }
+            y += 1;
+        }
+        y
+    }
     fn details(&mut self, x: u16, mut y: i32, width: u16, rows: &[(&str, String)]) -> i32 {
         let key_width = (width / 2).min(24);
         let value_width = width.saturating_sub(key_width);
@@ -195,29 +285,15 @@ impl View {
     }
 }
 
-struct Task {
-    pane: PaneId,
-    tab: String,
-    command: String,
-    directory: String,
-    state: &'static str,
-    exit: Option<i32>,
-    command_id: Option<u64>,
-    elapsed_ms: Option<u64>,
-    sampled: Instant,
-}
-
 pub(crate) struct Monitor {
     pub stats: SystemStats,
-    pub jump: Option<PaneId>,
-    tasks: Vec<Task>,
     pub open: bool,
     pub height: u16,
     focus: Action,
     pub searching: bool,
     selecting_control: bool,
     pub dragging: bool,
-    tab: u8,
+    tab: Page,
     pub scroll: usize,
     pub range: u32,
     sort: u8,
@@ -237,15 +313,13 @@ impl Monitor {
     pub fn new() -> io::Result<Self> {
         Ok(Self {
             stats: SystemStats::new()?,
-            jump: None,
-            tasks: Vec::new(),
             open: false,
             height: 18,
-            focus: Action::Tab(0),
+            focus: Action::Tab(Page::Cpu),
             searching: false,
             selecting_control: true,
             dragging: false,
-            tab: 0,
+            tab: Page::Cpu,
             scroll: 0,
             range: 60,
             sort: 0,
@@ -265,62 +339,8 @@ impl Monitor {
     pub fn hit(&self, footer: bool, x: u16, y: u16) -> Option<Action> {
         hit_at(&self.hits[usize::from(footer)], x, y).map(|hit| hit.action)
     }
-    pub fn set_workspace(&mut self, snapshot: &Snapshot) {
-        let previous = std::mem::take(&mut self.tasks);
-        for pane in &snapshot.panes {
-            let block = pane
-                .command_blocks
-                .iter()
-                .rev()
-                .find(|block| block.has_output || block.status.is_some());
-            let command_id = block.map(|block| block.id);
-            let elapsed_ms = block.and_then(|block| block.elapsed_ms);
-            let exit = block.and_then(|block| block.status);
-            let running = block.is_some_and(|block| !block.complete && block.status.is_none())
-                && pane.shell_prompt.is_none();
-            let state = match exit {
-                Some(0) => "Completed",
-                Some(_) => "Failed",
-                None if running => "Running",
-                None if pane.shell_prompt.is_some() => "Idle",
-                None => "Unknown",
-            };
-            // The elapsed time of a running command counts from when it was last observed.
-            let sampled = previous
-                .iter()
-                .find(|task| {
-                    (task.pane, task.command_id, task.elapsed_ms)
-                        == (pane.id, command_id, elapsed_ms)
-                })
-                .map_or_else(Instant::now, |task| task.sampled);
-            let command = match (&pane.process.foreground_argv, block) {
-                (Some(args), _) if running || block.is_none() => args.join(" "),
-                (_, Some(block)) => format!("Command #{}", block.id),
-                _ => pane.title.clone(),
-            };
-            self.tasks.push(Task {
-                pane: pane.id,
-                tab: snapshot
-                    .tabs
-                    .iter()
-                    .find(|tab| tab.id == pane.tab)
-                    .map_or_else(|| pane.tab.to_string(), |tab| tab.title.clone()),
-                command,
-                directory: pane.cwd.as_deref().map_or_else(
-                    || "unavailable".into(),
-                    |cwd| cwd.to_string_lossy().into_owned(),
-                ),
-                state,
-                exit,
-                command_id,
-                elapsed_ms,
-                sampled,
-            });
-        }
-        if matches!(self.focus, Action::Task(pane) if !self.tasks.iter().any(|task| task.pane == pane))
-        {
-            self.focus = Action::Tab(7);
-        }
+    fn show_ranges(&self, width: u16) -> bool {
+        self.tab != Page::Processes && width >= 25
     }
 
     pub fn footer(
@@ -343,7 +363,7 @@ impl Monitor {
         let icon = crate::panel::expand_icon(self.open);
         view.button(arrow, 0, 3, icon, toggle, false);
         if self.open {
-            if width >= 25 {
+            if self.show_ranges(width) {
                 let mut x = width - 25;
                 for (seconds, label) in RANGES {
                     let cells = label.len() as u16 + 2;
@@ -353,24 +373,30 @@ impl Monitor {
                 }
             }
         } else {
-            let mut x = arrow;
-            for (label, tab) in self.stats.summary.iter().zip([1, 2, 3, 5]).rev() {
-                let cells = text_width(label) as u16 + 2;
-                if cells > x {
-                    break;
-                }
-                x -= cells;
-                view.button(x, 0, cells, label, Action::Tab(tab), false);
-            }
             let prefix = match (controller, remote) {
                 (true, false) => "",
                 (true, true) => "Local",
                 (false, false) => "Read-only",
                 (false, true) => "Read-only · Local",
             };
-            let cells = text_width(prefix) as u16 + 1;
-            if !prefix.is_empty() && cells <= x {
-                view.text(x - cells, 0, cells, prefix, MUTED);
+            let prefix_cells = (text_width(prefix) as u16) + u16::from(!prefix.is_empty());
+            let mut x = arrow;
+            for (label, tab) in self
+                .stats
+                .summary
+                .iter()
+                .zip([Page::Cpu, Page::Memory, Page::Disk, Page::Swap])
+                .rev()
+            {
+                let cells = text_width(label) as u16 + 2;
+                if cells + prefix_cells > x {
+                    break;
+                }
+                x -= cells;
+                view.button(x, 0, cells, label, Action::Tab(tab), false);
+            }
+            if prefix_cells != 0 && prefix_cells <= x {
+                view.text(x - prefix_cells, 0, prefix_cells, prefix, MUTED);
             }
         }
         view.hover(pointer.map(|x| (x, 0)));
@@ -405,7 +431,12 @@ impl Monitor {
     }
     pub fn rows(&self, total: u16) -> u16 {
         if self.open {
-            self.height.min(total.saturating_sub(6))
+            let rows = self.height.min(total.saturating_sub(6));
+            if total.saturating_sub(rows) < 10 {
+                total
+            } else {
+                rows
+            }
         } else {
             0
         }
@@ -416,10 +447,6 @@ impl Monitor {
         self.selecting_control = false;
         self.reveal = true;
         match action {
-            Action::Task(pane) => {
-                self.jump = Some(pane);
-                self.open = false;
-            }
             Action::Close => self.open = false,
             Action::Tab(tab) => {
                 self.open = true;
@@ -451,7 +478,7 @@ impl Monitor {
     }
     /// Scans processes and reads the selected one's details only while the process page is visible.
     fn sync_stats(&mut self) {
-        let visible = self.open && self.tab == 6;
+        let visible = self.open && self.tab == Page::Processes;
         if visible {
             self.rebuild_processes();
         }
@@ -499,11 +526,11 @@ impl Monitor {
     }
     /// The controls Tab and j/k cycle through; a list is one stop, at its focused row.
     fn controls(&mut self) -> Vec<Action> {
-        let mut controls: Vec<_> = (0..8).map(Action::Tab).collect();
-        if self.width >= 24 {
+        let mut controls: Vec<_> = PAGES.iter().map(|&(page, ..)| Action::Tab(page)).collect();
+        if self.show_ranges(self.width) {
             controls.extend(RANGES.map(|(seconds, _)| Action::Range(seconds)));
         }
-        if self.tab == 6 {
+        if self.tab == Page::Processes {
             controls.push(Action::Search);
             let (_, body_width) = body_span(self.width);
             if body_width >= 26 {
@@ -522,13 +549,6 @@ impl Monitor {
                 .or(self.selected.map(|selected| selected.0).filter(listed))
                 .or_else(|| rows.clone().next().map(|p| p.pid));
             controls.extend(pid.map(Action::Process));
-        }
-        if self.tab == 7 {
-            let pane = match self.focus {
-                Action::Task(pane) => Some(pane),
-                _ => self.tasks.first().map(|task| task.pane),
-            };
-            controls.extend(pane.map(Action::Task));
         }
         controls
     }
@@ -601,45 +621,52 @@ impl Monitor {
             0x6c | keysym::RETURN | 0x20 => self.action(self.focus),
             _ if delta != 0 => match self.focus {
                 Action::Tab(tab) if delta.abs() == 1 => {
-                    self.action(Action::Tab((tab + if delta > 0 { 1 } else { 7 }) % 8));
+                    self.action(Action::Tab(tab.step(delta > 0)));
                 }
                 Action::Process(_) => self.move_process(delta),
-                Action::Task(pane) => {
-                    if let Some(index) = self.tasks.iter().position(|task| task.pane == pane) {
-                        let index = index.saturating_add_signed(delta).min(self.tasks.len() - 1);
-                        self.focus = Action::Task(self.tasks[index].pane);
-                        self.reveal = true;
-                    }
-                }
                 _ => self.scroll = self.scroll.saturating_add_signed(delta),
             },
-            keysym::LEFT => self.focus = Action::Tab(self.tab),
-            keysym::RIGHT if matches!(self.focus, Action::Tab(_)) => {
-                self.focus = self
-                    .controls()
-                    .into_iter()
-                    .find(|action| !matches!(action, Action::Tab(_)))
-                    .unwrap_or(Action::Tab(self.tab));
-                self.reveal = true;
-            }
-            keysym::RIGHT => self.cycle(false),
-            0x2f if self.tab == 6 => self.action(Action::Search),
+            keysym::LEFT | keysym::RIGHT => match self.focus {
+                Action::Tab(tab) => self.action(Action::Tab(tab.step(symbol == keysym::RIGHT))),
+                _ if symbol == keysym::LEFT => self.focus = Action::Tab(self.tab),
+                _ => self.cycle(false),
+            },
+            0x2f if self.tab == Page::Processes => self.action(Action::Search),
             _ => (),
         }
     }
     fn graph(
         &self,
         view: &mut View,
-        x: u16,
         y: i32,
-        width: u16,
-        height: u16,
-        mut series: Vec<ResourceTrend>,
-    ) {
-        if width < 10 {
-            return;
-        }
+        title: &str,
+        series: Vec<ResourceTrend>,
+        primary: Option<String>,
+    ) -> i32 {
+        let (x, width) = body_span(self.width);
+        let split = width >= 52;
+        let reading_width = if split {
+            (width / 4).clamp(16, 28)
+        } else {
+            width
+        };
         let first = &series[0];
+        let mut bottom = view.lines(x, y, reading_width, title, MUTED);
+        if series.len() == 1 {
+            let value = primary.unwrap_or_else(|| trend_value(first.value, first.unit));
+            bottom = view.lines(x, bottom, reading_width, &value, series_color(first.name));
+        } else {
+            for trend in &series {
+                let value = format!("{}  {}", trend.name, trend_value(trend.value, trend.unit));
+                bottom = view.lines(x, bottom, reading_width, &value, series_color(trend.name));
+            }
+        }
+        let (x, y, width) = if split {
+            (x + reading_width + 2, y, width - reading_width - 2)
+        } else {
+            (x, bottom, width)
+        };
+        let height = 3;
         let percent_unit = first.unit == "%";
         let maximum = if percent_unit {
             100.
@@ -651,29 +678,6 @@ impl Monitor {
                 .fold(0.125, f32::max);
             peak.log2().ceil().exp2()
         };
-        let title = match (series.len(), first.name) {
-            (2, "RX") => first.summary.as_str(),
-            (2, "READ") => "DISK I/O",
-            (2, "IN") => "SWAP I/O",
-            _ => first.name,
-        };
-        if series.len() == 1 {
-            let value = trend_value(first.value, first.unit);
-            let value_width = (text_width(&value) as u16).min(width - 5);
-            let color = series_color(first.name);
-            view.text(x, y, width - value_width - 1, title, INK);
-            view.text(x + width - value_width, y, value_width, value, color);
-            let summary = std::mem::take(&mut series[0].summary);
-            view.text(x, y + 1, width, summary, MUTED);
-        } else {
-            view.text(x, y, width, title, INK);
-            let columns = width / series.len() as u16;
-            for (i, trend) in series.iter().enumerate() {
-                let label = format!("{} {}", trend.name, trend_value(trend.value, trend.unit));
-                let color = series_color(trend.name);
-                view.text(x + i as u16 * columns, y + 1, columns, label, color);
-            }
-        }
         let scale = if percent_unit {
             "100%".into()
         } else if maximum < 1. {
@@ -681,9 +685,10 @@ impl Monitor {
         } else {
             format!("{maximum:.0}M")
         };
-        view.text(x, y + 2, 5, scale, MUTED);
-        view.text(x, y + 1 + i32::from(height), 5, "0", MUTED);
-        let (plot_x, plot_width, axis_y) = (x + 5, width - 5, y + i32::from(height) + 2);
+        let axis = (text_width(&scale) as u16 + 1).min(width - 2);
+        let (plot_x, plot_width, axis_y) = (x + axis, width - axis, y + i32::from(height));
+        view.text(x, y, axis - 1, scale, MUTED);
+        view.text(x, axis_y - 1, axis - 1, "0", MUTED);
         // Choose tick spacing from the actual plot width so labels never collide.
         let target = self
             .range
@@ -712,17 +717,18 @@ impl Monitor {
             .iter()
             .all(|trend| trend.points.iter().all(|(_, value)| value.is_none()))
         {
-            let middle = y + 2 + i32::from(height / 2);
+            let middle = y + i32::from(height / 2);
             view.text(plot_x, middle, plot_width, "Waiting for samples", MUTED);
         }
         view.plots.push(Plot {
             x: plot_x,
-            y: y + 2,
+            y,
             width: plot_width,
             height,
             maximum,
             series,
         });
+        bottom.max(axis_y + 1)
     }
     fn follow_process(&mut self, hits: &[Hit]) {
         let pid = match self.focus {
@@ -740,7 +746,13 @@ impl Monitor {
         }
         self.anchor = anchor;
     }
-    pub fn view(&mut self, width: u16, height: u16, pointer: Option<(u16, u16)>) -> View {
+    pub fn view(
+        &mut self,
+        width: u16,
+        height: u16,
+        remote: bool,
+        pointer: Option<(u16, u16)>,
+    ) -> View {
         let mut view = View {
             focus: Some(self.focus),
             ..View::default()
@@ -750,180 +762,149 @@ impl Monitor {
             return view;
         }
         self.width = width;
-        if self.tab == 6 {
+        if self.tab == Page::Processes {
             self.rebuild_processes();
         }
         let (x, w) = body_span(width);
         view.body_x = x;
-        let labels = [
-            ("Overview", "System"),
-            ("CPU", "CPU"),
-            ("Memory", "Mem"),
-            ("Disk", "Disk"),
-            ("Network", "Net"),
-            ("Swap", "Swap"),
-            ("Processes", "Procs"),
-            ("Tasks", "Tasks"),
-        ];
-        let spacing = if height >= 13 { 2 } else { 1 };
-        let first = usize::from(self.tab).saturating_sub(usize::from((height - 1) / spacing));
-        for (i, (long, short)) in labels.into_iter().enumerate().skip(first) {
-            let (tab, y) = (i as u8, (i - first) as u16 * spacing);
-            if y < height {
-                let label = if width >= 80 { long } else { short };
-                let selected = self.tab == tab;
-                view.button(1, i32::from(y), x - 2, label, Action::Tab(tab), selected);
-                if selected {
-                    view.text(0, i32::from(y), 1, "▎", GREEN);
-                }
+        let sample = &self.stats.sample;
+        let left = if remote {
+            view.text(0, 0, 6, " Local", MUTED);
+            6
+        } else {
+            1
+        };
+        let available = usize::from(width - left);
+        let names: usize = PAGES.iter().map(|(_, name, _)| name.len()).sum();
+        let compact = available < names + PAGES.len();
+        let extra = available - if compact { PAGES.len() } else { names };
+        let mut start = left;
+        for (i, (tab, name, short)) in PAGES.into_iter().enumerate() {
+            let label = if compact { short } else { name };
+            let len = label.len() as u16;
+            let pad = ((i + 1) * extra / PAGES.len() - i * extra / PAGES.len()) as u16;
+            let cells = len + pad;
+            let inset = pad / 2;
+            let color = if self.tab == tab { GREEN } else { MUTED };
+            let text = format!("{}{label}", " ".repeat(usize::from(inset)));
+            view.text(start, 0, cells, text, color);
+            view.texts.last_mut().unwrap().focused = self.focus == Action::Tab(tab);
+            if self.tab == tab {
+                view.text(start + inset, 1, len, "─".repeat(usize::from(len)), GREEN);
             }
+            for y in [0, 1] {
+                view.hits.push(Hit {
+                    x: start,
+                    y,
+                    width: cells,
+                    action: Action::Tab(tab),
+                });
+            }
+            start += cells;
         }
+        let height = height - 2;
         let mut body = View {
             focus: view.focus,
             ..View::default()
         };
-        // Wide windows put the details beside the graph, narrow ones below it.
-        let graph_width = if w >= 72 { w * 3 / 5 } else { w };
-        let side = graph_width < w;
-        let (dx, dw) = if side {
-            (x + graph_width + 3, w - graph_width - 3)
-        } else {
-            (x, w)
-        };
         let trends = |indices| self.stats.system_trends(self.range, indices);
-        let sample = &self.stats.sample;
         match self.tab {
-            0 => {
-                let columns = if w >= 54 { 2 } else { 1 };
-                let cw = (w - (columns - 1) * 2) / columns;
-                for (i, series) in [0..1, 1..2, 2..4, 4..5].into_iter().enumerate() {
-                    let (column, row) = (i as u16 % columns, i as u16 / columns);
-                    let gx = x + column * (cw + 2);
-                    self.graph(&mut body, gx, i32::from(row * 7), cw, 3, trends(series));
-                }
-                body.details(x, i32::from(4 / columns * 7), w, &sample.overview);
-            }
-            1 => {
-                self.graph(&mut body, x, 0, graph_width, 4, trends(0..1));
-                let y = if side {
-                    body.details(dx, 0, dw, &sample.cpu_details).max(7)
-                } else {
-                    7
-                };
-                let columns = (w / 24).clamp(1, 4);
-                let cw = w / columns;
+            Page::Cpu => {
+                let y = self.graph(&mut body, 0, "CPU utilization", trends(0..1), None);
+                let y = body.facts(x, y, w, &sample.cpu_details) + 1;
                 let cores = &sample.cpu_cores;
+                let title = if cores.is_empty() {
+                    "Logical cores".into()
+                } else {
+                    format!("Logical cores · {}", cores.len())
+                };
+                let y = body.lines(x, y, w, &title, INK);
+                if cores.is_empty() {
+                    body.text(x, y, w, "Waiting for core sample", MUTED);
+                }
+                let columns = (w / 15).clamp(1, 4);
+                let cell = (w - 3 * (columns - 1)) / columns;
+                let stacked = cell < 12;
                 for (i, (name, value)) in cores.iter().enumerate() {
-                    let column = x + (i as u16 % columns) * cw;
-                    let row = y + 1 + i as i32 / i32::from(columns);
-                    let label = match value {
-                        Some(value) => format!("{name:<6} {value:>3.0}%"),
-                        None => format!("{name:<6}    —"),
-                    };
-                    body.text(column, row, 11.min(cw), label, INK);
-                    let bar_width = cw.saturating_sub(13).min(20);
-                    let filled =
-                        value.map_or(0, |v| (v * f32::from(bar_width) / 100.).round() as u16);
-                    if bar_width > 0 {
-                        let bar = |width: u16, glyph: &str| glyph.repeat(usize::from(width));
-                        body.text(column + 12, row, bar_width, bar(bar_width, "─"), 0x46524a);
-                        if filled > 0 {
-                            body.text(column + 12, row, filled, bar(filled, "━"), GREEN);
-                        }
-                    }
-                }
-                if !side {
-                    let bottom = y + 2 + cores.len().div_ceil(usize::from(columns)) as i32;
-                    body.details(x, bottom, w, &sample.cpu_details);
+                    let col = x + i as u16 % columns * (cell + 3);
+                    let row = y + i as i32 / i32::from(columns) * (1 + i32::from(stacked));
+                    let value = percent(*value);
+                    let digits = text_width(&value) as u16;
+                    body.text(col, row, if stacked { cell } else { cell - 5 }, name, MUTED);
+                    body.text(
+                        col + cell - digits,
+                        row + i32::from(stacked),
+                        digits,
+                        value,
+                        INK,
+                    );
                 }
             }
-            2 => {
-                self.graph(&mut body, x, 0, graph_width, 5, trends(1..2));
-                let y = if side { 0 } else { 9 };
-                let y = body.details(dx, y, dw, &sample.memory_details);
-                body.lines(dx, y + 1, dw, "Available includes reclaimable cache", MUTED);
+            Page::Memory => {
+                let used = dash(sample.memory, |u| gib(u.used));
+                let y = self.graph(&mut body, 0, "Physical memory", trends(1..2), Some(used));
+                let facts = [
+                    ("Total", dash(sample.memory, |u| gib(u.total))),
+                    ("Used", trend_value(sample.values[1], "%")),
+                    ("Pressure · 10s", trend_value(sample.memory_pressure, "%")),
+                ];
+                let y = body.facts(x, y, w, &facts) + 1;
+                let [free, cached, buffers] = sample.memory_counters;
+                let counters = [
+                    ("Available", sample.memory.map(|u| u.available)),
+                    ("Free", free),
+                    ("Cached", cached),
+                    ("Buffers", buffers),
+                ]
+                .map(|(name, value)| [name.to_owned(), dash(value, gib)]);
+                body.table(x, y, w, ["Counter", "Amount"], &counters);
             }
-            3 => {
-                self.graph(&mut body, x, 0, graph_width, 4, trends(2..4));
-                let mut y = if side { 0 } else { 8 };
-                if sample.disks.is_empty() {
-                    body.text(dx, y, dw, "No physical disks", MUTED);
-                    y += 2;
-                }
-                for disk in &sample.disks {
-                    body.text(dx, y, dw, &disk.name, INK);
-                    let [read, write] = disk.rates.map(|rate| trend_value(rate, "MiB/s"));
-                    let rows = [
-                        ("Read", read),
-                        ("Write", write),
-                        ("Busy", percent(disk.utilization)),
+            Page::Swap => {
+                if self.stats.swap_disabled() {
+                    body.lines(x, 0, w, "Swap is disabled", MUTED);
+                } else {
+                    let used = dash(sample.swap, |u| gib(u.used));
+                    let y = self.graph(&mut body, 0, "Swap in use", trends(4..5), Some(used));
+                    let facts = [
+                        ("Total", dash(sample.swap, |u| gib(u.total))),
+                        ("Free", dash(sample.swap, |u| gib(u.available))),
+                        ("Used", trend_value(sample.values[4], "%")),
                     ];
-                    y = body.details(dx, y + 1, dw, &rows) + 1;
+                    let y = body.facts(x, y, w, &facts) + 1;
+                    self.graph(&mut body, y, "Paging traffic", trends(5..7), None);
                 }
-                body.details(x, y.max(8), w, &self.stats.disk_details());
             }
-            4 => {
-                if sample.networks.is_empty() {
-                    body.text(x, 0, w, "No physical network interfaces", MUTED);
+            Page::Disk => {
+                let y = self.graph(&mut body, 0, "Disk throughput", trends(2..4), None);
+                let [path, capacity, pressure, available] = self.stats.disk_details();
+                let mut y = body.facts(x, y, w, &[capacity, pressure]) + 1;
+                if sample.disks.is_empty() {
+                    y = body.lines(x, y, w, "No physical disks", MUTED);
+                } else {
+                    let rows: Vec<_> = sample
+                        .disks
+                        .iter()
+                        .map(|d| {
+                            let [read, write] = d.rates.map(|rate| trend_value(rate, "MiB/s"));
+                            [d.name.clone(), read, write, percent(d.utilization)]
+                        })
+                        .collect();
+                    y = body.table(x, y, w, ["Device", "Read", "Write", "Busy"], &rows);
                 }
-                let graph_height = height.saturating_sub(6).clamp(3, 4);
-                let below = i32::from(graph_height) + 4;
+                body.details(x, y + 1, w, &[path, available]);
+            }
+            Page::Network => {
+                if sample.networks.is_empty() {
+                    body.lines(x, 0, w, "No physical network interfaces", MUTED);
+                }
                 let mut y = 0;
                 for network in &sample.networks {
                     let trends = self.stats.network_trends(self.range, network);
-                    self.graph(&mut body, x, y, graph_width, graph_height, trends);
-                    let end = if side {
-                        body.details(dx, y, dw, &network.details())
-                    } else {
-                        body.details(x, y + below, w, &network.details())
-                    };
-                    y = end.max(y + below - 1) + 2;
+                    y = self.graph(&mut body, y, &network.name, trends, None);
+                    y = body.table(x, y + 1, w, ["Counter", "RX", "TX"], &network.counters()) + 1;
                 }
             }
-            5 => {
-                if self.stats.swap_disabled() {
-                    body.text(x, 0, w, "Swap is disabled", MUTED);
-                } else {
-                    let columns = if w >= 64 { 2 } else { 1 };
-                    let cw = (w - (columns - 1) * 3) / columns;
-                    self.graph(&mut body, x, 0, cw, 4, trends(4..5));
-                    let (rx, ry) = if columns == 2 {
-                        (x + cw + 3, 0)
-                    } else {
-                        (x, 8)
-                    };
-                    self.graph(&mut body, rx, ry, cw, 4, trends(5..7));
-                }
-            }
-            6 => self.process_view(&mut body, x, w),
-            _ => {
-                body.text(x, 0, w, "Terminal tasks · Enter jumps to pane", INK);
-                body.text(x, 1, w, "Latest observed command per pane", MUTED);
-                if self.tasks.is_empty() {
-                    body.text(x, 3, w, "No terminal panes", MUTED);
-                }
-                for (index, task) in self.tasks.iter().enumerate() {
-                    let y = 3 + index as i32 * 4;
-                    let action = Action::Task(task.pane);
-                    let label = format!("{} · {}", task.state, task.command);
-                    body.button(x, y, w, &label, action, self.focus == action);
-                    let running = match task.state {
-                        "Running" => task.sampled.elapsed().as_millis() as u64,
-                        _ => 0,
-                    };
-                    let elapsed = task.elapsed_ms.map_or_else(
-                        || "elapsed —".into(),
-                        |elapsed| format!("{:.1}s", (elapsed + running) as f64 / 1000.0),
-                    );
-                    let exit = dash(task.exit, |status| status.to_string());
-                    let details = format!(
-                        "Tab {} · Pane {} · exit {exit} · {elapsed}",
-                        task.tab, task.pane
-                    );
-                    body.text(x + 1, y + 1, w - 1, details, MUTED);
-                    body.text(x + 1, y + 2, w - 1, &task.directory, MUTED);
-                }
-            }
+            Page::Processes => self.process_view(&mut body, x, w),
         }
         let content_height = body
             .texts
@@ -944,7 +925,11 @@ impl Monitor {
         }
         self.follow_process(&body.hits);
         // Rows above `pinned` stay put; the rest scroll and are clipped below the pinned rows.
-        let pinned = if self.tab == 6 && height > 5 { 4 } else { 0 };
+        let pinned = if self.tab == Page::Processes && height > 5 {
+            4
+        } else {
+            0
+        };
         if std::mem::take(&mut self.reveal)
             && let Some(hit) = body.hits.iter().find(|hit| hit.action == self.focus)
         {
@@ -966,7 +951,7 @@ impl Monitor {
         let place = |y: i32| {
             let fixed = y < pinned;
             let y = if fixed { y } else { y + offset };
-            (y >= if fixed { 0 } else { pinned } && y < i32::from(height)).then_some(y)
+            (y >= if fixed { 0 } else { pinned } && y < i32::from(height)).then_some(y + 2)
         };
         view.texts.extend(body.texts.into_iter().filter_map(|text| {
             Some(Text {
@@ -975,8 +960,8 @@ impl Monitor {
             })
         }));
         for mut plot in body.plots {
-            plot.y += offset;
-            if plot.y < i32::from(height) && plot.y + i32::from(plot.height) > 0 {
+            plot.y += offset + 2;
+            if plot.y < i32::from(height) + 2 && plot.y + i32::from(plot.height) > 2 {
                 view.plots.push(plot);
             }
         }
@@ -987,13 +972,13 @@ impl Monitor {
             })
         }));
         if self.scroll > 0 {
-            view.text(width - 1, pinned, 1, "↑", MUTED);
+            view.text(width - 1, pinned + 2, 1, "↑", MUTED);
         }
         if content_height > self.scroll as i32 + i32::from(height) {
-            view.text(width - 1, i32::from(height - 1), 1, "↓", MUTED);
+            view.text(width - 1, i32::from(height + 1), 1, "↓", MUTED);
         }
         // Every process hit is kept for focus anchoring; text is built only for visible rows.
-        if self.tab == 6 {
+        if self.tab == Page::Processes {
             let columns = process_columns(w, self.sort);
             let processes = &self.stats.sample.processes;
             for hit in &view.hits {
@@ -1022,14 +1007,30 @@ impl Monitor {
         view
     }
     fn process_view(&self, body: &mut View, x: u16, width: u16) {
+        let all = &self.stats.sample.processes;
+        let mut summary = "Processes".to_owned();
+        if !all.is_empty() {
+            summary.push_str(&format!("  {}", all.len()));
+            if width >= 60 {
+                let running = all.iter().filter(|p| p.state == 'R').count();
+                let sleeping = all.iter().filter(|p| matches!(p.state, 'S' | 'D')).count();
+                let threads: u32 = all.iter().map(|p| p.threads).sum();
+                summary.push_str(&format!(
+                    "   Running {running}   Sleeping {sleeping}   Threads {threads}"
+                ));
+            }
+        }
+        body.text(x, 0, width, summary, INK);
         let filter = if self.searching {
             self.query.label("", usize::from(width.saturating_sub(2))).0
+        } else if self.query.text.is_empty() {
+            "⌕ Filter processes".into()
         } else {
-            format!("⌕ {}  / to search", self.query.text)
+            format!("⌕ {}", self.query.text)
         };
-        body.button(x, 0, width, &filter, Action::Search, self.searching);
+        body.button(x, 1, width, &filter, Action::Search, self.searching);
         let legend = "CPU: 1 core = 100% · RSS MiB · I/O MiB/s";
-        body.text(x, 1, width, legend, MUTED);
+        body.text(x, 2, width, legend, MUTED);
         if width < 26 {
             body.text(x, 3, width, "Widen for process list", MUTED);
             return;
@@ -1047,15 +1048,27 @@ impl Monitor {
                     (true, true) => format!("{label}▾"),
                     (true, false) => format!("{label}▴"),
                 };
-                let cells = (text_width(&label) as u16).min(cells) + 2;
+                let len = (text_width(&label) as u16).min(cells);
                 let selected = self.sort == sort;
-                body.button(column - 1, 3, cells, &label, Action::Sort(sort), selected);
+                body.button(
+                    column + cells - len - 1,
+                    3,
+                    len + 2,
+                    &label,
+                    Action::Sort(sort),
+                    selected,
+                );
             }
             column += cells + 1;
         }
         let processes = self.processes();
         if processes.len() == 0 {
-            body.text(x, 4, width, "No matches · waiting for samples", MUTED);
+            let empty = if all.is_empty() {
+                "Waiting for process sample"
+            } else {
+                "No matching processes"
+            };
+            body.text(x, 4, width, empty, MUTED);
             return;
         }
         let mut y = 4;
@@ -1102,10 +1115,8 @@ impl Monitor {
     }
 }
 
-/// Column and width of the page body, right of the tab labels.
 fn body_span(width: u16) -> (u16, u16) {
-    let x = if width >= 80 { 14 } else { 10 };
-    (x, width.saturating_sub(x + 1))
+    (2, width.saturating_sub(4))
 }
 
 /// Visible columns as (label, cells) in the order PID, COMMAND, CPU%, RSS, I/O; the last two are optional.
@@ -1114,13 +1125,13 @@ fn process_columns(width: u16, sort: u8) -> Vec<(&'static str, u16)> {
     let show_rss = inner >= 32;
     let show_io = inner >= 46 && (width >= 70 || sort == 2);
     let name_width = inner
-        .saturating_sub(7 + 6 + 2 + if show_rss { 9 } else { 0 } + if show_io { 10 } else { 0 });
+        .saturating_sub(7 + 6 + 2 + if show_rss { 9 } else { 0 } + if show_io { 11 } else { 0 });
     let mut columns = vec![("PID", 7), ("COMMAND", name_width), ("CPU%", 6)];
     if show_rss {
         columns.push(("RSS MiB", 8));
     }
     if show_io {
-        columns.push(("I/O MiB/s", 9));
+        columns.push(("I/O MiB/s", 10));
     }
     columns
 }
@@ -1140,9 +1151,14 @@ fn process_row(p: &Process, columns: &[(&str, u16)]) -> String {
         };
         let value = fit_label(&field, cells);
         row.push(' ');
-        row.push_str(&value);
         let padding = usize::from(cells).saturating_sub(text_width(&value));
-        row.extend(std::iter::repeat_n(' ', padding));
+        if index >= 2 {
+            row.extend(std::iter::repeat_n(' ', padding));
+        }
+        row.push_str(&value);
+        if index < 2 {
+            row.extend(std::iter::repeat_n(' ', padding));
+        }
     }
     row
 }
@@ -1156,13 +1172,16 @@ mod tests {
         let mut monitor = Monitor::new().unwrap();
         monitor.key(u32::from('/'), "/", false);
         monitor.toggle();
-        monitor.view(80, 18, None);
+        monitor.view(80, 18, false, None);
         monitor.key(u32::from('j'), "j", false);
-        assert_eq!((monitor.focus, monitor.tab), (Action::Tab(1), 0));
-        let view = monitor.view(80, 18, None);
+        assert_eq!(
+            (monitor.focus, monitor.tab),
+            (Action::Tab(Page::Memory), Page::Cpu)
+        );
+        let view = monitor.view(80, 18, false, None);
         let hit = monitor.hits[0]
             .iter()
-            .find(|hit| hit.action == Action::Tab(1))
+            .find(|hit| hit.action == Action::Tab(Page::Memory))
             .unwrap();
         let text = view
             .texts
@@ -1172,16 +1191,34 @@ mod tests {
         assert!(text.emphasis(true) == Emphasis::Highlighted);
         assert!(text.emphasis(false) == Emphasis::None);
         monitor.key(u32::from('l'), "l", false);
-        assert_eq!(monitor.tab, 1);
+        assert_eq!(monitor.tab, Page::Memory);
         monitor.key(u32::from('h'), "h", false);
         monitor.key(u32::from('k'), "k", false);
-        assert_eq!((monitor.focus, monitor.tab), (Action::Tab(0), 1));
+        assert_eq!(
+            (monitor.focus, monitor.tab),
+            (Action::Tab(Page::Cpu), Page::Memory)
+        );
         monitor.key(keysym::TAB, "", false);
         monitor.key(keysym::RETURN, "", false);
-        assert_eq!(monitor.tab, 1);
-        monitor.key(keysym::DOWN, "", false);
-        assert_eq!(monitor.tab, 2);
-        monitor.action(Action::Tab(6));
+        assert_eq!(monitor.tab, Page::Memory);
+        for page in [
+            Page::Swap,
+            Page::Disk,
+            Page::Network,
+            Page::Processes,
+            Page::Cpu,
+        ] {
+            monitor.key(keysym::RIGHT, "", false);
+            assert_eq!(monitor.tab, page);
+        }
+        monitor.footer(80, true, false, None);
+        assert!(
+            monitor.hits[1]
+                .iter()
+                .any(|hit| hit.action == Action::Range(300))
+        );
+        monitor.key(keysym::LEFT, "", false);
+        assert_eq!(monitor.tab, Page::Processes);
         monitor.key(u32::from('/'), "", false);
         monitor.key(0, "中rustc", false);
         monitor.key(keysym::BACKSPACE, "", false);
@@ -1191,8 +1228,7 @@ mod tests {
         assert_eq!(monitor.focus, Action::Sort(0));
         monitor.key(keysym::RETURN, "", false);
         assert!(!monitor.descending);
-        let view = monitor.view(60, 12, None);
-        assert!(view.texts.iter().any(|text| text.text == " Procs "));
+        monitor.view(60, 12, false, None);
         assert!(
             !monitor.hits[0]
                 .iter()
@@ -1202,7 +1238,7 @@ mod tests {
         assert!(
             monitor.hits[1]
                 .iter()
-                .any(|h| h.action == Action::Range(300))
+                .all(|hit| hit.action == Action::Close)
         );
         monitor.action(Action::Search);
         monitor.key(keysym::ESCAPE, "", false);
@@ -1213,72 +1249,128 @@ mod tests {
     }
 
     #[test]
-    fn terminal_tasks_keep_unknown_state_and_jump_to_selected_pane() {
-        use crate::core::CommandBlock;
-        use crate::workspace::{PaneView, TabActivity, TabView};
-        let pane = |id, command_blocks| PaneView {
-            command_blocks,
-            ..crate::ui::tests::pane(id, 1, Default::default())
-        };
-        let running = CommandBlock {
-            id: 12,
-            complete: false,
-            status: None,
-            has_output: true,
-            elapsed_ms: Some(1200),
-        };
-        let mut snapshot = Snapshot {
-            name: "test".into(),
-            controller: true,
-            focused: 1,
-            active_tab: 1,
-            tabs: vec![TabView {
-                id: 1,
-                title: "build".into(),
-                activity: TabActivity::Unknown,
-            }],
-            panes: vec![pane(1, vec![running]), pane(2, Vec::new())],
-        };
+    fn remote_header_keeps_the_machine_and_all_six_tab_targets() {
         let mut monitor = Monitor::new().unwrap();
-        monitor.set_workspace(&snapshot);
-        assert_eq!(
-            (monitor.tasks[0].state, monitor.tasks[1].state),
-            ("Running", "Unknown")
-        );
-        snapshot.panes[0].command_blocks[0].status = Some(3);
-        monitor.set_workspace(&snapshot);
-        assert_eq!(
-            (monitor.tasks[0].state, monitor.tasks[0].exit),
-            ("Failed", Some(3))
-        );
-        monitor.toggle();
-        monitor.action(Action::Tab(7));
-        monitor.focus = Action::Task(1);
-        monitor.key(keysym::DOWN, "", false);
-        assert_eq!(monitor.focus, Action::Task(2));
-        monitor.view(100, 18, None);
-        assert!(
-            monitor.hits[0]
-                .iter()
-                .any(|hit| hit.action == Action::Task(2))
-        );
-        monitor.key(keysym::RETURN, "", false);
-        assert_eq!(monitor.jump.take(), Some(2));
-        assert!(!monitor.open);
+        let header = |view: View| {
+            view.texts
+                .into_iter()
+                .filter(|t| t.y == 0)
+                .map(|t| t.text)
+                .collect::<String>()
+        };
+        let wide = header(monitor.view(40, 18, true, None));
+        assert!(wide.contains("Local"));
+        for (_, name, _) in PAGES {
+            assert!(wide.contains(name));
+        }
+        let small = header(monitor.view(12, 12, true, None));
+        assert!(small.ends_with("CMSDNP"));
+        for (i, (tab, ..)) in PAGES.into_iter().enumerate() {
+            for row in [0, 1] {
+                assert_eq!(
+                    monitor.hit(false, 6 + i as u16, row),
+                    Some(Action::Tab(tab))
+                );
+            }
+        }
     }
 
     #[test]
-    fn small_views_and_drag_bounds_preserve_the_terminal() {
+    fn cpu_grid_starts_below_the_plot_and_scrolls_to_the_last_core() {
+        let mut monitor = Monitor::new().unwrap();
+        monitor.stats.sample.cpu_cores = (0..256).map(|n| (format!("cpu{n}"), Some(75.))).collect();
+        monitor.stats.sample.cpu_cores[4].1 = Some(100.);
+        let first = monitor.view(80, 18, false, None);
+        let plot = &first.plots[0];
+        let core = first.texts.iter().find(|t| t.text == "cpu0").unwrap();
+        assert!(core.y > plot.y + i32::from(plot.height));
+        let right = |row, value| {
+            let t = first
+                .texts
+                .iter()
+                .find(|t| t.y == row && t.text == value)
+                .unwrap();
+            t.x + t.width
+        };
+        assert_eq!(right(core.y, "75%"), right(core.y + 1, "100%"));
+        let title = first
+            .texts
+            .iter()
+            .find(|t| t.text == "CPU utilization")
+            .unwrap();
+        assert_eq!(plot.y, title.y);
+        let narrow = monitor.view(42, 18, false, None);
+        let title = narrow
+            .texts
+            .iter()
+            .find(|t| t.text == "CPU utilization")
+            .unwrap();
+        assert!(narrow.plots[0].y > title.y);
+        for _ in 0..16 {
+            monitor.key(keysym::PAGE_DOWN, "", false);
+        }
+        let last = monitor.view(80, 18, false, None);
+        assert!(last.texts.iter().any(|t| t.text == "cpu255"));
+    }
+
+    #[test]
+    fn footer_opens_swap_capacity_and_paging_separately_from_ram() {
+        let mut monitor = Monitor::new().unwrap();
+        monitor.stats.sample.swap = Some(Default::default());
+        let usage = monitor.stats.sample.swap.as_mut().unwrap();
+        (usage.total, usage.used, usage.available) = (4 << 30, 1 << 30, 3 << 30);
+        monitor.stats.sample.values[4] = Some(25.);
+        monitor.stats.summary[3] = "Swap 21%".into();
+        let footer = monitor.footer(80, true, false, None);
+        let swap = footer
+            .texts
+            .iter()
+            .find(|t| t.text.contains("Swap"))
+            .unwrap();
+        monitor.action(monitor.hit(true, swap.x, 0).unwrap());
+        assert_eq!(monitor.tab, Page::Swap);
+        let series = |view: &View| {
+            view.plots
+                .iter()
+                .flat_map(|p| &p.series)
+                .map(|s| s.name)
+                .collect::<Vec<_>>()
+        };
+        let swap = monitor.view(80, 18, false, None);
+        assert_eq!(series(&swap), ["SWAP", "IN", "OUT"]);
+        assert!(swap.texts.iter().any(|t| t.text == "1.00 GiB"));
+        monitor.key(keysym::LEFT, "", false);
+        assert_eq!(series(&monitor.view(80, 18, false, None)), ["MEMORY"]);
+
+        monitor.key(keysym::RIGHT, "", false);
+        monitor.stats.sample.swap = Some(Default::default());
+        let disabled = monitor.view(80, 18, false, None);
+        assert!(disabled.plots.is_empty());
+        assert!(disabled.texts.iter().any(|t| t.text == "Swap is disabled"));
+        monitor.stats.sample.swap = None;
+        let unknown = monitor.view(80, 18, false, None);
+        assert!(
+            unknown
+                .texts
+                .iter()
+                .any(|t| t.text == "Waiting for samples")
+        );
+    }
+
+    #[test]
+    fn monitor_covers_an_unusable_remainder_and_can_be_dragged_back() {
         let mut monitor = Monitor::new().unwrap();
         monitor.toggle();
         for lines in [8, 12, 30] {
             monitor.resize(100, lines);
-            assert!(monitor.rows(lines) <= lines - 6);
+            assert_eq!(monitor.rows(lines), lines);
         }
-        for tab in 0..8 {
+        monitor.resize(10, 30);
+        assert_eq!(monitor.rows(30), 10);
+        for (tab, ..) in PAGES {
             monitor.action(Action::Tab(tab));
             for width in (12..130).step_by(3) {
-                let view = monitor.view(width, 10, None);
+                let view = monitor.view(width, 10, false, None);
                 assert!(
                     view.texts
                         .iter()
@@ -1304,7 +1396,7 @@ mod tests {
     }
 
     fn pids(monitor: &mut Monitor) -> Vec<u32> {
-        monitor.view(80, 20, None);
+        monitor.view(80, 20, false, None);
         monitor.hits[0]
             .iter()
             .filter_map(|hit| match hit.action {
@@ -1320,7 +1412,7 @@ mod tests {
         monitor.stats.sample.processes =
             vec![process(1, "init"), process(2, "ΟΣ"), process(3, "K-worker")];
         monitor.toggle();
-        monitor.action(Action::Tab(6));
+        monitor.action(Action::Tab(Page::Processes));
         monitor.action(Action::Search);
         for (query, pid) in [("1000", 1), ("ος", 2), ("k", 3)] {
             monitor.key(u32::from('u'), "", true);
@@ -1340,11 +1432,11 @@ mod tests {
         assert!(monitor.selected.is_none());
         // Samples taken while the page is hidden carry no processes.
         monitor.action(Action::Process(1));
-        monitor.view(80, 20, None);
-        monitor.action(Action::Tab(1));
+        monitor.view(80, 20, false, None);
+        monitor.action(Action::Tab(Page::Cpu));
         monitor.stats.sample.processes = Vec::new();
         monitor.stats.process_revision += 1;
-        monitor.action(Action::Tab(6));
-        monitor.view(80, 20, None);
+        monitor.action(Action::Tab(Page::Processes));
+        monitor.view(80, 20, false, None);
     }
 }

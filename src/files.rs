@@ -228,6 +228,34 @@ impl FileNav {
         !self.drafts.is_empty() || self.preview.doc.as_ref().is_some_and(|doc| doc.dirty())
     }
 
+    pub fn unsaved_paths(&self) -> Vec<PathBuf> {
+        let mut paths: Vec<_> = self.drafts.keys().cloned().collect();
+        paths.sort();
+        if self.preview.doc.as_ref().is_some_and(|d| d.dirty()) {
+            paths.insert(0, self.preview_path.clone().unwrap());
+        }
+        paths
+    }
+
+    pub fn show_draft(&mut self, path: PathBuf) {
+        if self.preview_path.as_ref() != Some(&path) {
+            self.close_preview();
+            self.preview.doc = self.drafts.remove(&path);
+            self.preview_path = Some(path);
+            self.preview_scroll = 0;
+            self.preview_left = 0;
+        }
+        self.focus_document();
+    }
+
+    pub fn save_drafts(&mut self) -> io::Result<()> {
+        for path in self.unsaved_paths() {
+            self.show_draft(path.clone());
+            self.preview.doc.as_mut().unwrap().save(&path)?;
+        }
+        Ok(())
+    }
+
     pub fn close_preview(&mut self) {
         self.focus_list();
         if let (Some(path), Some(doc)) = (self.preview_path.take(), self.preview.doc.take())

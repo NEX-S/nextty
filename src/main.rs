@@ -25,6 +25,16 @@ fn run() -> Result<()> {
         match arg.as_str() {
             "--agent-owner" => return nextty::agent::owner::run(),
             "agent" if command.is_none() => return agent_cli(args, directory, config_path),
+            "feedback-mcp" if command.is_none() => {
+                let path = value()?;
+                if args.next().is_some() {
+                    return Err(io::Error::other(
+                        "usage: nextty feedback-mcp /absolute/path/to/inbox.db",
+                    ));
+                }
+                return nextty_agent_core::feedback_mcp(path.into())
+                    .map_err(|e| io::Error::other(format!("{e:#}")));
+            }
             "--help" | "-h" => {
                 help();
                 return Ok(());
@@ -150,8 +160,7 @@ fn run() -> Result<()> {
     nextty::tui::run(client, config)
 }
 
-const AGENT_USAGE: &str =
-    "nextty agent [--profile NAME] TASK\nnextty agent resume SESSION [MESSAGE]";
+const AGENT_USAGE: &str = "nextty agent [--profile NAME] [--effort LEVEL] TASK\nnextty agent [--effort LEVEL] resume SESSION [MESSAGE]";
 
 fn agent_cli(
     args: impl Iterator<Item = String>,
@@ -160,17 +169,30 @@ fn agent_cli(
 ) -> Result<()> {
     let mut args = args.peekable();
     if args.peek().is_some_and(|s| s == "--help" || s == "-h") {
-        println!("{AGENT_USAGE}\n\nModel: LLMUX_BASE_URL, LLMUX_API_KEY, optional LLMUX_MODEL.");
+        println!(
+            "{AGENT_USAGE}\n\nEffort: {}.\nModel: LLMUX_BASE_URL, LLMUX_API_KEY, optional LLMUX_MODEL.",
+            nextty_agent_core::EFFORTS.join(", ")
+        );
         return Ok(());
     }
-    let profile = if args.next_if(|s| s == "--profile").is_some() {
-        Some(
-            args.next()
-                .ok_or_else(|| io::Error::other("--profile requires a name"))?,
-        )
-    } else {
-        None
-    };
+    let mut profile = None;
+    let mut effort = None;
+    while let Some(option) = args.next_if(|s| matches!(s.as_str(), "--profile" | "--effort")) {
+        let value = args
+            .next()
+            .ok_or_else(|| io::Error::other(format!("{option} requires a value")))?;
+        if option == "--profile" {
+            profile = Some(value);
+        } else {
+            if !nextty_agent_core::EFFORTS.contains(&value.as_str()) {
+                return Err(io::Error::other(format!(
+                    "--effort requires one of: {}",
+                    nextty_agent_core::EFFORTS.join(", ")
+                )));
+            }
+            effort = Some(value);
+        }
+    }
     let resume = if args.next_if(|s| s == "resume").is_some() {
         Some(
             args.next()
@@ -191,10 +213,11 @@ fn agent_cli(
         }),
         resume,
         base_url: (!config.agent_base_url.is_empty()).then_some(config.agent_base_url),
-        model: (!config.agent_model.is_empty()).then_some(config.agent_model),
+        key_file: config.agent_key_file,
+        settings: nextty_agent_core::ModelSettings::configured(&config.agent_model),
         ..Default::default()
     };
-    nextty_agent_core::cli(options, task).map_err(|e| io::Error::other(format!("{e:#}")))
+    nextty_agent_core::cli(options, task, effort).map_err(|e| io::Error::other(format!("{e:#}")))
 }
 
 fn control_reply(client: &mut Client, list: bool) -> Result<()> {
@@ -242,7 +265,7 @@ fn control_reply(client: &mut Client, list: bool) -> Result<()> {
 fn help() {
     println!("nextty — terminal\n\nUsage: nextty [OPTIONS] [-e COMMAND [ARG...]]");
     println!(
-        "       nextty agent [--profile NAME] TASK\n       nextty agent resume SESSION [MESSAGE]"
+        "       nextty agent [--profile NAME] [--effort LEVEL] TASK\n       nextty agent [--effort LEVEL] resume SESSION [MESSAGE]\n       nextty feedback-mcp /absolute/path/to/inbox.db"
     );
 
     println!(
@@ -263,7 +286,7 @@ fn help() {
     );
 
     println!(
-        "\nAlt+a            Toggle Agent chat\nAgent editor: Enter sends, Shift+Enter inserts a newline, Ctrl+A selects all.\nEsc twice enters history; j/k selects, Enter rewinds, Esc leaves history.\nCtrl+C clears input; when empty, stops the Agent. Ctrl+h/j/k/l navigates input and prompt history."
+        "\nAlt+a            Toggle Agent chat\nAgent editor: Enter sends, Shift+Enter inserts a newline, Ctrl+A selects all.\nClick a user message's rewind arrow to edit it in place, or press Esc twice for the latest message. Enter resends; Esc cancels.\nCtrl+C clears input; when empty, stops the Agent. Ctrl+h/j/k/l navigates input and prompt history."
     );
 
     println!(

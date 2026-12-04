@@ -1,45 +1,45 @@
-# 真实 llmux 实验：什么时候值得多派一个 agent
+# Token efficiency: when to add a worker
 
-**首版选择：一个 Responses 客户端，默认 GLM-5.4 单 agent，只给当前任务需要的证据。** 有两个可分别验收的结果，且一个人处理容易遗漏时，才分给同模型的两个 worker。父任务负责保留共享约定、按键合并和跑验收，不为合并再问一个模型。不建常驻团队、跨模型路由器或独立黑板服务。这里的“最好”指本次目标：**先满足行为验收，再在同等质量下少花逻辑 token**，不是宣称存在全任务最优模型。
+**First-version choice: one Responses client, GLM-5.4 by default, one agent receiving relevant evidence.** Delegate to two workers of the same model only when two results can be accepted separately and a single worker is likely to miss something. The parent preserves shared contracts, merges by key and runs acceptance without a model call merely to merge. No permanent team, cross-model router or separate blackboard. “Best” means **passing behavioral acceptance first, then spending fewer logical tokens at equal quality**, not a universally optimal model.
 
-## 三个别名，用同一种协议比
+## Compare three aliases on one protocol
 
-2026-12-02 通过用户的 VPS llmux 真实请求，使用正式返回的模型标识与 usage。三个修复各独立提交三遍，单 agent、只给必要材料，统一走 Responses，每次最多 1,024 输出 token：
+On 2026-12-02 real requests used the user's VPS llmux and the model identities and usage actually returned. Each of three repair tasks was submitted three times independently to one agent with relevant inputs only. All used Responses, maximum 1,024 output tokens per request:
 
-- **glm-5.4：9/9 通过，6,805 token，756 token/成功，中位 7.96 秒。**
-- **kimi-k3.1-pro：9/9 通过，7,371 token，819 token/成功，中位 13.20 秒。**
-- **deepseek-flash：7/9 通过，7,697 token，1,100 token/成功，中位 4.99 秒。** 这组最快，但若首要目标是交付通过，不能只看延迟。
+- **glm-5.4:** 9/9 passed; 6,805 tokens, 756 tokens/success, median 7.96 seconds.
+- **kimi-k3.1-pro:** 9/9 passed; 7,371 tokens, 819 tokens/success, median 13.20 seconds.
+- **deepseek-flash:** 7/9 passed; 7,697 tokens, 1,100 tokens/success, median 4.99 seconds. Fastest here, but latency alone is not the target.
 
-推荐 GLM 是本地初始值，不是按品牌排座次。Kimi 在 Chat Completions 上两次 400（有/无显式采样参数），同一别名在 Responses、Anthropic Messages 的探针成功。单独做了一个更像 CLI 的验证：**三者均在无服务端会话续接的 Responses 上完成“请求 lookup → 用原 call_id 回传合成值 → 返回正确最终答案”**，每个模型两次请求，一次完整往返。没有验证流式参数、中断、长上下文或连续多工具，不能把这个结果外推为 CLI 已实现。
+GLM is a local starting point, not a brand ranking. Kimi returned HTTP 400 twice on Chat Completions (with and without explicit sampling parameters); the same alias worked in Responses and Anthropic Messages probes. In a more CLI-like test **all three completed a stateless Responses exchange: request lookup, return the synthetic value using the original call_id, produce the correct final answer.** Two requests per model made one complete round trip. This did not test streaming arguments, interruption, long contexts or consecutive tools and did not establish CLI implementation.
 
-协议差异本身不可忽略。GLM 同样的 9 个裁剪单人任务走 Chat 全过，共 2,822 token；走 Responses 也全过，共 6,805。两组服务端记录的输入**都是 2,187**，输出却分别为 **635 和 4,618**。两条线路不是同步受控的同一后端，不能断言协议本身导致差值，也不能把 Chat 的低成本当作 Responses 的预计账单。首版为三个模型共用一套接口选 Responses，而不是声称它在所有场景最省。
+Protocol differences matter. GLM passed the same nine focused solo tasks over Chat for 2,822 tokens and Responses for 6,805. The service reported **2,187 input tokens on both**, but **635 vs 4,618 output tokens**. The routes were not synchronized controlled calls to the same backend; the protocol alone cannot be blamed for the difference. Do not use Chat cost to predict Responses billing. Responses was chosen as one interface for all three, not the cheapest in every setting.
 
-## 分清“少读材料”和“多派一个人”
+## Separate input selection from adding a worker
 
-主实验包含单点分页、两处独立订单修复、依赖同一编号约定的读写修复。比较团队时，只看后两题，各三次，**每个策略、每个模型都是同样的 6 次**。单人组一次请求最多输出 1,024，团队同时两个请求各 512；模型、题目和验收不变。full 给全部资料；focus 给被指派位置及必需契约，单人 focus 取并集、共享文件只给一份。这里资料归属预先已知，分派和拼接均为本地代码，没有隐形的“免费父模型”。DeepSeek/GLM 主实验走 Chat、Kimi 走 Responses，**只在同一模型内比较策略**。
+The main experiment covered a single pagination fix, two independent order fixes, and a read/write fix requiring one numbering contract. Team comparisons use only the latter two problems, each repeated three times: **the same six attempts per strategy per model**. Solo requests allowed 1,024 output tokens; teams ran two concurrent requests at 512 each. Model, task and acceptance stayed fixed. Full included all material. Focus supplied assigned locations and necessary contracts; solo focus took the union without duplicate shared files. Allocation was known in advance and local code handled dispatch and assembly: no invisible free parent model. DeepSeek/GLM main trials used Chat; Kimi used Responses. **Compare strategies within a model only.**
 
-- **GLM：先裁剪即有收益。** 单人 full 与 focus 都是 6/6，总量从 **2,913 降至 1,949**，少 33.1%。团队 focus 同样 6/6，却耗 **3,071**，比单人 focus 多 57.6%；墙钟中位 **2.68 对 2.66 秒**，这批任务也没有可见的延迟收益。团队 full 只有 **2/6**，总量 **4,662**；四个失败尝试存在 JSON 或交付键不符合各自任务合同的问题。报告没有帮模型事后捡答案。
-- **DeepSeek：不要把并发当作预算翻倍。** 单人 focus **5/6，1,181 token/成功**；团队 focus **3/6，2,202 token/成功**；团队 full **0/6**。团队 focus 的三次失败均至少有一个子请求以 length 结束。
-- **Kimi：推理预算会被切碎。** 单人 focus **6/6，941 token/成功**；团队 focus **2/6，3,967 token/成功**；团队 full **2/6，5,203 token/成功**。四个团队 focus 失败尝试均有不完整的子响应。这说明在**相同任务总输出上限**下不能随意均分，不说明增加子任务预算也一定失败。输入 token 并未强制配平：广播与重复前缀增加的输入正是待测成本。
+- **GLM: trim first.** Solo full and focus both passed 6/6, with total usage falling from **2,913 to 1,949**, down 33.1%. Team focus also scored 6/6 but used **3,071**, 57.6% more than solo focus; median wall times **2.68 vs 2.66 seconds** showed no visible latency benefit. Team full scored **2/6**, using **4,662**; four failed attempts violated JSON or delivery-key contracts. No answers were salvaged afterwards.
+- **DeepSeek: concurrent calls do not double the budget.** Solo focus: **5/6, 1,181 tokens/success**; team focus: **3/6, 2,202 tokens/success**; team full: **0/6**. Each failed team-focus attempt had at least one child end due to length.
+- **Kimi: splitting fragments the reasoning budget.** Solo focus: **6/6, 941 tokens/success**; team focus: **2/6, 3,967 tokens/success**; team full: **2/6, 5,203 tokens/success**. All four team-focus failures had incomplete child responses. This cautions against evenly splitting a **fixed total task output cap**, not against larger child budgets. Inputs were intentionally not equalized: broadcasts and repeated prefixes are part of the cost.
 
-**裁剪不能丢契约。** 读写修复保留共享编号约定时，三个模型的团队 focus 合计通过 6/9；只删这份约定后 **0/9**。缺少的信息正是编号起点和负时间值的含义，单看两个函数无法从数学上确定外部数据格式。不能用“总输入更短”奖励一个回答不了题的策略。
+**Preserve the contract.** Across models, team focus on the read/write task passed 6/9 with the shared numbering contract and **0/9** after removing only that contract. Numbering origin and the meaning of negative time values could not be deduced from the two functions alone. A shorter input is no benefit when it makes the question unanswerable.
 
-**简单合并不需要模型。** 独立任务中，5 对子响应正常结束、按约定交齐键，随后分别做程序合并和“请原样合并”的额外模型调用。5/5 的补丁和验收均未改变，多花 **969 token**。这是对**同一份完整交付**的配对实验，不是把交付不全的团队错误地排除于主实验成本之外。若要消解语义冲突而非合并不同键，这一结论不适用。
+**A mechanical merge needs no model.** For independent tasks, five pairs of children finished normally with all contracted keys. Compare programmatic merging against an extra “merge exactly as given” model request on each pair. Patches and acceptance were unchanged in 5/5; the latter cost **969 extra tokens**. This paired comparison on **identical complete deliveries** does not exclude incomplete teams from main experiment costs. It does not apply to resolving semantic conflicts.
 
-## 留出题：让父模型自己挑资料，并给规划计费
+## Holdout: let the parent select inputs and charge for planning
 
-新增一套没用于修复对照的合成订单代码。任务变为跟踪调度和结算两条独立路径，给出 11 个边界输入的数值。8 个文件含实现、配置及少量无关说明。规划者只见题目、两个交付键和文件名，**看不到人工挑选的依赖列表**。验收要求两组精确答案全部正确。每个候选策略的总输出上限 1,536：直接做全部给一个模型；规划组预留 512，余下 1,024 给一个解题模型或两个 worker。三次规划各只实际调用一次，再在每个以它为前提的策略账上完整计入一次。没有额外评委模型。
+A new synthetic order-processing codebase required tracing independent dispatch and settlement paths to return values for 11 boundary inputs. Eight files held implementation, configuration and minor irrelevant notes. The planner saw only the problem, two delivery keys and filenames, **not a hand-selected dependency list**. Both sets of answers had to match exactly. Each strategy had a 1,536 total output cap: direct gave it all to one model; planning reserved 512, leaving 1,024 for one solver or two workers. Each of the three plans was actually requested once, then fully charged to each dependent strategy. No extra grading model.
 
-- **GLM 直接读全仓：0/3**，耗 1,544 token，中位 3.00 秒。例如一次漏掉折后金额 43 仍要加运费 6，另一轮把暂停区间边界算错。不是因为返回格式被拒。
-- **GLM 选资料再由一个 GLM 做：1/3**，2,149 token/成功，中位 8.06 秒。**同一份计划拆给两个 GLM：2/3，1,173 token/成功，中位 6.33 秒。** 一次规划耗尽输出上限，没有产出文件列表；这次失败和 681 token 已算在三个规划策略中，其子任务数为零。
-- **只把结算 worker 换成 Kimi：2/3，1,403 token/成功，中位 9.49 秒。** 和两名 GLM 的通过数相同，已知逻辑 token 多 19.6%。它是一项混合路由对照，不是所有跨模型组合的评测。
+- **GLM direct, whole repository: 0/3**, 1,544 tokens, median 3.00 seconds. One run missed a shipping fee of 6 on a discounted amount of 43; another miscalculated a pause interval boundary. The format was not rejected.
+- **GLM selects files, one GLM solves: 1/3**, 2,149 tokens/success, median 8.06 seconds. **Same plans, two GLM workers: 2/3**, 1,173 tokens/success, median 6.33 seconds. One planner hit its output cap without a file list. That failure and its 681 tokens count in all three planning strategies; it started no children.
+- **Replace only the settlement worker with Kimi: 2/3**, 1,403 tokens/success, median 9.49 seconds. Same pass count as two GLMs, 19.6% more known logical tokens. This is one mixed routing comparison, not a survey of all model pairs.
 
-这题是分工的正例，不推翻小修复默认单人的结论：在修复题里，额外请求主要重复约定；在行为追踪题里，分开验收两串计算避免了一部分遗漏。留出题只有一个，三个规划方案也共享同一次规划失败；不能由 2/3 推出生产任务的真实成功率。没有测试“单 agent 自己多轮阅读并修改”，也没有比较其他预算分配或更强的工具。这些没有被排除的替代方案，是暂不做自动路由器的原因。
+This positive case for delegation does not overturn the small-repair default. On repairs, extra calls largely repeated contracts; on tracing, separate verification of two calculations avoided some omissions. There was only one holdout and the plans shared a failure. A 2/3 result is not a production success estimate. A single agent reading and editing over multiple turns, other budget allocations and stronger tools were not tested. Those open alternatives are a reason not to ship automatic routing.
 
-## 决策口径与复核
+## Accounting and review
 
-三道修复题共 **99** 次根任务试验（含删除共享契约的反例），**144** 个基础请求，**91,276** 个逻辑 token，其中输入 43,965、输出 47,311。加上 5 次附加合并、18 次同协议补测、留出题的 16 次物理请求，以及 3 次完整工具往返的 6 次请求，正式归档共 **189 次请求，115,032 个逻辑 token**；**不含前置连通性探针**。所有正式请求都有 total，输出截断或任务不通过的用量均未删除。计量按模型服务返回值，不代表账单金额；输入缓存、输出中的 reasoning 都是细分量，不重复累加。主实验的命中输入为 2,880/43,965；未控制缓存冷热、网关后端负载或推理模式，不能从时延推导模型固有速度。
+Three repair tasks produced **99** root trials (including contract removal), **144** base requests and **91,276** logical tokens: 43,965 input, 47,311 output. Including 5 extra merges, 18 same-protocol supplementary checks, 16 physical holdout requests and 6 requests for three complete tool round trips, the archive covers **189 requests and 115,032 logical tokens**, **excluding preliminary connectivity probes**. Every formal request reported a total; truncated and failed attempts were retained. Service usage is not a bill; input caching and output reasoning are subsets, not additional tokens. Main-trial input cache hits were 2,880/43,965. Cache warmth, gateway load and reasoning mode were uncontrolled; latency does not establish intrinsic model speed.
 
-先看成功数，再看**总 token（含失败）/ 成功数**，零通过时不定义；墙钟记一次任务结束时间，不把并发子请求的时长相加。重复三次是对同题波动的取样，不是三道新题。模型使用各路由默认采样，种子只打乱任务执行顺序。关于通信裁剪、上下文缓存与模型路由的外部研究见[原论文与资料核读](coordination-reading.md)。
+Compare pass counts first, then **total tokens including failures / passes**, undefined at zero passes. Wall time is elapsed task time, not summed parallel child durations. Three repeats sample variation on the same problem, not three new problems. Routes used default sampling; the seed shuffled only execution order. See [primary readings](coordination-reading.md) on communication pruning, context caching and routing.
 
-**落地判断只需两步：**能用已有证据在一个上下文中完成的小改动，直接做；有两个独立、可验收的问题，且单人可能漏项时，先确定每个 owner、共享契约与验收，再开至多两个 worker。规划只做一次、结果能机械合并就不再发模型请求，任何截断或缺项都留作未完成。把这条规则带到实际仓库前，以同样口径比较真实回归任务；本轮不以合成微题声称全局最优。[现行架构](../architecture.md)
+**Two-step decision:** If existing evidence suffices in one context for a small change, do it directly. For two independent verifiable questions that one solver could miss, establish owners, shared contract and acceptance before starting at most two workers. Plan once, merge mechanically when possible, and leave truncated or incomplete work unresolved. Apply the same accounting to real regressions before promoting this synthetic result to a general rule. [Current architecture](../architecture.md)

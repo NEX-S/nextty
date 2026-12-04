@@ -193,17 +193,23 @@ impl Drop for Job {
 
 async fn run(argv: &[String], root: &Path, session_dir: &Path) -> Result<Value> {
     let (program, args) = argv.split_first().context("empty argv")?;
-    let mut job = Job(Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(args)
         .env_remove("LLMUX_API_KEY")
         .env_remove("LLMUX_BASE_URL")
-        .current_dir(root)
+        .current_dir(root);
+    capture_command(command, session_dir).await
+}
+
+pub(crate) async fn capture_command(mut command: Command, session_dir: &Path) -> Result<Value> {
+    let mut job = Job(command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)
         .spawn()
-        .with_context(|| format!("start {program}"))?);
+        .with_context(|| format!("start {}", command.as_std().get_program().to_string_lossy()))?);
     let (stdout, stderr) = tokio::try_join!(
         capture(job.0.stdout.take().unwrap(), session_dir),
         capture(job.0.stderr.take().unwrap(), session_dir)

@@ -36,7 +36,6 @@ pub struct SystemStats {
 pub struct ResourceTrend {
     pub name: &'static str,
     pub value: Option<f32>,
-    pub summary: String,
     /// Age in seconds and value, oldest first.
     pub points: Vec<(f32, Option<f32>)>,
     pub unit: &'static str,
@@ -105,25 +104,26 @@ struct Sampler {
 pub(crate) struct Sample {
     directory: Option<PathBuf>,
     branch: Option<String>,
-    values: [Option<f32>; 7],
-    pub overview: [(&'static str, String); 2],
+    pub values: [Option<f32>; 7],
     pub cpu_details: [(&'static str, String); 4],
-    pub memory_details: [(&'static str, String); 5],
+    /// Free, cached and buffer bytes.
+    pub memory_counters: [Option<u64>; 3],
+    pub memory_pressure: Option<f32>,
     io_pressure: Option<f32>,
-    memory: Option<Usage>,
+    pub memory: Option<Usage>,
     pub cpu_cores: Vec<(String, Option<f32>)>,
-    swap: Option<Usage>,
+    pub swap: Option<Usage>,
     disk: Option<Usage>,
     pub disks: Vec<Disk>,
     pub networks: Vec<Network>,
     pub processes: Vec<Process>,
 }
 
-#[derive(Clone, Copy)]
-struct Usage {
-    used: u64,
-    total: u64,
-    available: u64,
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Usage {
+    pub used: u64,
+    pub total: u64,
+    pub available: u64,
     inodes: Option<f64>,
 }
 
@@ -146,7 +146,7 @@ fn capacity(usage: Option<Usage>) -> String {
         }
     })
 }
-fn gib(value: u64) -> String {
+pub(crate) fn gib(value: u64) -> String {
     format!("{:.2} GiB", value as f64 / GIB)
 }
 fn mib(rate: f64) -> f32 {
@@ -154,12 +154,20 @@ fn mib(rate: f64) -> f32 {
 }
 
 impl Network {
-    pub fn details(&self) -> [(&'static str, String); 3] {
-        let pair = |[rx, tx]: [String; 2]| format!("{rx} / {tx}");
+    pub fn counters(&self) -> [[String; 3]; 3] {
+        let [rx, tx] = self.bytes.map(gib);
         [
-            ("Total RX / TX", pair(self.bytes.map(gib))),
-            ("Errors RX / TX", pair(self.errors.map(|n| n.to_string()))),
-            ("Dropped RX / TX", pair(self.dropped.map(|n| n.to_string()))),
+            ["Total".into(), rx, tx],
+            [
+                "Errors".into(),
+                self.errors[0].to_string(),
+                self.errors[1].to_string(),
+            ],
+            [
+                "Dropped".into(),
+                self.dropped[0].to_string(),
+                self.dropped[1].to_string(),
+            ],
         ]
     }
 }
@@ -301,15 +309,6 @@ impl SystemStats {
             .map(|index| ResourceTrend {
                 name: NAMES[index],
                 value: self.sample.values[index],
-                summary: match index {
-                    0 => match self.sample.cpu_cores.len() {
-                        0 => "— logical cores".into(),
-                        cores => format!("{cores} logical cores"),
-                    },
-                    1 => capacity(self.sample.memory),
-                    4 => capacity(self.sample.swap),
-                    _ => String::new(),
-                },
                 points: self.points(seconds, |point| point.values[index]),
                 unit: if matches!(index, 0 | 1 | 4) {
                     "%"
@@ -327,7 +326,6 @@ impl SystemStats {
             .map(|(index, name)| ResourceTrend {
                 name,
                 value: network.rates[index],
-                summary: network.name.to_string(),
                 points: self.points(seconds, |point| {
                     let (_, rates) = point.networks.iter().find(|(n, _)| *n == network.name)?;
                     rates[index]
@@ -384,7 +382,7 @@ impl Sampler {
         let cpu_percent = old_cpu.zip(cpu).and_then(|(old, new)| busy(new, old));
         let iowait = old_cpu.zip(cpu).and_then(|(old, new)| share(new, old, 2));
         let cores = std::mem::take(&mut self.cores);
-        let (mut load, mut tasks, mut uptime, mut pressure) = (None, None, None, [None; 3]);
+        let (mut load, mut tasks, mut pressure) = (None, None, [None; 3]);
         if expanded {
             for (name, new) in cpus {
                 let value = cores.get(name).and_then(|old| busy(new, *old));
@@ -396,7 +394,6 @@ impl Sampler {
                 load = Some(fields.by_ref().take(3).collect::<Vec<_>>().join(" / "));
                 tasks = fields.next().map(str::to_owned);
             }
-            uptime = read("/proc/uptime").and_then(|text| text.split('.').next()?.parse().ok());
             pressure = ["cpu", "memory", "io"].map(|resource| {
                 let text = read(format!("/proc/pressure/{resource}"))?;
                 text.strip_prefix("some avg10=")?
@@ -419,26 +416,14 @@ impl Sampler {
         };
         sample.memory = usage(kib("MemTotal:"), kib("MemAvailable:"));
         sample.swap = usage(kib("SwapTotal:"), kib("SwapFree:"));
-        let load = ("Load · 1/5/15 min", dash(load, |load| load));
-        let uptime = dash(uptime, |s: u64| {
-            format!("{}d {:02}h {:02}m", s / 86400, s / 3600 % 24, s / 60 % 60)
-        });
-        sample.overview = [load.clone(), ("Uptime", uptime)];
         sample.cpu_details = [
-            load,
+            ("Load · 1/5/15 min", dash(load, |load| load)),
             ("I/O wait", percent(iowait)),
             ("CPU pressure · 10s", percent(pressure[0])),
-            ("Tasks · running/total", dash(tasks, |tasks| tasks)),
+            ("Threads · running/total", dash(tasks, |tasks| tasks)),
         ];
-        let [free, cached, buffers] =
-            ["MemFree:", "Cached:", "Buffers:"].map(|n| dash(kib(n), gib));
-        sample.memory_details = [
-            ("Available", dash(sample.memory, |u| gib(u.available))),
-            ("Free", free),
-            ("Cached", cached),
-            ("Buffers", buffers),
-            ("Memory pressure · 10s", percent(pressure[1])),
-        ];
+        sample.memory_counters = ["MemFree:", "Cached:", "Buffers:"].map(kib);
+        sample.memory_pressure = pressure[1];
         sample.io_pressure = pressure[2];
         let swap = expanded
             .then(|| read("/proc/vmstat"))

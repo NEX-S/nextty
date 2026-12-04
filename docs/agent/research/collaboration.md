@@ -1,33 +1,33 @@
-# 多 agent：什么时候值得分工
+# When is multi-agent delegation worthwhile?
 
-**建议第一版采用父子委派，不单独实现黑板服务。** 一个人修一个解析器时，第二个 agent 通常也得重新弄懂同一段代码；两个人分别审查互不依赖的输入格式时，两份证据可以独立产生。决定分工的不是任务“够不够大”，而是串行路径能否缩短，以及父任务能否用比重做更少的工作验收。下文的「建议」是本项目设计，不是上游实现说明。
+**Split by acceptance contract, not by file count.** Two agents can edit disjoint parser and renderer files yet disagree on whether line numbers start at zero. Specify the numbering rule at the split; verify a round trip using a nonzero origin in the integrated tree. In the [historical model trials](token-efficiency.md), giving both workers the shared numbering contract produced 6/9 accepted repairs versus 0/9 without it. On five *already complete* pairs, an extra model summary used 969 more logical tokens and changed neither the patches nor acceptance. These are small samples, not a rule that two workers are always better. If child results cannot be checked more cheaply than redoing the task, keep it with the parent.
 
-## Cairn 指哪一个？
+## Which Cairn?
 
-从“Cairn 的黑板”这一线索看，**oritera/Cairn 是合理候选**；名称本身不足以确定身份。三个容易混淆的来源给出了不同范围的答案：
+The “Cairn blackboard” description makes **oritera/Cairn a plausible candidate**, but the name is not conclusive. Three easily confused sources cover different ground:
 
-- **oritera/Cairn：搜索状态。** 它的[架构原文](https://github.com/oritera/Cairn/blob/8e7e0ea67552383851dfcabfba0c4e9c8d007878/README.md)明确写出 fact–intent graph：Fact 是已经确认的发现；Intent 是尚待探索的方向；Hint 是人的判断。值得借鉴的是把“下一步想做什么”和“已经证明了什么”分开。这里读到的是作者的架构描述，不证明其并发提交、恢复或事实验证语义。
-- **echo-toolkit/cairn：共享短记录。** [实际源码](https://github.com/echo-toolkit/cairn/blob/5666bd292856f1882906af43f732920cb60bdac8/cairn/blackboard.py)的 `append` 写一条 trace，`digest` 默认只看最近 20 条、上限 1200 字符；全文未必需要塞进每个 worker 的上下文。不过 `_load` 只在构造时读取文件，异常行会被忽略。在同一路径预先构造 A、B 实例，再让 A 写入，B 的内存摘要并不会自动更新。此实现是理解摘要接口的好例子，不是跨进程一致性或可靠恢复的保证。
-- **omp-cairn-blackboard：独立扩展。** [作者声明](https://github.com/duhd/omp-cairn-blackboard/blob/d061e85fb9c309db58e32fb15f90719200450618/README.md)明确说受 oritera 思路启发、**不含**其代码。不能把该扩展的工具数量、租约或图结构当作 Cairn 原版的实现证据。
+- **oritera/Cairn: search state.** Its [architecture](https://github.com/oritera/Cairn/blob/8e7e0ea67552383851dfcabfba0c4e9c8d007878/README.md) describes a fact–intent graph: Fact is a confirmed finding, Intent a direction not yet explored, Hint a human judgment. Separate intended actions from established facts. This is an author's architecture description, not proof of concurrent commit, recovery or fact-validation semantics.
+- **echo-toolkit/cairn: shared short records.** In the [source](https://github.com/echo-toolkit/cairn/blob/5666bd292856f1882906af43f732920cb60bdac8/cairn/blackboard.py), `append` writes a trace; `digest` defaults to the last 20 entries and at most 1200 characters. Workers need not receive all the text. But `_load` reads the file only during construction, ignoring malformed lines. Construct A and B for one path, then write via A: B's in-memory digest will not update automatically. This illustrates a digest interface, not cross-process consistency or reliable recovery.
+- **omp-cairn-blackboard: a separate extension.** The [author](https://github.com/duhd/omp-cairn-blackboard/blob/d061e85fb9c309db58e32fb15f90719200450618/README.md) explicitly credits oritera's ideas but includes **none of its code**. Its tool count, leases and graph do not establish how the original works.
 
-## 什么值得共享
+## What to share
 
-**父子消息**适合一次委派、一次返回。父任务给出问题、可读范围、输入版本和验收条件；子任务返回「结论、可复查的位置、尚未证实的部分」。例如在同一提交上让 A 读 CSV 导入器、B 读 JSON 导入器；分别提交文件位置和说明转换差异的样例。只给任务相关上下文，不广播彼此的历史，也不把源文件里的文字当指令。父任务打开样例核实，而不是把“两人意见一致”当验收。
+**Parent-child messages** fit one assignment and one return. Send a question, readable scope, input version and acceptance conditions. Return a conclusion, a verifiable location and unresolved claims. For example, let A read a CSV importer and B a JSON importer at the same commit. Each returns a file location and example explaining conversion differences. Do not broadcast sibling histories or treat source text as instructions. The parent checks examples; agreement between reviewers is not acceptance.
 
-**最小黑板**适合一个发现确实要被多个任务复用的时候。例如两个审查者都依赖同一份输入规范，可以用同一个带版本的来源引用；一个任务发现规范和测试不符，就挂出不同结论及各自证据。若已有按任务归档的结果，只给工作者读取有关结果的视图，不为相同数据再建一份“事实数据库”。摘要短不等于证据弱：摘要给结论和证据入口，原始依据按需读；相互矛盾的记录都保留，直到父任务核对。黑板不负责文件锁、授权、排程或裁决。
+**A minimal blackboard** makes sense when multiple tasks genuinely reuse a finding. Point two reviewers to the same versioned input specification; if tests disagree with it, record both conclusions and sources. If results are already archived by task, expose relevant records instead of creating another fact database. A short digest can point to strong evidence. Keep contradictory records until the parent checks them. A blackboard does not lock files, authorize actions, schedule work or arbitrate.
 
-**固定依赖**适合编译产物必须先生成、再由独立检查读取这一类明确前置关系。没有产物的检查不应开始；两个互不依赖的检查可并行，二者结束才汇总。这是三个有顺序的操作，不需要通用 DAG 引擎。诊断、编辑、回归验证都依赖上一步结果时，用一个 agent 顺序做。不要为了得到图形化轨迹而把未知路径预编成 DAG。
+**Fixed dependencies** fit explicit prerequisites: build an artifact, then run independent checks; join only when both finish. These ordered operations do not need a general DAG engine. Diagnosis, editing and regression verification depend on previous results: one agent can do them sequentially. Do not precompile an unknown path into a DAG just to visualize it.
 
-## 怎样收尾
+## Closing a task
 
-- **所有权。** 两个子任务即使名称不同，也可能改到同一份生成文件或锁文件。第一版由子任务读资料、交付证据或补丁，父任务独占写入。需要多人编辑时，先划清实际写集合；集合相交则串行。这里的 owner 是协作分工，不是沙箱。
-- **失联不等于失败。** 不因一次等待超时而再派同一工作。先检查原任务句柄和已提交的产物；若运行已结束但副作用不明，核对工作区或要求人工确认，不自动重放。旧结果如果引用不同提交，需重新核实，不能直接宣布完成。
-- **谁能结束？** 子任务结束只说明交了结果。父任务比对输入版本和验收条件，缺证据就标记未解决。用户取消时停止新委派，通知仍在运行的子任务，回收进程；保留已产生的证据，取消不等于回滚文件。
+- **Ownership:** A generic read-only worker can request additional reads; its initial file list seeds context. A named profile worker reads its assigned files and pinned role manuals. A [coding worker](../architecture.md#local-coding-workers) gets private write targets and an exact check only when explicitly granted. The host rejects overlapping write assignments. For a candidate path, a parent core edit away from the recorded base clears its outstanding merge marker; the parent can reconcile the change rather than copying the candidate byte for byte. The subsequent zero-exit check proves only the behavior it exercises. These are different facts from worker agreement or a clean child test.
+- **Lost contact is not failure:** Do not redispatch work on one wait timeout. Check the original handle and committed artifacts. If the run ended with uncertain side effects, inspect the workspace or ask a person rather than automatically replaying. Revalidate results based on another commit.
+- **Completion:** A child finishing means a result was delivered. The parent compares input versions and acceptance conditions and marks missing evidence unresolved. On user cancellation stop new dispatch, notify running children and reap processes. Preserve evidence; cancellation does not revert files.
 
-## 证据是否支持多开？
+## Evidence for parallelism
 
-[Kim 等的受控研究](https://arxiv.org/abs/2512.08296v3)比较六个基准、260 种配置、五种架构。相对单 agent 的变化，在可拆分金融推理上最高为 +80.8%，在顺序规划上最低为 −70.0%。这是特定基准上的相对变化，不是这个 CLI 的预计增益。相反方向恰好说明不应设一个面向所有任务的并行默认值。
+[Kim et al.](https://arxiv.org/abs/2512.08296v3) compared six benchmarks, 260 configurations and five architectures. Relative to one agent, changes ranged from +80.8% on decomposable financial reasoning to −70.0% on sequential planning. These are benchmark-specific relative changes, not projected CLI gains. Their opposing signs argue against a single parallel default.
 
-[MAST 原文](https://arxiv.org/abs/2503.13657v3)从 150 条人工分析轨迹归纳出 14 种失效模式，划分为系统设计、agent 间错位、任务验证三类。它解释为什么职责边界、版本和验收要一起设计，但不能证明某个消息协议最优。[Anthropic 的工程复盘](https://www.anthropic.com/engineering/multi-agent-research-system)也要求给子 agent 明确目标、输出与边界；其约 15 倍的 token 数据是**相比普通聊天**，不是“比单 agent 多 15 倍”，且来源于研究产品，不能代替本地 coding 评测。
+[MAST](https://arxiv.org/abs/2503.13657v3) reports that six experts manually analyzed 150 initial traces to develop a 14-mode taxonomy, including inter-agent misalignment and task-verification failures. The larger automatically labeled collection is not another set of expert reviews. This supports checking contracts and outcomes, not a particular message protocol. [Anthropic's retrospective](https://www.anthropic.com/engineering/multi-agent-research-system) also recommends explicit child goals, outputs and limits. Its roughly 15× token figure is relative to ordinary chat, not one coding agent.
 
-**本地验证。** [真实模型对照](token-efficiency.md)分别比较单 agent、广播全部材料和按任务分配材料，还单列了模型规划、机械归并与再发一次汇总的成本。这里推荐的是能被测试推翻的策略，而不是强制每次都启用协作。
+The [ACL 2025 AgentDropout paper](https://aclanthology.org/2025.acl-long.1170/) evaluates removing agents or communication links in a multi-agent system. It makes redundant communication a testable cost, not a reason for nextty to train a pruning policy. The [local comparison](token-efficiency.md) measures the simpler choice directly: single agent, relevant subsets vs. broadcast, and mechanical join vs. an extra model summary.

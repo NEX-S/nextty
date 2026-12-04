@@ -1,0 +1,296 @@
+use crate::model::{Call, Reply};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+
+pub(super) fn body(
+    model: &str,
+    effort: Option<&str>,
+    instructions: &str,
+    input: &[Value],
+    tools: &[Value],
+    max: u64,
+    stream: bool,
+) -> Result<Value> {
+    let mut messages: Vec<Value> = vec![];
+    for item in input {
+        let (role, blocks) = match item["type"].as_str() {
+            Some("anthropic_assistant") => (
+                "assistant",
+                item["content"]
+                    .as_array()
+                    .context("invalid assistant blocks")?
+                    .clone(),
+            ),
+            Some("function_call") => (
+                "assistant",
+                vec![
+                    json!({"type":"tool_use","id":item["call_id"],"name":item["name"],
+                "input":serde_json::from_str::<Value>(item["arguments"].as_str().context("missing arguments")?)?}),
+                ],
+            ),
+            Some("function_call_output") => (
+                "user",
+                vec![
+                    json!({"type":"tool_result","tool_use_id":item["call_id"],"content":item["output"]}),
+                ],
+            ),
+            None => {
+                let role = match item["role"].as_str() {
+                    Some("user" | "developer") => "user",
+                    Some("assistant") => "assistant",
+                    _ => bail!("unsupported message role: {}", item["role"]),
+                };
+                (
+                    role,
+                    vec![
+                        json!({"type":"text","text":item["content"].as_str().context("expected text message")?}),
+                    ],
+                )
+            }
+            other => bail!("unsupported Messages input: {other:?}"),
+        };
+        if let Some(last) = messages.last_mut().filter(|m| m["role"] == role) {
+            last["content"].as_array_mut().unwrap().extend(blocks);
+        } else {
+            messages.push(json!({"role":role,"content":blocks}));
+        }
+    }
+    let tools: Vec<_> = tools.iter().map(|t| json!({"name":t["name"],"description":t["description"],"input_schema":t["parameters"]})).collect();
+    let mut body = json!({"model":model,"system":instructions,"messages":messages,"max_tokens":max,"tools":tools,"stream":stream});
+    match effort {
+        Some("auto") => body["thinking"] = json!({"type":"adaptive"}),
+        Some(level @ ("low" | "medium" | "high" | "xhigh" | "max")) => {
+            body["output_config"] = json!({"effort":level});
+        }
+        None => (),
+        Some(other) => bail!("unsupported Messages effort: {other}"),
+    }
+    Ok(body)
+}
+
+pub(super) fn reply(data: &Value) -> Result<Reply> {
+    ensure!(
+        data["type"] == "message" && data["role"] == "assistant",
+        "expected an assistant message"
+    );
+    ensure!(
+        matches!(
+            data["stop_reason"].as_str(),
+            Some("end_turn" | "tool_use" | "stop_sequence" | "refusal")
+        ),
+        "Messages response not completed: {}",
+        data["stop_reason"]
+    );
+    let content = data["content"]
+        .as_array()
+        .context("missing message content")?;
+    let mut ids = HashSet::new();
+    let mut calls = vec![];
+    let mut text = String::new();
+    for b in content {
+        match b["type"].as_str() {
+            Some("thinking" | "redacted_thinking") => (),
+            Some("text") => text.push_str(b["text"].as_str().context("missing text")?),
+            Some("tool_use") => {
+                let id = b["id"].as_str().context("missing tool use id")?;
+                ensure!(
+                    !id.is_empty() && ids.insert(id),
+                    "empty or duplicate tool use id"
+                );
+                ensure!(b["input"].is_object(), "tool input must be an object");
+                calls.push(Call {
+                    id: id.into(),
+                    name: b["name"].as_str().context("missing tool name")?.into(),
+                    args: b["input"].clone(),
+                });
+            }
+            other => bail!("unsupported Messages block: {other:?}"),
+        }
+    }
+    ensure!(
+        (data["stop_reason"] == "tool_use") != calls.is_empty(),
+        "tool calls disagree with Messages stop reason"
+    );
+    ensure!(
+        !calls.is_empty() || !text.trim().is_empty(),
+        "empty Messages response ({})",
+        data["stop_reason"]
+    );
+    Ok(Reply {
+        calls,
+        text,
+        output: vec![],
+        native: Some(data["content"].clone()),
+    })
+}
+
+#[derive(Default)]
+pub(super) struct Stream {
+    message: Value,
+    block: Option<Value>,
+    arguments: String,
+}
+
+impl Stream {
+    pub(super) fn event(
+        &mut self,
+        mut event: Value,
+        publish: &mut impl FnMut(&str),
+    ) -> Result<Option<Value>> {
+        match event["type"].as_str() {
+            Some("message_start") => {
+                ensure!(self.message.is_null(), "duplicate message_start");
+                self.message = event["message"].take();
+                ensure!(
+                    self.message["content"]
+                        .as_array()
+                        .is_some_and(Vec::is_empty),
+                    "expected empty initial message content"
+                );
+            }
+            Some("content_block_start" | "content_block_delta" | "content_block_stop") => {
+                let blocks = self.message["content"]
+                    .as_array_mut()
+                    .context("block before message_start")?;
+                ensure!(
+                    event["index"].as_u64() == Some(blocks.len() as u64),
+                    "unexpected content block index"
+                );
+                match event["type"].as_str().unwrap() {
+                    "content_block_start" => {
+                        ensure!(self.block.is_none(), "previous content block not finished");
+                        self.block = Some(event["content_block"].take());
+                    }
+                    "content_block_delta" => {
+                        let block = self.block.as_mut().context("delta before block start")?;
+                        let d = &event["delta"];
+                        let field = match (block["type"].as_str(), d["type"].as_str()) {
+                            (Some("text"), Some("text_delta")) => "text",
+                            (Some("thinking"), Some("thinking_delta")) => "thinking",
+                            (Some("thinking"), Some("signature_delta")) => "signature",
+                            (Some("tool_use"), Some("input_json_delta")) => {
+                                self.arguments.push_str(
+                                    d["partial_json"].as_str().context("missing partial_json")?,
+                                );
+                                return Ok(None);
+                            }
+                            _ => bail!("unsupported delta {} for {}", d["type"], block["type"]),
+                        };
+                        let part = d[field].as_str().context("missing delta value")?;
+                        let value = block
+                            .as_object_mut()
+                            .unwrap()
+                            .entry(field)
+                            .or_insert_with(|| Value::String(String::new()));
+                        let Value::String(full) = value else {
+                            bail!("expected string for {field}")
+                        };
+                        full.push_str(part);
+                        if field == "text" {
+                            publish(part);
+                        }
+                    }
+                    _ => {
+                        let mut block = self.block.take().context("stop before block start")?;
+                        if !self.arguments.is_empty() {
+                            block["input"] = serde_json::from_str(&self.arguments)
+                                .context("invalid streamed tool input")?;
+                            self.arguments.clear();
+                        }
+                        blocks.push(block);
+                    }
+                }
+            }
+            Some("message_delta") => {
+                ensure!(
+                    self.message.is_object() && self.block.is_none(),
+                    "unexpected message_delta"
+                );
+                for (k, v) in event["delta"]
+                    .as_object()
+                    .context("missing message delta")?
+                {
+                    self.message[k] = v.clone();
+                }
+                if let Some(usage) = event["usage"].as_object() {
+                    for (k, v) in usage {
+                        self.message["usage"][k] = v.clone();
+                    }
+                }
+            }
+            Some("message_stop") => {
+                ensure!(
+                    self.block.is_none() && self.message["stop_reason"].is_string(),
+                    "incomplete Messages stream"
+                );
+                return Ok(Some(self.message.take()));
+            }
+            Some("error") => bail!(
+                "Messages stream: {}: {}",
+                event["error"]["type"],
+                event["error"]["message"]
+            ),
+            _ => (),
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signed_thinking_and_parallel_tool_results_survive_the_next_request() -> Result<()> {
+        let content = json!([
+            {"type":"thinking","thinking":"","signature":"signed"},
+            {"type":"tool_use","id":"a","name":"read","input":{"path":"a"}},
+            {"type":"tool_use","id":"b","name":"read","input":{"path":"b"}}
+        ]);
+        let mut message = Stream::default();
+        let mut events = vec![
+            json!({"type":"message_start","message":{"type":"message","role":"assistant","content":[],"usage":{"input_tokens":37,"output_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"signed"}}),
+            json!({"type":"content_block_stop","index":0}),
+        ];
+        for (index, id) in [(1, "a"), (2, "b")] {
+            events.extend([
+                json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":id,"name":"read","input":{}}}),
+                json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}),
+                json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":format!("\"{id}\"}}")}}),
+                json!({"type":"content_block_stop","index":index}),
+            ]);
+        }
+        events.push(json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":19}}));
+        let mut publish = |_: &str| panic!("private thinking or tool input leaked as text");
+        for event in events {
+            assert!(message.event(event, &mut publish)?.is_none());
+        }
+        let complete = message
+            .event(json!({"type":"message_stop"}), &mut publish)?
+            .unwrap();
+        assert_eq!(
+            complete["usage"],
+            json!({"input_tokens":37,"output_tokens":19})
+        );
+        let mut input = reply(&complete)?.items();
+        input.extend([
+            json!({"type":"function_call_output","call_id":"a","output":"first"}),
+            json!({"type":"function_call_output","call_id":"b","output":"second"}),
+            json!({"role":"user","content":"Continue."}),
+        ]);
+        let next = body("model", Some("auto"), "test", &input, &[], 4096, true)?;
+        assert_eq!(next["messages"][0]["content"], content);
+        assert_eq!(
+            next["messages"][1]["content"],
+            json!([
+                {"type":"tool_result","tool_use_id":"a","content":"first"},
+                {"type":"tool_result","tool_use_id":"b","content":"second"},
+                {"type":"text","text":"Continue."}
+            ])
+        );
+        Ok(())
+    }
+}

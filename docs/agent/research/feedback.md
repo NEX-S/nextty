@@ -1,25 +1,27 @@
-# 把 harness 的问题送回开发目录
+# Send harness issues to the developer's inbox
 
-用户项目的一次测试失败，不一定是 agent 的问题。若测试运行器已经给出失败位置，而 CLI 把这行截掉、又没给原日志的读取位置，这才是一项值得反馈的 harness 缺陷。它发生在日常工作中，不应要求用户先切换到专用 profile 才能报告。
+A failing test in a user project is not necessarily an agent defect. If the runner identifies the failure but the CLI cuts off the diagnostic without giving a location for the original log, that is a reportable harness problem. It can arise during ordinary work; reporting should not require switching profiles first.
 
-**选择：一个本地 stdio MCP，一个写入工具。** 直接让模型编辑开发仓库，需要告诉它仓库路径、格式和写入规则，并把并发与重复问题交给模型；远端收集则需要账号、网络和数据保留政策。这两个成本对单人 CLI 都不必要。原型的示例服务把目的地固定在启动参数里，独立于当前工作区，只提供 `report_harness_issue(observed, expected, reproduce)`。普通工具就能表达收件，不需要改模型协议或在宿主里加回调系统。
+**One local stdio MCP service, one tool.** The installed binary exposes `report_harness_issue(observed, expected, reproduce)`. A fixed startup argument selects its destination independently of the current workspace. The model chooses whether a failure belongs to nextty; the host neither infers bugs from terminal text nor files them automatically.
 
-## 原型配置与收件流程
+## Configuration and submission
 
-nextty 没有内置此收件服务。下面是研究原型的接口示例；如自行提供同样的 stdio 服务，可在 [dev 或其他 profile](../profiles.md) 的 `profile.toml` 追加下面这一段，保留原有的 `instructions` 和 `tools`。把绝对路径换成开发者自己的位置；数据库所在目录须已存在且可写，库文件在首次有效提交时创建。示例服务使用 Python 和 `mcp==2.2.0`，可指定已安装该版本的解释器。程序和数据库路径不作为工具参数交给模型。
+Create a private directory in the development checkout (`install -d -m 700 .feedback`). Add this block to the chosen local [profile](../profiles.md) and replace the example paths. The parent directory must exist and be writable. SQLite creates the database on the first valid submission; merely starting the tool writes no report. The checkout ignores `.feedback/`.
 
 ```toml
 [mcp.feedback]
-command = ["python3", "/path/to/your/feedback.py", "/absolute/path/to/developer/inbox.db"]
+command = ["/usr/local/bin/nextty", "feedback-mcp", "/absolute/path/to/nextty/.feedback/inbox.db"]
 tools = ["report_harness_issue"]
 ```
 
-模型只填写三个简短的**脱敏**事实。例如：观察是「两项测试中一项退出失败，只看见末尾的正常日志」；预期是「非零退出随失败位置或原件引用一起返回」；复现是「在临时目录生成两项合成测试，令第一项失败，第二项打印长日志」。服务不读取当前项目、环境变量、聊天或日志；显式填写的字符串会原样保存，**它不是脱敏器**。子任务有发现就连同证据交父任务，根任务提交一次；无需新增模型轮次。未启用这一段，就没有收件服务。
+The model supplies three sanitized facts, each 1–4096 UTF-8 bytes after trimming. For example: “The failure location was missing from truncated output”; “Return the location or a reference to the original log”; “Fail the first of two synthetic tests and print a long second result.” The service has no model, does not collect transcripts, and does not redact the submitted text. The parent can report from an ordinary local session without switching tasks. Workers and SSH panes do not launch this local service. No profile declaration means no inbox.
 
-## 收据、错误和回归
+## Receipts, errors and regression tests
 
-三项文本作为一条 SQLite 记录提交成功后返回本地编号，如 `feedback:1`。完全相同的三项在同一库里返回同一收据，措辞不同不会被猜测为同一问题。无法打开库、提交失败或字段为空均返回工具错误，没有成功收据。这个编号不表示已复现、已修复或原用户任务已完成，也不会唤醒 monitor。
+Committing all three fields as one SQLite record returns a local ID, e.g. `feedback:1`. An identical triple in the same database returns the same receipt; differently worded reports are not guessed to be duplicates. Database open/commit failure or an empty field returns a tool error and no successful receipt. A receipt does not mean reproduced, fixed or user task complete, and does not wake a monitor.
 
-开发者可在自己的库中查询 `SELECT id, observed, expected, reproduce FROM feedback ORDER BY id;`。先用合成输入重现，再在修复前后运行同一判据；不能复现的记录只当线索。此做法借鉴[基于实际失败建立评测的经验](sources.md)，不自动创建任务、修改代码、提交 issue 或上传遥测。
+The developer can query `SELECT id, observed, expected, reproduce FROM feedback ORDER BY id;`. Reproduce with synthetic input first, then apply the same check before and after fixing. Unreproduced reports are leads only. This draws on [building evaluations from observed failures](sources.md) without automatically creating tasks, editing code, opening issues or uploading telemetry.
 
-**原型验证边界：**用当时的独立 Rust CLI 从临时工作区 B 加载带 Git 和反馈 MCP 的 profile。通过本地固定 Responses 响应读取 Skill、查询 Git 状态并向临时开发目录 A 提交两次相同的报告。两次均返回 `feedback:1`，A 中仅一条记录，B 没有新增文件。另用 MCP Python 客户端确认空字段、数据库父目录不存在时都不返回收据。
+**Release verification:** Two CLI processes in different workspaces submitted identical facts through a loopback provider and received the same ID for one committed row. The real TUI and workspace owner displayed a receipt verified against the developer database. An empty field, missing parent or reader blocking commit produced no successful receipt.
+
+The installed CLI also ran against an authorized llmux Responses route with its default `deepseek-flash`. The model reported an observed defect: an earlier build had acknowledged an insert before SQLite could commit. Repeating the exact report returned `feedback:1` to the user with no extra row or workspace database. This required preserving the provider's reasoning items across the tool round; dropping them had produced HTTP 400 after the write.

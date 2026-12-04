@@ -1,16 +1,21 @@
+mod feedback;
 pub mod files;
+mod messages;
 mod model;
 mod profile;
 mod session;
 mod store;
 mod tools;
+mod worker;
 
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{env, path::PathBuf};
 use tokio::sync::{mpsc, oneshot};
 
-pub use session::{Session, Update};
+pub use feedback::feedback_mcp;
+pub use model::{EFFORTS, ModelSettings};
+pub use session::{Session, ToolStatus, Update, requests_swarm};
 
 #[derive(Default)]
 pub struct Options {
@@ -18,7 +23,8 @@ pub struct Options {
     pub profile: Option<String>,
     pub resume: Option<String>,
     pub base_url: Option<String>,
-    pub model: Option<String>,
+    pub key_file: Option<PathBuf>,
+    pub settings: ModelSettings,
     pub remote: Option<String>,
     pub workspace: Option<WorkspaceTools>,
 }
@@ -43,7 +49,7 @@ fn xdg(variable: &str, fallback: &str) -> Result<PathBuf> {
 }
 
 #[tokio::main(worker_threads = 2)]
-pub async fn cli(options: Options, task: String) -> Result<()> {
+pub async fn cli(options: Options, task: String, effort: Option<String>) -> Result<()> {
     ensure!(
         !task.trim().is_empty() || options.resume.is_some(),
         "nextty agent requires a task or resume SESSION"
@@ -56,12 +62,15 @@ pub async fn cli(options: Options, task: String) -> Result<()> {
     });
     let result = async {
         let mut session = Session::open(options, events).await?;
+        if let Some(effort) = effort {
+            session.set_effort(effort).await?;
+        }
         if !task.is_empty() {
             session.input(&task).await?;
         }
         let answer = tokio::select! {
             answer = session.drive() => answer?,
-            sig = tokio::signal::ctrl_c() => { sig?; anyhow::bail!("已中断。会话 {} 可恢复。", session.id); }
+            sig = tokio::signal::ctrl_c() => { sig?; anyhow::bail!("Interrupted. Resume session {} to continue.", session.id); }
         };
         println!("{answer}");
         Ok(())

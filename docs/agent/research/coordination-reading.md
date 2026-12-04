@@ -1,27 +1,27 @@
-# 减少协作 token：哪些开销可以删
+# Which coordination costs can be removed?
 
-以下是 2026-12-02 核读的论文和官方协议。论文数字是原实验结果，不是本机 llmux 的成绩。要选择本项目的默认方案，须在同一任务和验收条件下同时比较成功率、每次成功的总 token 及等待时间。
+These papers and official protocols were checked on 2026-12-02. Their numbers belong to the original experiments, not our llmux service. Compare success, total tokens per success and latency on identical tasks and acceptance conditions before choosing a default.
 
-## 先比较单人完成，再比较怎样组队
+## Start with a single-agent baseline
 
-[AgentDropout，ACL 2025，表 1、2](https://aclanthology.org/2025.acl-long.1170.pdf) 给出了一个容易忽略的对照。在 Llama3-8B-Instruct、HumanEval 这一列，裁掉部分参与者和通信后，prompt token 从多轮 MAS 的 **260 万**降到 **110 万**，completion 从 **49.2 万**降到 **35.9 万**，得分从 **49.17** 升至 **55.84**。但普通单模型的同列是 **9.1 万 / 2.5 万 token，得分 53.33**。token 是该列评测的合计，不是每道题。如果只与全员讨论比较，会把「便宜些的团队」误报成「最便宜的解」。
+[AgentDropout, ACL 2025, Tables 1 and 2](https://aclanthology.org/2025.acl-long.1170.pdf) provides an easily missed comparison. In the Llama3-8B-Instruct HumanEval column, pruning participants and communication reduced multi-round MAS prompt tokens from **2.6 million to 1.1 million** and completion tokens from **492,000 to 359,000**; scores rose from **49.17 to 55.84**. But the plain single model used **91,000 / 25,000 tokens and scored 53.33**. These are column totals, not per-question costs. Comparing only against full-team discussion mistakes a cheaper team for the cheapest solution.
 
-**设计取舍：**保留单 agent 对照；输出位置独立且可直接拼合时，让每个子任务只收到对应输入，宿主合并后用同一测试判分，不再付一次“总结”调用。有跨模块约定则双方都需要那份约定，不能按文件数量机械均分。论文比较的是预设角色、基准题和学习所得的通信图，未证明本项目要实现训练或图调度。
+**Design choice:** Keep the single-agent control. When outputs are independent and mechanically composable, send each child its own inputs, merge in the host and grade with the same test, without a summary call. Both need any shared cross-module contract; do not split by file count. The paper evaluated preset roles, benchmark questions and learned communication graphs; it does not establish a need for training or graph scheduling here.
 
-## 少读旧输出不等于丢掉证据
+## Read less history without losing evidence
 
-[The Complexity Trap，arXiv:2508.21433v3，§3.1、§4.2、表 1、§6](https://arxiv.org/html/2508.21433v3)：作者在 SWE-agent / SWE-bench Verified 比较全历史、遮蔽旧工具观察和模型摘要。Qwen3-Coder 480B 的遮蔽方案将每实例费用从 **$1.29 降至 $0.61**，修复率点估计从 **53.4% 到 54.8%**；但 Gemini 2.5 Flash（thinking）从 **$0.56 降至 $0.24** 时，修复率也从 **40.4% 降至 36.4%**。这里是作者按费率算的钱，不是 token 减半；不能把点估计的微小变化当成显著提升。
+[The Complexity Trap, arXiv:2508.21433v3, §§3.1, 4.2, Table 1 and §6](https://arxiv.org/html/2508.21433v3) compares full history, masking old tool observations and model summarization with SWE-agent / SWE-bench Verified. With Qwen3-Coder 480B, masking reduced cost per instance from **$1.29 to $0.61** and the repair-rate estimate moved from **53.4% to 54.8%**. Gemini 2.5 Flash (thinking) went from **$0.56 to $0.24** but also from **40.4% to 36.4%**. These are costs calculated at the authors' rates, not halved token counts. Small point-estimate changes need not be significant.
 
-**设计取舍：**给 worker 当前目标、相关代码和必要契约，旧的长输出保留位置而非默认转发，能重读原文。共享契约、最新失败和未完成项不可只剩一个模糊摘要。论文的优势来自工具输出很长的任务，不能从中推出所有短任务也要做摘要，或采用固定窗口就一定不降质。
+**Design choice:** Give workers the current goal, relevant code and necessary contracts. Keep old long outputs addressable instead of forwarding them by default. Shared contracts, the latest failure and unfinished items need more than a vague summary. Results from tasks with long tool outputs do not justify summarizing every short task or guarantee that a fixed window preserves quality.
 
-## 缓存折扣和 token 效率是两项指标
+## Cache discounts are not token efficiency
 
-[DeepSeek Context Caching，Cache Persistence and Hit Rules / Checking Cache Hit Status](https://api-docs.deepseek.com/guides/kv_cache) 和 [Chat Completion，响应 usage](https://api-docs.deepseek.com/api/create-chat-completion) 是滚动文档，以取样日为准。前缀需已持久化且匹配，命中是 best effort；两个请求以相同介绍开头，并不保证后一条命中。首段稳定指令在前、变化的任务包在后，但不为追求命中率把不需要的兄弟任务内容发给每个人。
+[DeepSeek Context Caching, Cache Persistence and Hit Rules / Checking Cache Hit Status](https://api-docs.deepseek.com/guides/kv_cache) and [Chat Completion response usage](https://api-docs.deepseek.com/api/create-chat-completion) are rolling documents as of the sample date. A matching prefix must already be persisted; hits are best effort. Identical introductions do not guarantee a hit. Put stable instructions before variable task packets, but do not send irrelevant sibling content to chase hit rate.
 
-按 DeepSeek 直接接口，`prompt_tokens = prompt_cache_hit_tokens + prompt_cache_miss_tokens`，`prompt_tokens_details.cached_tokens` 是命中数的别名；`total_tokens = prompt_tokens + completion_tokens`，`completion_tokens_details.reasoning_tokens` 是输出的子项，**不能再加一次**。比较时保留各请求原始 usage，在有同等语义的字段时才汇总：全体请求的逻辑 token 合计 ÷ 通过的任务数；若零通过则不定义。计入失败尝试、父子调用和汇总，缺失用量标为未知，不能当零。货币成本另以各路由真实计价、命中/未命中及输出计算；没有价格则不报费用。不同供应商的 tokenizer、别名、缓存字段及推理计量未必相同，以上等式不能作为网关一定透传的证据。
+In the direct DeepSeek interface, `prompt_tokens = prompt_cache_hit_tokens + prompt_cache_miss_tokens`; `prompt_tokens_details.cached_tokens` aliases the hit count. `total_tokens = prompt_tokens + completion_tokens`; `completion_tokens_details.reasoning_tokens` is part of output, **not an additional count**. Retain raw usage and combine only fields with equivalent semantics. Divide logical tokens across all calls by passing tasks; zero passes is undefined. Include failed attempts, parent, children and summaries. Missing usage is unknown, not zero. Calculate money separately from actual route pricing, hit/miss counts and output, or do not report cost if prices are unknown. Tokenizers, aliases, caching and reasoning accounting vary; these equations do not prove a gateway forwards those fields.
 
-## 不凭模型名称指定“专家”
+## Do not assign experts by model name
 
-[RouteLLM，arXiv:2406.18665v4，§3.2、§5.1、§5.4](https://arxiv.org/html/2406.18665v4) 把“调用强模型的比例”与“收回强弱模型性能差距的比例”分开。表 1 的 MT Bench 上，加入判分数据后的矩阵分解路由器用 **13.40%** 强模型调用收回 **50% 强弱差距**；不是获得了 50% 正确率。只用 Arena 偏好数据训练时，作者报告其路由器在 MMLU 上接近随机选择。偏好题的路由收益不能移植为本机三个模型的修复排名。
+[RouteLLM, arXiv:2406.18665v4, §§3.2, 5.1, 5.4](https://arxiv.org/html/2406.18665v4) separates the fraction of strong-model calls from the fraction of the strong/weak performance gap recovered. In Table 1 (MT Bench), a matrix-factorization router trained with additional grading data recovered **50% of the gap using 13.40% strong-model calls**; this is not 50% accuracy. With Arena preference data alone, the authors report near-random routing on MMLU. Preference routing gains do not rank repairs by our three models.
 
-**设计取舍：**先让各个别名做同一批有行为判分的本地任务，再选择成本和通过率均能接受的最简单策略。固定任务类别、留出未做选型的样例，记录升级调用也要付出的 token；没有足够留出数据时，给出样本内结果，不上线“自动选最强模型”规则。
+**Design choice:** Give each alias the same behavior-graded local tasks; select the simplest strategy with acceptable cost and pass rate. Fix categories, hold out cases not used for selection and count escalation calls. Without enough holdout data, report in-sample results rather than shipping an automatic best-model rule.

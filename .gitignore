@@ -1,3 +1,6 @@
 /target/
+/references/tui/*/
+/references/agents/material/
+/.feedback/
 __pycache__/
 .gdb_history

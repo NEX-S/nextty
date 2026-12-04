@@ -11,7 +11,7 @@ use crate::{
     config::Config,
     context,
     core::{Mode, Point, Scroll, Side, WindowSize},
-    ui::{Area, ClosePrompt, Effect, Focus, Pointer, TabHit, Ui, pane_point},
+    ui::{Area, Effect, Focus, Pointer, TabHit, Ui, pane_point},
     width::text_width,
     workspace::{Action, Client, PaneId, Response},
 };
@@ -168,7 +168,7 @@ impl GuiLayout {
     }
     /// Rows between the tab row and the status bar.
     fn body_rows(self, cell: (f32, f32)) -> u16 {
-        ((self.footer - self.top) / cell.1).max(1.) as u16
+        ((self.footer - self.top) / cell.1) as u16
     }
     /// The window without its tab row and status bar; previews float over it.
     fn canvas(self, cell: (f32, f32)) -> crate::workspace::Rect {
@@ -395,6 +395,7 @@ impl WorkspaceView {
             for event in events.drain(..) {
                 let panels = self.ui.panel_state();
                 self.handle(event)?;
+                self.uncover_focus();
                 if panels != self.ui.panel_state() {
                     self.resize()?;
                 }
@@ -469,10 +470,20 @@ impl WorkspaceView {
         self.hover_cell = None;
         self.hovered = None;
         self.hovered_block = None;
-        self.client
-            .send(Action::Resize(self.layout().size(self.cell)))?;
+        self.uncover_focus();
+        let layout = self.layout();
+        if layout.body_rows(self.cell) != 0 {
+            self.client.send(Action::Resize(layout.size(self.cell)))?;
+        }
         self.dirty = true;
         Ok(())
+    }
+    fn uncover_focus(&mut self) {
+        let layout = self.layout();
+        self.ui.uncover_focus(
+            layout.body_rows(self.cell) == 0,
+            self.ui.agent.open && layout.width == layout.side,
+        );
     }
     fn handle(&mut self, event: Event) -> Result<()> {
         if let Some(trace) = &mut self.trace {
@@ -486,9 +497,6 @@ impl WorkspaceView {
             }
             native::KEY => self.key(event.code, event.modifiers, &event.text)?,
             native::TEXT => {
-                if self.ui.agent.active().rewind_target.is_some() {
-                    self.ui.cancel_rewind();
-                }
                 if self.ui.modal() || self.preview_open() {
                     return Ok(());
                 }
@@ -745,9 +753,13 @@ impl WorkspaceView {
             agent_width,
             self.ui.files_open,
         );
+        if self.ui.expand_diff(layout.panels.terminal_columns) {
+            layout = GuiLayout::new(layout.width, layout.height, self.cell, None, false);
+        }
         if self.ui.resources.open {
             let total = layout.monitor_rows(self.cell);
             layout.footer -= f32::from(self.ui.resources.rows(total)) * self.cell.1 + 6.;
+            layout.footer = layout.footer.max(layout.top);
         }
         layout.document_rows = crate::file_panel::document_rows(
             layout.body_rows(self.cell),
@@ -1081,7 +1093,9 @@ impl WorkspaceView {
         self.scrollbars.clear();
         self.chrome(layout);
         let terminal_input = self.ui.terminal_input();
-        if let Some((snapshot, screens)) = self.client.snapshot_and_screens_mut() {
+        if layout.body_rows(self.cell) != 0
+            && let Some((snapshot, screens)) = self.client.snapshot_and_screens_mut()
+        {
             let right = snapshot
                 .panes
                 .iter()
@@ -1256,17 +1270,17 @@ impl WorkspaceView {
             MIX_SOFT,
         ));
         let height = layout.footer - layout.top;
-        if self.ui.files_open {
+        if layout.left > 0. && height > 0. {
             let x = (self.file_rect(layout).cols as f32 - 0.5) * self.cell.0;
             self.painter.rect(x, layout.top, 1., height, divider);
         }
-        if self.ui.agent.open {
+        if layout.side < layout.width && height > 0. {
             let x = ((layout.side / self.cell.0).floor() + 0.5) * self.cell.0;
             self.painter.rect(x, layout.top, 1., height, divider);
         }
         self.painter.clip(0., 0., 0., 0.);
 
-        if self.ui.files_open {
+        if layout.body_rows(self.cell) != 0 && (layout.left > 0. || layout.document_rows != 0) {
             self.draw_files(layout);
         }
         self.draw_agent(layout)?;
@@ -1297,10 +1311,7 @@ impl WorkspaceView {
     }
     fn open_close(&mut self) {
         self.preedit.clear();
-        self.ui.close_prompt = Some(ClosePrompt {
-            tab: None,
-            terminate: false,
-        });
+        self.ui.request_window_close();
         self.dirty = true;
     }
     fn file_rect(&self, layout: GuiLayout) -> crate::workspace::Rect {

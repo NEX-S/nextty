@@ -7,6 +7,7 @@ pub(crate) struct Document {
     newline: &'static str,
     base: String,
     dirty: bool,
+    pub disk_changed: bool,
     row: usize,
     byte: usize,
     preferred_column: Option<usize>,
@@ -18,6 +19,10 @@ fn width(c: char) -> usize {
         c if c.is_control() => 1,
         c => usize::from(scalar_width(c)),
     }
+}
+
+pub(crate) fn line_width(line: &str) -> usize {
+    line.chars().map(width).sum()
 }
 
 pub(crate) fn line_view(line: &str, left: usize, columns: usize) -> String {
@@ -57,6 +62,7 @@ impl Document {
             newline: if crlf { "\r\n" } else { "\n" },
             base: version(text.as_bytes()),
             dirty: false,
+            disk_changed: false,
             row: 0,
             byte: 0,
             preferred_column: None,
@@ -72,10 +78,7 @@ impl Document {
     }
 
     pub fn cursor(&self) -> (usize, usize) {
-        (
-            self.row,
-            self.lines[self.row][..self.byte].chars().map(width).sum(),
-        )
+        (self.row, line_width(&self.lines[self.row][..self.byte]))
     }
 
     pub fn place(&mut self, row: usize, column: usize) {
@@ -181,9 +184,18 @@ impl Document {
 
     pub fn save(&mut self, path: &Path) -> io::Result<()> {
         if self.dirty {
-            self.base = replace(path, &self.base, &self.lines.join(self.newline))
-                .map_err(io::Error::other)?;
+            self.base =
+                replace(path, &self.base, &self.lines.join(self.newline)).map_err(|error| {
+                    if error
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|e| e.kind() == io::ErrorKind::AlreadyExists)
+                    {
+                        self.disk_changed = true;
+                    }
+                    io::Error::other(error)
+                })?;
             self.dirty = false;
+            self.disk_changed = false;
         }
         Ok(())
     }

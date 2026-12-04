@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::Value;
 use std::{
     fs,
@@ -103,7 +103,9 @@ impl Store {
     }
     pub async fn events(&self) -> Result<Vec<Event>> {
         self.with(|db| {
-            let mut query = db.prepare("SELECT task,kind,op_key,body FROM events ORDER BY seq")?;
+            // Branch receipts can include whole candidate files. Fetch them by key only
+            // when resuming an outstanding delegate, not on every conversation turn.
+            let mut query = db.prepare("SELECT task,kind,op_key,body FROM events WHERE kind != 'WorkerResult' ORDER BY seq")?;
             let mut rows = query.query([])?;
             let mut out = Vec::new();
             while let Some(r) = rows.next()? {
@@ -119,17 +121,35 @@ impl Store {
         .await
     }
 
-    pub async fn rewind(&self, turn: u64) -> Result<()> {
+    pub async fn worker_result(&self, key: &str) -> Result<Option<Value>> {
+        let key = key.to_owned();
         self.with(move |db| {
-            let start: i64 = db.query_row(
+            let body: Option<String> = db.query_row(
+                "SELECT body FROM events WHERE task='root' AND kind='WorkerResult' AND op_key=?1",
+                [key], |row| row.get(0),
+            ).optional()?;
+            Ok(body.as_deref().map(serde_json::from_str).transpose()?)
+        })
+        .await
+    }
+
+    pub async fn replace_turn(&self, turn: u64, next: u64, input: String) -> Result<()> {
+        self.with(move |db| {
+            let tx = db.transaction()?;
+            let start: i64 = tx.query_row(
                 "SELECT seq FROM events WHERE task='root' AND kind='Input' AND op_key=?1",
                 [turn.to_string()], |row| row.get(0),
             ).context("turn is not in the active conversation")?;
             // Keep the audit trail and model charges. Only the active branch is replayed.
-            db.execute(
+            tx.execute(
                 "UPDATE events SET task='rewound:'||seq WHERE task='root' AND seq>=?1 AND kind NOT IN ('Usage','Reserve')",
                 [start],
             )?;
+            tx.execute(
+                "INSERT INTO events(task,kind,op_key,body) VALUES ('root','Input',?1,?2)",
+                params![next.to_string(), input],
+            )?;
+            tx.commit()?;
             Ok(())
         }).await
     }

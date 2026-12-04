@@ -330,16 +330,24 @@ impl Frontend {
 
     fn layout(&self) -> Layout {
         let (columns, rows) = (self.size.num_cols, self.size.num_lines);
-        let agent = (columns / 2).clamp(20, 80).min(columns.saturating_sub(2));
-        let available = columns - if self.ui.agent.open { agent } else { 0 };
-        let panels = crate::ui::PanelLayout::new(available, available, self.ui.files_open);
+        let mut agent = if self.ui.agent.open {
+            (columns / 2).clamp(20, 80).min(columns.saturating_sub(2))
+        } else {
+            0
+        };
+        let available = columns - agent;
+        let mut panels = crate::ui::PanelLayout::new(available, available, self.ui.files_open);
+        if self.ui.expand_diff(panels.terminal_columns) {
+            agent = 0;
+            panels = crate::ui::PanelLayout::new(columns, columns, false);
+        }
         let monitor = &self.ui.resources;
         let chrome = monitor.rows(rows.saturating_sub(2)) + if monitor.open { 2 } else { 1 };
-        let body = rows.saturating_sub(chrome).max(2) - 1;
+        let body = rows.saturating_sub(chrome + 1);
         let document = crate::file_panel::document_rows(body, self.ui.file_preview_open());
         let view = WindowSize {
             num_cols: panels.terminal_columns,
-            num_lines: body + 1 - document,
+            num_lines: (body + 1 - document).max(2),
             ..self.size
         };
         let canvas = rect(0, 1, columns, rows.saturating_sub(2));
@@ -355,9 +363,21 @@ impl Frontend {
 
     fn resize(&mut self) -> io::Result<()> {
         self.ui.search.close(&mut self.client)?;
-        self.client.send(Action::Resize(self.layout().view))?;
+        self.uncover_focus();
+        let layout = self.layout();
+        if layout.files.rows != 0 {
+            self.client.send(Action::Resize(layout.view))?;
+        }
         self.dirty = true;
         Ok(())
+    }
+
+    fn uncover_focus(&mut self) {
+        let layout = self.layout();
+        self.ui.uncover_focus(
+            layout.files.rows == 0,
+            self.ui.agent.open && layout.agent.cols == 0,
+        );
     }
 
     fn copy_text(&mut self, text: String) {
@@ -444,7 +464,10 @@ impl Frontend {
                 _ => None,
             };
             let height = last.saturating_sub(top + 1);
-            let view = self.ui.resources.view(columns, height, pointer);
+            let view = self
+                .ui
+                .resources
+                .view(columns, height, self.client.is_remote(), pointer);
             for plot in view.plots {
                 let (width, height) = (usize::from(plot.width), usize::from(plot.height));
                 for series in &plot.series {
@@ -452,7 +475,7 @@ impl Frontend {
                     let graph = braille_trend(&series.points, width, height, seconds, plot.maximum);
                     for (index, &bits) in graph.iter().enumerate().filter(|(_, bits)| **bits != 0) {
                         let y = body.start + plot.y + (index / width) as i32;
-                        if !body.contains(&y) {
+                        if y < body.start + 2 || !body.contains(&y) {
                             continue;
                         }
                         let (x, y) = (plot.x + (index % width) as u16, y as u16);
@@ -504,7 +527,7 @@ impl Frontend {
             Area::Divider
         } else if row > top {
             Area::Monitor
-        } else if self.ui.agent.open && column >= layout.agent.x {
+        } else if layout.agent.contains(column, row) {
             Area::Agent
         } else if column < layout.left || layout.preview.contains(column, row) {
             Area::Files
@@ -584,7 +607,8 @@ impl Frontend {
             let row = point.line + screen.display_offset() as i32;
             let x = u32::from(pane.rect.x) + point.column as u32;
             let y = i32::from(pane.rect.y) + row;
-            if shape != CursorShape::Hidden
+            if layout.files.rows != 0
+                && shape != CursorShape::Hidden
                 && (0..i32::from(pane.rect.rows)).contains(&row)
                 && x < u32::from(layout.view.num_cols)
                 && y < i32::from(layout.view.num_lines)
@@ -655,6 +679,7 @@ impl Frontend {
             Input::Mouse(pointer) => self.mouse(pointer)?,
             event => self.dispatch(event)?,
         }
+        self.uncover_focus();
         if panels != self.ui.panel_state() {
             self.resize()?;
         }
@@ -752,6 +777,8 @@ impl Frontend {
             view: size,
             left,
             preview,
+            files,
+            agent,
             ..
         } = self.layout();
         let host_columns = size.num_cols + left;
@@ -765,6 +792,7 @@ impl Frontend {
             && object.is_none()
             && !(self.ui.resources.open
                 || self.ui.files_open
+                || self.ui.diff.is_some()
                 || self.ui.agent.open
                 || self.ui.search.open
                 || self.ui.close_prompt.is_some());
@@ -801,6 +829,9 @@ impl Frontend {
         };
         let mut damage = Vec::new();
         for pane in &snapshot.panes {
+            if files.rows == 0 {
+                break;
+            }
             let Some(screen) = self.client.screens().get(&pane.id) else {
                 continue;
             };
@@ -846,10 +877,10 @@ impl Frontend {
         if !incremental {
             draw_separators(&mut frame, snapshot, size, left, preview.rows);
             self.draw_resources(&mut frame);
-            if self.ui.files_open {
+            if files.rows != 0 && (files.cols != 0 || preview.rows != 0) {
                 self.draw_files(&mut frame);
             }
-            if self.ui.agent.open {
+            if agent.cols != 0 && agent.rows != 0 {
                 cursor = self.draw_agent(&mut frame)?;
             }
             if self.ui.search.open {
@@ -889,7 +920,9 @@ impl Frontend {
         let layout = self.layout();
         let config = &self.config;
         let (list, preview) = self.ui.file_grids(layout.files, layout.preview, "", config);
-        grid.blit(&list);
+        if let Some(list) = list {
+            grid.blit(&list);
+        }
         if let Some(preview) = preview {
             grid.blit(&preview);
         }

@@ -17,8 +17,9 @@ tab_style = "angled"
 # Shared disk history budget per workspace.
 history_limit_bytes = 1_073_741_824
 
-# Agent uses the Responses API; /responses is appended to this base URL.
+# Use the matching llmux Responses base URL or /anthropic for Messages.
 # Set LLMUX_API_KEY in the environment. LLMUX_BASE_URL and LLMUX_MODEL override these defaults.
 # agent_base_url = "https://gateway.example.com/v1"
-# agent_model = "glm-5.4"
+# agent_key_file = "/absolute/path/to/private/llmux.key"
+# agent_model = "deepseek-flash"
 # agent_profile = "dev"
