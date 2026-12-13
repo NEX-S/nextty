@@ -1,201 +1,257 @@
-# nextty
+<h1 align="center"><img src="assets/nextty.svg" width="48" align="middle" alt=""> nextty</h1>
 
-A Linux terminal workspace with a file editor and a coding agent. The Wayland/Vulkan desktop and ANSI frontends can connect to the same running terminals locally or over SSH. Use `nextty agent` to give the agent a task from the command line without starting a window or a terminal daemon.
+<p align="center">
+  <strong>A Linux terminal workspace for you and your coding agent.</strong><br>
+  <a href="README.zh-CN.md">简体中文</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#over-ssh">SSH</a> ·
+  <a href="#agent">Agent</a> ·
+  <a href="#key-bindings">Shortcuts</a>
+</p>
 
-Keep using your shell, debugger and CLI tools as usual. Open the agent panel when you need to inspect output, change files, or run and verify a task. nextty supplies terminal facts and tools; the agent decides how to use them.
+A test just failed. Press <kbd>Alt</kbd> + <kbd>a</kbd> and ask **“The limit is three. Why did it try a fourth time?”** The [coding agent](#agent) can read the output in your pane, fix the code and rerun the test. No need to paste the logs.
 
-![Desktop split view](docs/assets/workspace.png)
+<picture>
+  <source media="(max-width: 640px)" srcset="docs/assets/retry-detail.gif">
+  <img src="docs/assets/retry-demo.gif" alt="A retry test fails. The agent changes &lt;= to &lt; and the test passes on the next run.">
+</picture>
 
-<sub>Desktop split view captured during development.</sub>
+<p align="center"><sub>Offline terminal replay · <a href="docs/assets/retry-demo.gif">Full workspace</a> · <a href="#replay-the-demo">Try it without an API key</a></sub></p>
 
-## Features
+## Why nextty
 
-- **Desktop terminal:** Vulkan rendering, fractional scaling, input method preedit, clipboard and primary selection, mouse selection and scrollback.
-- **Workspaces:** Tabs, nested splits, draggable dividers, named sessions, detach and reattach, and multiple viewers. The most recently attached frontend controls input and size; earlier connections remain read-only.
-- **SSH sessions:** The same workspace UI over system OpenSSH. Authentication, host keys, aliases and jump hosts follow your SSH configuration. The remote host needs no display server or additional listening port.
-- **Command-aware output:** Bash/Zsh integration records prompts, command output and exit status. Jump between prompts, copy one command's output or search retained history without sending the query to the shell.
-- **Agent panel:** Read terminal context, search and edit files, execute shell commands, interact with foreground programs and verify results in a separate visible terminal. Conversations show tool progress and Markdown replies, including nested ordered and unordered lists and aligned tables. Runs continue after the frontend detaches.
-- **Local tools:** An asynchronous file browser with fuzzy search, a central editor, drag-and-drop file references for agent drafts, and system monitoring for CPU, memory, storage, network and processes.
+- **Stay at the breakpoint.** The agent can open a visible tab in the same directory to run tests. Your debugger keeps its pane, and your active tab, scroll position and selection stay put.
+- **Switch windows, keep the shell.** Start in an existing terminal and pick up the same running processes in a Wayland window, locally or over SSH. The latest client controls input and size; earlier clients stay connected as read-only viewers.
+- **Use it without AI.** Tabs, nested splits, searchable history, a local editor and a system monitor work without a model. In Bash and Zsh you can jump between prompts and copy one command’s output.
 
-## Build
+## Quick start
 
-The desktop currently targets **GNOME 50 / Wayland** and requires **Vulkan 1.3, dynamic rendering and mailbox presentation mode**. The compositor must provide seat v10, text-input-v3, cursor-shape, primary-selection, fractional-scale and viewporter. The PTY backend uses Linux `eventfd` and `pidfd` and requires Linux 5.3 or newer.
-
-Install the current stable Rust toolchain, a C11 compiler, `ar`, `pkg-config` and the development libraries. On Fedora:
+Use **Linux 5.3+**, a UTF-8, xterm-compatible terminal, [stable Rust](https://rustup.rs/), Git, a C toolchain, `pkg-config` and SQLite development headers. On Fedora, install the system packages with `sudo dnf install git gcc binutils pkgconf-pkg-config sqlite-devel`.
 
 ```sh
-sudo dnf install gcc pkgconf-pkg-config cairo-devel fontconfig-devel \
-  harfbuzz-devel fribidi-devel utf8proc-devel \
-  vulkan-headers vulkan-loader-devel glslang wayland-devel libxkbcommon-devel sqlite-devel
-
 git clone https://github.com/NEX-S/nextty.git
 cd nextty
-cargo build --release --locked
-./target/release/nextty --gui
+cargo build --release --locked --no-default-features
+./target/release/nextty new dev
 ```
 
-The default font is **CodeNewRoman Nerd Font Mono** at 17 logical pixels. Install the font or select an installed family in your configuration:
-
-```toml
-font_family = "monospace"
-```
-
-Desktop builds compile shaders to SPIR-V with `glslangValidator` and generate protocol bindings from the bundled XML with `wayland-scanner` (Fedora's `wayland-devel` package). GUI builds link against system Fontconfig, HarfBuzz, FriBidi, Cairo/FreeType, utf8proc, Wayland, xkbcommon and Vulkan. All builds need SQLite development libraries.
-
-### Frontend builds
-
-The ANSI frontend is always built. The default `gui` feature enables the Wayland window, font backend and Vulkan renderer. Agent support, the workspace service, system statistics and file navigation are always included.
+Try `echo $$` in Bash or Zsh. Press <kbd>Alt</kbd> + <kbd>q</kbd> to detach, then run these in the original terminal:
 
 ```sh
-# Desktop and ANSI frontends
-cargo build --release --locked
-# ANSI frontend and remote workspace server, without graphics libraries
-cargo build --release --locked --no-default-features --target-dir target/headless
-./target/headless/release/nextty
+./target/release/nextty list
+./target/release/nextty attach dev
 ```
 
-### System installation
+Run `echo $$` again. **Same process ID, same shell.** The workspace lives in a daemon. It survives closing the frontend, not a reboot or daemon crash.
 
-After building, install the executable in `/usr/local/bin`. Replacing it by rename also works when the previous binary is still running:
+**Can a command print `PASS` and still fail?** Try this in that same shell:
+
+```sh
+sh -c 'echo PASS; exit 1'
+```
+
+The tab dot turns red. Bash or Zsh reported exit code `1`, even though the output says `PASS`. nextty gives the agent both facts and leaves the diagnosis to it. [How terminal observation works](docs/agent-design.md#observation-model)
+
+### Replay the demo
+
+With Python 3 and the [build prerequisites](#quick-start) installed, run this from the repository root in your regular terminal. No desktop or model setup required.
+
+```sh
+python3 examples/tui_preview.py
+```
+
+Once the edit appears, click `write +18 -17` to open the diff, then press `Esc` to go back. `Alt+r` replays and `Ctrl+C` quits. The [sample session](src/tui/preview.rs) uses a temporary directory. It plays a scripted conversation without running the displayed commands or contacting a model.
+
+<details>
+<summary><strong>Desktop build · GNOME 50, Wayland and Vulkan</strong></summary>
+
+The default build includes both frontends. Detach from `dev` first. On Fedora, add these packages to the prerequisites above:
+
+```sh
+sudo dnf install cairo-devel fontconfig-devel harfbuzz-devel fribidi-devel \
+  utf8proc-devel vulkan-headers vulkan-loader-devel glslang \
+  wayland-devel libxkbcommon-devel
+cargo build --release --locked
+./target/release/nextty attach dev --gui
+```
+
+Use `./target/release/nextty --gui` for a new workspace. The desktop supports fractional scaling, input method preedit, clipboard and primary selection. Its default font is **CodeNewRoman Nerd Font Mono** at 17 logical pixels. Install it or set `font_family = "monospace"` in the [configuration](#configuration). Both frontends use Unicode scalar widths for grid positions.
+
+The supported target is GNOME 50 on Wayland. It needs Vulkan 1.3 with dynamic rendering and mailbox presentation, plus seat v10, text-input-v3, cursor-shape, primary-selection, fractional-scale and viewporter. The build uses C11, `ar`, `glslangValidator` for SPIR-V and `wayland-scanner` for the bundled protocol XML. It links system Fontconfig, HarfBuzz, FriBidi, Cairo/FreeType, utf8proc, Wayland, xkbcommon and Vulkan.
+
+To keep a separate terminal-only build for a remote host, use `cargo build --release --locked --no-default-features --target-dir target/headless`. Its executable is `target/headless/release/nextty`.
+
+</details>
+
+<details>
+<summary><strong>Install on PATH or update an existing binary</strong></summary>
+
+Install the build you chose. Replacing the executable by rename also works while an earlier copy is running.
 
 ```sh
 sudo install -Dm755 target/release/nextty /usr/local/bin/.nextty-new
 sudo mv -fT /usr/local/bin/.nextty-new /usr/local/bin/nextty
-/usr/local/bin/nextty --version
 command -v nextty
+nextty --version
 ```
 
-If `command -v nextty` points to an older copy earlier in your `PATH`, update that copy or replace it with a symlink to `/usr/local/bin/nextty`.
+Check for an older copy earlier on `PATH`. Running clients and daemons keep their loaded version. Finish your work and terminate existing workspaces before starting a replacement daemon.
 
-Running frontends and daemons continue to use the build they loaded. To use a new daemon, finish and terminate existing workspaces before starting a new one with the installed binary.
+</details>
 
 ## Usage
 
-These examples assume `nextty` is on your `PATH`. When running from the source tree, use `./target/release/nextty` instead.
+These examples assume `nextty` is on your `PATH`. Otherwise use `./target/release/nextty` from the checkout.
 
-```sh
-nextty                         # New numbered session in the current terminal
-nextty --gui                   # New numbered session in a desktop window
-nextty new dev                 # New named workspace
-nextty list
-nextty attach dev --gui
-nextty terminate dev
-nextty agent 'Check the project tests and explain any failures'
+| What you want | Command |
+| --- | --- |
+| Start a numbered session in this terminal | `nextty` |
+| Start a named workspace in a window | `nextty new project --gui` |
+| List workspaces or rejoin one | `nextty list` · `nextty attach project` |
+| Start in another directory | `nextty --working-directory /path/to/project` |
+| Run a specific program | `nextty -e /bin/bash --noprofile --norc` |
+| End the workspace and its programs | `nextty terminate project` |
 
-nextty --working-directory /path/to/project
-nextty --gui -e /bin/bash --noprofile --norc
-```
-
-`nextty` uses the current terminal by default. Use `--gui` for a desktop window or `--tui` to select the current terminal explicitly. Put nextty options before `-e`; everything after it belongs to the child command. Explicit `-e` commands run as supplied. Only the default interactive Bash/Zsh gets automatic shell integration.
-
-Set `tab_style = "angled"` (default) or `tab_style = "flat"` in the configuration. A tab's dot is orange while a program is running, green for success, red for failure and gray when idle or unknown. Closing a tab with a running program or unknown state asks for confirmation.
-
-The status bar shows the focused file browser's directory, or the active terminal's directory and its local Git branch. Remote directory names come from the remote terminal; nextty does not infer a local branch for them.
-
-Press `Alt+m` or click a resource reading on the status bar to open the monitor. Click a mode on the left or use the arrow keys to switch between **CPU**, **MEM**, **SWAP**, **DISK**, **NETWORK** and **PROCESS**. CPU pairs its overall trend with a grid of per-core percentages. MEM shows physical memory; SWAP shows occupancy and page-in/page-out rates, or indicates that swap is disabled. DISK lists throughput per device and capacity on the current directory's filesystem. NETWORK separates receive and transmit counters by interface. On PROCESS, 100% CPU represents one core. Press `/` to filter, click a numeric heading to sort, or select a process to inspect its directory and command.
-
-Trend ranges are `60s`, `5m`, `15m` and `1h`. The monitor opens at six rows by default, one per mode. Drag its top edge to resize, or scroll through details while the modes stay in place. In very short windows the monitor temporarily covers the workspace. Press `Esc` to close it and restore input focus.
-
-With no unsaved files, `Alt+q` detaches immediately and leaves the terminals running. Closing a desktop window lets you close just the window or end the session. With unsaved edits, closing the window or last tab prompts first: Enter or Esc returns to editing. Saving and closing or discarding and closing only detaches. Files are saved one at a time; a conflict stops at that file and leaves it marked as changed on disk. Earlier saves are not rolled back. Workspaces live in the daemon and do not survive a restart or daemon crash.
+`--tui` explicitly selects the current terminal. Everything after `-e` goes to the child command. Only the default interactive Bash or Zsh gets automatic command tracking, including output boundaries, exit status and elapsed time.
 
 ### Over SSH
 
+Install matching versions on both hosts. The remote binary must be on the noninteractive shell’s `PATH`. The terminal-only build is enough on the server. System OpenSSH handles authentication, host keys, aliases and jump hosts. No remote display or additional listening port is needed.
+
 ```sh
 nextty new devbox dev
-nextty attach devbox dev --gui
+# Detach with Alt+q, then reconnect from a desktop build:
 nextty list devbox
-nextty terminate devbox dev
-
-nextty attach user@host:2222 0
-nextty new ssh://devbox
+nextty attach devbox dev --gui
 ```
 
-`HOST NAME` selects a remote workspace. A single plain name selects a local workspace. To use an SSH alias without naming a session, use `ssh://alias`. Remote sessions start in the remote `HOME`, which is also the base for relative working directories.
+`devbox` is an SSH alias here. Use `HOST NAME` for a remote workspace, e.g. `nextty attach user@host:2222 0`. A single plain name is local; `nextty new ssh://devbox` creates a numbered remote session. Relative paths for `--working-directory` start at the remote home. Reattach explicitly after a connection loss. To end the remote workspace, use `nextty terminate devbox dev`.
 
-Install matching nextty builds on both ends and put the remote executable on the noninteractive shell's `PATH`. OpenSSH carries the framed protocol over stdin/stdout without allocating a remote PTY for the bridge. The daemon on the remote machine creates application PTYs.
+| Runs on the remote host | Stays on the client |
+| --- | --- |
+| Shells, programs, terminal history and the agent’s workspace file operations | Display, model connection and system monitor readings (marked `local`) |
 
-Remote sessions support tabs, splits, history, selection and clipboard transfer. The file browser is local only. In an SSH workspace, the monitor marks readings as **local**: resources are always measured on the machine running the frontend. A lost connection requires an explicit reattach; there is no automatic reconnect or speculative local echo.
-
-### Key bindings
-
-In the system monitor, use `j/k` to select a control, `l` to enter it and `h` to return to control selection.
-
-- `Alt+Enter`: new tab. `Alt+,` / `Alt+.`: previous/next tab.
-- `Alt+v` / `Alt+s`: split left/right or top/bottom. `Alt+h/j/k/l`: focus another pane.
-- `Alt+q`: detach the frontend.
-- `Alt+/`: search retained output in the current pane. Enter / Shift+Enter: next/previous match. Esc: restore the original selection and reading position.
-- `Alt+p` / `Alt+n`: previous/next prompt. `Alt+c`: copy command output.
-- `Alt+a`, `Alt+m`, `Alt+f`: agent, monitor and file browser.
-
-Mouse gestures are shared by both frontends. Drag to select; double-click a highlighted object to open it with `xdg-open`, or double-click other text to select a word. Triple-click selects a line. Right-click copies the selection first, then the highlighted object or command-output block under the pointer. Hold Alt to select or scroll locally when an application captures the mouse. Hover highlights only links, file paths and IP addresses. In the desktop frontend, `Ctrl+Shift+C/V` copies/pastes, middle-click pastes the primary selection, and right-click pastes if there is nothing to copy. A successful copy shows “Copied” in the lower-left status bar. The ANSI frontend exports clipboard text through OSC 52, including application OSC 52 writes; the host terminal handles paste.
-
-`Alt+f` opens the local file tree. Click, press Enter or press `l` to open a file or expand a directory; `h` collapses a directory and `/` searches. Edit UTF-8 text in the center and save with `Ctrl+S`. Switching files preserves drafts. Binary files and truncated text are read-only. Your original terminal remains below. Press `Shift+Enter` in the tree to insert the selected path without executing it (the host terminal must distinguish Shift+Enter from Enter).
-
-`Alt+a` opens the agent on the right. Dragging a file into the panel highlights the input prompt (`>`). Dropping it inserts an `@` path at the draft cursor and quotes paths containing spaces. Dropping a file does not send a message, paste into the shell or upload anything. Enter sends the message; the agent reads the file from disk if needed.
+Tabs, splits, selection and clipboard transfer work over SSH. The file tree, central file editor and drag-and-drop are local-only. SSH workspaces do not start local agent tools, workers, Skills or MCP services. Running `ssh` **inside** a local pane does not redirect file tools to the remote machine.
 
 ## Agent
 
-[Core architecture](docs/agent/architecture.md) · [Profiles, Skills and MCP](docs/agent/profiles.md) · [Research and experiments](docs/agent/research/README.md)
+> [!WARNING]
+> Use the agent only in trusted projects. It can run commands and edit files with your user permissions **without per-action approval**. The configured model service can receive instructions, the selected pane’s live screen, workspace details and tool output.
 
-Run `nextty new dev --tui` in a project directory for the terminal frontend or `nextty new dev --gui` for the desktop. Press `Alt+a` and type after ` > `. Replies and tool calls share one chronological conversation. A yellow `○` indicates a pending call, a green `●` success and a red dot failure (with the exit code when available). Shell rows show the command and known elapsed time. Stopping observation does not mean a command has exited. Click a `monitor` row to inspect the command observation. Each delegation appears as one `agent` row at its call site. Expand it to see the assignments and each worker's answer, sources or error as it arrives.
+Set `LLMUX_BASE_URL` and `LLMUX_API_KEY` in the launch environment, or configure a private key file for desktop use. Choose a model available on your gateway with `LLMUX_MODEL` (default: `deepseek-flash`). For example, in `~/.config/nextty/config.toml`:
 
-Click a row such as `● write +18 -17` to inspect that write in the center. The summary shows file and write counts first; expand it for cumulative line counts or click a path for its edit history. Restoring a line to its original contents still counts as two writes, not an outstanding Git diff. On narrow screens the side panels temporarily collapse, keeping the terminal below. Esc returns to the row that opened the record and preserves the file's draft.
-
-For an offline walkthrough, run `python3 examples/tui_preview.py`. It uses the production TUI in a temporary directory. Expand a call, edit a previous message in place, or open the system monitor. Sending changes only the sample transcript; no model request is made and the example commands do not run. `Alt+r` replays; `Ctrl+C` quits. Historical [agent](docs/assets/tui-native/agent-refined.png) and [monitor](docs/assets/tui-native/monitor-refined.png) screenshots are available; commit `3061352` contains the interactive A/B/C comparison.
-
-The panel and `nextty agent` use the same [agent core](agent-core/src/session.rs). Both default to `deepseek-flash`. Choose your llmux route with `agent_base_url` or `LLMUX_BASE_URL`: for example `https://gateway.example/anthropic` for Messages or `https://gateway.example/openai` for Responses. The client uses that protocol without probing others. `LLMUX_MODEL` and `LLMUX_BASE_URL` override model and URL configuration. Supply the gateway credential via `LLMUX_API_KEY`, or set `agent_key_file` to the absolute path of a private (0600) file containing only the key. The latter works for desktop launches without a shell and only with the configured base URL. Keep keys out of command arguments and version control.
-
-**Developer feedback:** enable the [bundled feedback MCP](docs/agent/research/feedback.md) in a local profile to let the agent file a nextty bug from the CLI or panel. It records only the observed behavior, expected behavior and sanitized reproduction steps in your development checkout. It does not upload reports or open GitHub issues.
-
-Use `/model MODEL_ID` to switch models in the panel, or `/model` to see the current settings. Set `/effort auto|swarm|low|medium|high|xhigh|max`, or cycle with bare `/effort`. New sessions start at **auto**: Messages requests adaptive thinking; Responses omits `reasoning.effort` so the provider uses its own default. If the route rejects a setting, nextty shows the upstream error without retrying at another level. There is no extra model call to rate task difficulty. A successful response cannot prove a third-party gateway honored a parameter.
-
-`/effort swarm` requires at least two distinct successful worker deliveries per user turn. They can come from the same batch or successive rounds. It is a **local collaboration setting**, not an upstream reasoning level; the model uses its own default. For just one task, say “Use multiple agents to implement this”; the selected reasoning level stays in effect. `max` by itself does not require multiple agents. Send slash commands on their own line between turns; they change settings without sending the draft or its attachments.
-
-```sh
-nextty agent 'Fix the project tests and run them'
-nextty agent --effort swarm 'Implement and test the two independent parsers'
-nextty agent --profile review 'Inspect the workspace and report findings without making changes'
-nextty agent resume SESSION_ID 'Continue the investigation'
+```toml
+agent_base_url = "https://gateway.example/openai"
+agent_key_file = "/absolute/path/to/private/llmux.key"
+agent_model = "deepseek-flash"
 ```
 
-The CLI runs in the current directory. The final answer goes to stdout; the session ID and progress go to stderr. The first request is the goal. Local sessions share the standalone agent's `$XDG_STATE_HOME/agent/sessions/`. Resume from the original project directory. Writes with unknown outcomes are not replayed automatically, and only one writer can own a session. The background workspace owner maintains the panel when the frontend detaches. Restoring agent records does not restore PTY processes.
+Replace the example URL and path. The key file must be private (`chmod 600`) and contain only the key. nextty uses it only with the configured base URL. Environment variables take precedence. Keep keys out of arguments and version control. Use a Responses base URL or an `/anthropic` base for Messages. Explicit `/responses` and `/messages` endpoints work too. nextty uses the selected protocol without probing another.
 
-- **Local workflow:** The default `dev` profile provides versioned file tools, commands, file monitoring and delegation. The parent can ask for one review, split a discovered list into assignments, or branch on a result. Coding workers edit assigned files in a private copy and can run an assigned test in Linux bubblewrap (`/usr/bin/bwrap`, with user namespaces). Only the parent applies and checks changes in the real workspace. User profiles live in `$XDG_CONFIG_HOME/agent/profiles/NAME/` (default: `~/.config/agent/profiles/`). Set `agent_profile` in the panel or `--profile NAME` on the CLI. See the [profile example](docs/agent/profiles.md#choose-worker-profiles) for named delegates, Skills and tool permissions.
-- **Workspace panel:** Each send includes the selected pane's live screen and the workspace inventory. Depending on the local profile, the model can use `terminal_read`, `shell`, `input`, `open_terminal` and daemon file tools. Terminal operations identify panes explicitly and check for intervening user input. Observation does not move your viewport. Click a daemon `edit_file` record to inspect its diff. Shell, editor and other writes are not presented as such records. The conversation stays bound to the directory used for the first send.
-- **SSH workspace:** The model connection stays local. Only the workspace daemon can access remote terminals and files. Local tools, Skills and MCP do not run. File browsing, editing in the central editor and drag-and-drop currently require a local workspace.
-- **Panel controls:** Enter sends; Shift+Enter inserts a newline. Ctrl+C clears the draft or, if it is empty, interrupts the agent. Click the rewind control on an earlier user message to edit it in place, or press Esc twice to edit the latest user message. Esc cancels; Shift+Enter inserts a newline; Enter rewinds and resends the edited message. The bottom draft stays separate. Rewinding or stopping neither undoes file writes nor sends Ctrl+C to the foreground process in your terminal.
+**In the workspace**, press `Alt+a` and ask about a command that just ran. Each message you send includes the selected pane’s screen and a list of panes. The agent can read retained output or the live screen. If you type in a pane after the agent reads it, nextty rejects agent input based on the old state. The agent decides what to inspect and how to verify the result.
 
-**Use the agent only in trusted projects.** Commands and edits run with your user permissions without per-action approval. Instructions, terminal context and retrieved tool output may be sent to the configured model service. See [Agent design](docs/agent-design.md) for tool, host and session responsibilities.
+**From the command line**, use the same [agent core](docs/agent/architecture.md) in the current directory without a window or workspace daemon. It does not attach to your running panes.
+
+```sh
+nextty agent 'Run the project tests and explain any failures'
+nextty agent resume SESSION_ID 'Recheck the failing test'
+```
+
+The answer goes to stdout; progress and the session ID go to stderr. Replace `SESSION_ID` with that ID and resume from the original project directory. The SQLite journal preserves completed tool results, not running shells. Interrupted writes with unknown outcomes are not automatically replayed.
+
+<details>
+<summary><strong>Follow a run, review a write or interrupt the agent</strong></summary>
+
+- **Follow a run.** Yellow, green and red dots mark pending, successful and failed calls. Select a tool row to expand it. Shell rows show elapsed time and exit status when known. A `monitor` row times the wait, not the command. A timeout does not stop the program.
+- **Review a write.** Click a `write` row or use `Tab` then `Enter`. The center shows the recorded diff without replacing your draft. `Esc` returns to that row. The summary counts cumulative `edit_file` operations, not a net Git diff or changes made by shell commands and manual edits.
+- **Check the result.** When a check tool is available, a tracked edit requires a passing check after the latest change. A zero exit code is evidence for that command, not proof that it tested the right thing.
+- **Send or rewind.** `Enter` sends; `Shift+Enter` adds a line. While busy, `Enter` leaves the draft unsent. Click the rewind arrow on one of your messages or press `Esc` twice for the latest one. Edit and resend with `Enter`, or cancel with `Esc`. Rewinding leaves the current draft and earlier file writes intact.
+- **Stop or leave.** In the composer, `Ctrl+C` clears a draft or stops the agent if empty. It does not interrupt the foreground program in your pane. Detaching leaves the workspace agent running. If the model connection drops, continue in the same conversation and inspect uncertain actions before retrying.
+
+The local `run` tool starts a separate noninteractive process. The panel’s `shell` uses an idle integrated prompt with its live environment. `input` interacts with the foreground program. A new terminal starts a fresh shell in the selected directory, not a copy of its jobs or functions.
+
+</details>
+
+<details>
+<summary><strong>Models, local workers, Skills and MCP</strong></summary>
+
+Send `/model` to inspect settings or `/model MODEL_ID` to switch. Use `/effort` to cycle or `/effort auto|swarm|low|medium|high|xhigh|max` between turns. The default `auto` requests adaptive thinking on Messages and leaves effort to the provider on Responses. Rejected settings surface as errors, without a silent downgrade.
+
+```sh
+nextty agent --effort swarm 'Implement and test the two independent parsers'
+nextty agent --profile review 'Review the changes and cite the relevant files'
+```
+
+`swarm` requires two distinct successful worker deliveries per turn. It is local collaboration, not a provider effort level. For one turn, ask to use multiple agents. Expand an `agent` row for assignments, sources and results. Coding workers edit private copies and can run assigned checks with Linux bubblewrap (`/usr/bin/bwrap`, user namespaces). Only the parent applies and verifies changes in the working tree.
+
+The built-in local profile is `dev`. Create [a review profile](docs/agent/profiles.md#minimal-profile) before using the second command. Profiles live in `$XDG_CONFIG_HOME/agent/profiles/NAME/` or `~/.config/agent/profiles/NAME/`. Select one with `agent_profile` or `--profile NAME`. See [Skills and MCP](docs/agent/profiles.md) and the optional [local feedback inbox](docs/agent/research/feedback.md). It does not upload reports or open issues.
+
+</details>
+
+## Key bindings
+
+| Keys | Action |
+| --- | --- |
+| `Alt+Enter` · `Alt+,` / `Alt+.` | New tab · previous / next tab |
+| `Alt+v` / `Alt+s` | Split left/right or top/bottom; drag dividers to resize |
+| `Alt+h/j/k/l` | Focus left / down / up / right |
+| `Alt+/` | Search retained output. `Enter` / `Shift+Enter` moves between matches; `Esc` restores your view and selection |
+| `Alt+p` / `Alt+n` · `Alt+c` | Previous / next prompt · copy selection or command output |
+| `Alt+f` · `Ctrl+S` | Open local files · save the current file |
+| `Alt+a` · `Alt+m` | Toggle the agent · open the system monitor |
+| `Alt+q` | Detach and keep programs running |
+
+<details>
+<summary><strong>Files, tabs and closing a window</strong></summary>
+
+In the local file tree, `/` starts fuzzy search. Click, `Enter` or `l` opens a file or expands a directory; `h` collapses it. `Shift+Enter` inserts the selected path without executing it if the host distinguishes that key. Edit UTF-8 text above the terminal. Switching files preserves drafts; binary files and truncated text are read-only.
+
+Drop a file into the agent composer to insert a quoted `@` path where needed. Dropping does not send, upload or execute anything. The agent can read the saved file after you send. On narrow screens, `Alt+f` and `Alt+a` bring hidden panels back without losing drafts.
+
+Tabs are numbered when there are several. A dot turns orange while running and red on failure. Closing a running tab or one with unknown state asks for confirmation. The split divider points toward the active pane. The status bar shows focus, SSH destination, read-only mode (`RO`), directory and local Git branch, selected path or editor position. A tab dot and `Edit *` mark unsaved edits.
+
+Closing the desktop window or pressing `Alt+q` detaches immediately unless there are unsaved files. With edits, either action or closing the last tab asks first. `Enter` or `Esc` returns to editing. Saving or discarding and closing only detaches. Files save one at a time; a conflict stops there without rolling back earlier saves.
+
+</details>
+
+<details>
+<summary><strong>Mouse, clipboard and system monitor</strong></summary>
+
+Drag to select. Double-click a highlighted link, path or IP address to open it via `xdg-open`; otherwise select a word. Triple-click selects a line. Right-click copies the selection first, then the highlighted object or command output. Hold `Alt` for local selection or scrolling when an application captures the mouse.
+
+On desktop, `Ctrl+Shift+C/V` copies/pastes, middle-click pastes the primary selection and right-click pastes when there is nothing to copy. The ANSI frontend uses OSC 52 for copies, subject to the host terminal’s policy. The host handles paste.
+
+Click a resource reading or press `Alt+m`. Choose CPU, memory, swap, disk, network or processes. Use arrows or `j/k` to select controls, `l` to enter and `h` to return. The six-row panel can be resized by dragging its top edge. Scroll for details; `Esc` restores focus. Trend ranges are 60s, 5m, 15m and 1h.
+
+CPU shows a trend and per-core usage. Swap includes paging rates, disk shows per-device throughput and current filesystem capacity, and network shows per-interface traffic. In the process list, `/` filters, numeric headings sort and selecting a process reveals its directory and command. 100% CPU means one core.
+
+</details>
 
 ## Configuration
 
-Configuration is read from `$XDG_CONFIG_HOME/nextty/config.toml` or `~/.config/nextty/config.toml`. Select another file with `--config PATH`. Use one `key = value` assignment per line. Strings use single or double quotes, without escapes or multiline values. Blank lines and `#` comments (including trailing comments) are supported. Decimal numbers may contain underscores. All fields are optional:
+Edit [`~/.config/nextty/config.toml`](nextty.example.toml) (under `$XDG_CONFIG_HOME` when set), or pass `--config PATH`. For example:
 
 ```toml
-font_family = "CodeNewRoman Nerd Font Mono"
-font_size_px = 17.0
-foreground = "#cccccc"
-background = "#202020"
-background_opacity = 1.0
-tab_bar_opacity = 0.7
-tab_style = "angled"
+font_family = "monospace"
+tab_style = "flat"
 history_limit_bytes = 1_073_741_824
-agent_base_url = ""
-# agent_key_file = "/absolute/path/to/private/llmux.key"
-agent_model = ""
-agent_profile = ""
 ```
 
-See [nextty.example.toml](nextty.example.toml). Colors use `#RRGGBB`. Opacity ranges from 0 to 1; terminal and tab bar backgrounds are configured separately. Text and explicit ANSI backgrounds remain opaque. Tab bar opacity affects only the GUI.
+This switches from angled tabs to flat tabs with an underline on the active tab. The history budget defaults to 1 GiB per workspace and is set at creation. Old output is evicted, so searches can be incomplete.
 
-Configuration is loaded at startup. An absent default file uses built-in settings; a missing explicitly specified file or invalid configuration reports an error. `list` and `terminate` skip the default configuration but check an explicitly supplied `--config` file. The history budget is fixed when a workspace is created and does not change on attach. Versioned workspace sockets live under `$XDG_RUNTIME_DIR/nextty/`.
+<details>
+<summary><strong>Config format and defaults</strong></summary>
 
-## Scope and limitations
+All fields are optional. Use one `key = value` per line, single or double quotes without escapes or multiline strings, `#` comments and optional underscores in decimal numbers. Colors use `#RRGGBB`. Opacity ranges from 0 to 1. Text and explicit ANSI backgrounds stay opaque; tab bar opacity affects only the desktop.
 
-nextty is an early **0.1.0** release. The desktop targets GNOME 50/Wayland; other compositors are not supported. The ANSI frontend requires a UTF-8, xterm-compatible host terminal. Clipboard support depends on the host's OSC 52 policy.
+Settings load at startup. Missing default files use built-in settings. Invalid files and missing explicit paths are errors. `list` and `terminate` skip the default config but validate explicit paths. Workspace sockets live under `$XDG_RUNTIME_DIR/nextty/`. Local agent records live under `$XDG_STATE_HOME/agent/sessions/` (default `~/.local/state/agent/sessions/`).
 
-Terminal state and workspace panels live in memory and do not survive restarts. Local agent task records persist separately in SQLite. History is bounded and old output is evicted. Searches and previews can therefore be incomplete. SSH requires matching protocol versions; remote file browsing is not implemented. Unicode grid positions follow scalar widths; grapheme shaping does not replace the grid with a separate sequence-width model.
+</details>
 
-## License
+## Project
 
-[Apache-2.0](LICENSE). The bundled [Wayland protocols](native/protocols/README.md), [Unicode data](tools/unicode/README.md) and [test fonts](tests/fonts/OFL.txt) retain their upstream licenses.
+nextty is an early **0.1.0** release, written in Rust with a native C desktop backend. If switching views, searching output or using the agent disrupts your session, [open an issue](https://github.com/NEX-S/nextty/issues) with your frontend, shell and a minimal reproduction. Remove secrets from any output first.
+
+[Agent design](docs/agent-design.md) · [Architecture](docs/agent/architecture.md) · [Development checks](docs/agent/development.md) · [Research](docs/agent/research/README.md)
+
+[Apache-2.0](LICENSE). Bundled [Wayland protocols](native/protocols/README.md), [Unicode data](tools/unicode/README.md) and [test fonts](tests/fonts/OFL.txt) retain their upstream licenses.
