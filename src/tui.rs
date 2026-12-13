@@ -464,10 +464,7 @@ impl Frontend {
                 _ => None,
             };
             let height = last.saturating_sub(top + 1);
-            let view = self
-                .ui
-                .resources
-                .view(columns, height, self.client.is_remote(), pointer);
+            let view = self.ui.resources.view(columns, height, pointer);
             for plot in view.plots {
                 let (width, height) = (usize::from(plot.width), usize::from(plot.height));
                 for series in &plot.series {
@@ -475,7 +472,7 @@ impl Frontend {
                     let graph = braille_trend(&series.points, width, height, seconds, plot.maximum);
                     for (index, &bits) in graph.iter().enumerate().filter(|(_, bits)| **bits != 0) {
                         let y = body.start + plot.y + (index / width) as i32;
-                        if y < body.start + 2 || !body.contains(&y) {
+                        if !body.contains(&y) {
                             continue;
                         }
                         let (x, y) = (plot.x + (index % width) as u16, y as u16);
@@ -500,18 +497,11 @@ impl Frontend {
             Some((Area::Footer, column, _)) => Some(column),
             _ => None,
         };
-        let (controller, remote) = (self.client.controller(), self.client.is_remote());
-        let footer = self
-            .ui
-            .resources
-            .footer(columns, controller, remote, pointer);
+        let footer = self.ui.footer(&self.client, columns, pointer);
         for text in &footer.texts {
             let background = text.background(focused).unwrap_or(BACKGROUND);
             grid.text(text.x, last, text.width, &text.text, text.color, background);
         }
-        let (label, width) = self.ui.footer_label(&self.client, &footer);
-        let label = crate::width::fit_middle(&label, width);
-        grid.text(1, last, width, &label, MUTED, BACKGROUND);
     }
 
     /// The area under the host cell `column`, `row` or holding the pointer, and the pointer's

@@ -141,17 +141,14 @@ impl WorkspaceView {
         let top = layout.footer + 6.;
         let columns = ((layout.width - PADDING * 2.) / self.cell.0) as u16;
         let rows = ((summary_y - 6. - top) / self.cell.1) as u16;
-        let view = self
-            .ui
-            .resources
-            .view(columns, rows, self.client.is_remote(), pointer);
+        let view = self.ui.resources.view(columns, rows, pointer);
         let focused = self.ui.focus == Focus::Monitor;
         let body_left = PADDING + f32::from(view.body_x) * self.cell.0;
         self.painter.clip(
             body_left,
-            top + 2. * self.cell.1,
+            top,
             (layout.width - body_left - PADDING).max(0.),
-            f32::from(rows.saturating_sub(2)) * self.cell.1,
+            f32::from(rows) * self.cell.1,
         );
         for plot in view.plots {
             let x = PADDING + f32::from(plot.x) * self.cell.0;
@@ -233,12 +230,8 @@ impl WorkspaceView {
         let columns = (layout.width / self.cell.0) as u16;
         let origin = layout.width - f32::from(columns) * self.cell.0;
         let pointer = (area == Area::Footer).then_some(column);
-        let (controller, remote) = (self.client.controller(), self.client.is_remote());
         let focused = self.ui.focus == Focus::Monitor;
-        let footer = self
-            .ui
-            .resources
-            .footer(columns, controller, remote, pointer);
+        let footer = self.ui.footer(&self.client, columns, pointer);
         for text in &footer.texts {
             let x = origin + f32::from(text.x) * self.cell.0;
             if let Some(background) = text.background(focused) {
@@ -250,9 +243,6 @@ impl WorkspaceView {
             self.painter
                 .text(&text.text, x, summary_y, opaque(text.color));
         }
-        let (label, columns) = self.ui.footer_label(&self.client, &footer);
-        let label = crate::width::fit_middle(&label, columns);
-        self.painter.text(&label, PADDING, summary_y, MUTED);
         self.painter.clip(0., 0., 0., 0.)
     }
 

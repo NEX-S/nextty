@@ -341,8 +341,8 @@ impl SystemStats {
                 "Filesystem path",
                 dash(self.directory.as_deref(), |p| p.display().to_string()),
             ),
-            ("Used / total", capacity(self.disk())),
-            ("I/O pressure · 10s", percent(self.sample.io_pressure)),
+            ("Used/total", capacity(self.disk())),
+            ("I/O PSI 10s", percent(self.sample.io_pressure)),
             (
                 "Available / inodes",
                 dash(self.disk(), |u| {
@@ -417,10 +417,10 @@ impl Sampler {
         sample.memory = usage(kib("MemTotal:"), kib("MemAvailable:"));
         sample.swap = usage(kib("SwapTotal:"), kib("SwapFree:"));
         sample.cpu_details = [
-            ("Load · 1/5/15 min", dash(load, |load| load)),
+            ("Load 1/5/15m", dash(load, |load| load)),
             ("I/O wait", percent(iowait)),
-            ("CPU pressure · 10s", percent(pressure[0])),
-            ("Threads · running/total", dash(tasks, |tasks| tasks)),
+            ("Pressure 10s", percent(pressure[0])),
+            ("Threads run/total", dash(tasks, |tasks| tasks)),
         ];
         sample.memory_counters = ["MemFree:", "Cached:", "Buffers:"].map(kib);
         sample.memory_pressure = pressure[1];

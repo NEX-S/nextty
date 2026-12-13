@@ -97,7 +97,6 @@ const fn opaque(color: u32) -> u32 {
 const CHROME: u32 = opaque(crate::panel::CHROME);
 const BORDER: u32 = opaque(crate::panel::BORDER);
 const INK: u32 = opaque(crate::panel::INK);
-const MUTED: u32 = opaque(crate::panel::MUTED);
 const DANGER: u32 = opaque(crate::panel::DANGER);
 const PADDING: f32 = 16.;
 const TERMINAL_PADDING: f32 = 4.;

@@ -1559,16 +1559,31 @@ impl Ui {
         self.status = Some((message.into(), Instant::now() + Duration::from_secs(4)));
     }
 
-    /// The status message, else the directory and its Git branch, and the columns it has left of
-    /// the `footer` counters.
-    pub fn footer_label<'a>(&'a self, client: &'a Client, footer: &View) -> (Cow<'a, str>, u16) {
-        let left = footer.texts.iter().map(|text| text.x).min();
-        let columns = left.unwrap_or(0).saturating_sub(2);
+    pub fn footer(&mut self, client: &Client, columns: u16, pointer: Option<u16>) -> View {
+        let read_only = !client.controller();
+        let x = if read_only { 5 } else { 1 };
+        let available = columns.saturating_sub(x);
+        let mut view = self
+            .resources
+            .footer(columns, available, client.is_remote(), pointer);
+        let end = view.texts.iter().map(|t| t.x).min().unwrap_or(columns);
+        if read_only {
+            view.text(1, 0, 2, "RO", WARNING);
+        }
+        let width = end.saturating_sub(x + 1);
+        if width > 0 {
+            let label = self.footer_label(client);
+            view.text(x, 0, width, crate::width::fit_middle(&label, width), MUTED);
+        }
+        view
+    }
+
+    fn footer_label<'a>(&'a self, client: &'a Client) -> Cow<'a, str> {
         if let Some((message, _)) = &self.status {
-            return (Cow::Borrowed(message), columns);
+            return Cow::Borrowed(message);
         }
         let Some(snapshot) = client.snapshot() else {
-            return (Cow::Borrowed(""), columns);
+            return Cow::Borrowed("");
         };
         let directory = if self.browsing_files() {
             self.files.as_ref().map(FileNav::directory)
@@ -1576,7 +1591,7 @@ impl Ui {
             snapshot.focused_pane().and_then(|pane| pane.cwd.as_deref())
         };
         let Some(directory) = directory else {
-            return (Cow::Borrowed(""), columns);
+            return Cow::Borrowed("");
         };
         let remote = client.is_remote();
         let path = if !remote
@@ -1592,11 +1607,10 @@ impl Ui {
         } else {
             directory.to_string_lossy()
         };
-        let label = match self.resources.stats.branch().filter(|_| !remote) {
+        match self.resources.stats.branch().filter(|_| !remote) {
             Some(branch) => Cow::Owned([path.as_ref(), " 󱐋 ", branch].concat()),
             None => path,
-        };
-        (label, columns)
+        }
     }
 
     /// Applies a daemon response both frontends handle alike; the others come back.
