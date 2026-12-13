@@ -8,11 +8,15 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 
-pub struct Event {
-    pub task: String,
-    pub kind: String,
-    pub key: Option<String>,
-    pub body: Value,
+pub struct Event<'a> {
+    pub kind: &'a str,
+    pub key: Option<&'a str>,
+    pub body: &'a str,
+}
+
+pub enum History {
+    Resume,
+    Replay,
 }
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
@@ -101,22 +105,41 @@ impl Store {
         })
         .await
     }
-    pub async fn events(&self) -> Result<Vec<Event>> {
-        self.with(|db| {
-            // Branch receipts can include whole candidate files. Fetch them by key only
-            // when resuming an outstanding delegate, not on every conversation turn.
-            let mut query = db.prepare("SELECT task,kind,op_key,body FROM events WHERE kind != 'WorkerResult' ORDER BY seq")?;
+    pub async fn events<T: Default + Send + 'static>(
+        &self,
+        history: History,
+        mut apply: impl FnMut(&mut T, Event<'_>) -> Result<()> + Send + 'static,
+    ) -> Result<T> {
+        self.with(move |db| {
+            // Charges cover all tasks, even after rewind. Only the active root is replayed.
+            let mut query = db.prepare(match history {
+                History::Resume => {
+                    "SELECT kind,op_key,body FROM events
+                 WHERE (task='root' AND kind IN ('Session','Result'))
+                    OR (task='session' AND kind='ModelSettings')
+                    OR kind IN ('Reserve','Usage') ORDER BY seq"
+                }
+                History::Replay => {
+                    // Sort only sequence numbers, not entire tool results and model replies.
+                    "SELECT kind,op_key,body FROM events WHERE seq IN (
+                        SELECT seq FROM events WHERE task='root'
+                         AND kind IN ('Input','Acceptance','Response','Intent','Result')
+                    ) ORDER BY seq"
+                }
+            })?;
             let mut rows = query.query([])?;
-            let mut out = Vec::new();
+            let mut state = T::default();
             while let Some(r) = rows.next()? {
-                out.push(Event {
-                    task: r.get(0)?,
-                    kind: r.get(1)?,
-                    key: r.get(2)?,
-                    body: serde_json::from_str(&r.get::<_, String>(3)?)?,
-                });
+                apply(
+                    &mut state,
+                    Event {
+                        kind: r.get_ref(0)?.as_str()?,
+                        key: r.get_ref(1)?.as_str_or_null()?,
+                        body: r.get_ref(2)?.as_str()?,
+                    },
+                )?;
             }
-            Ok(out)
+            Ok(state)
         })
         .await
     }

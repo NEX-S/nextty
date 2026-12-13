@@ -36,6 +36,17 @@ fn draw(frontend: &mut Frontend) -> Vec<u8> {
     bytes
 }
 
+fn mouse(frontend: &mut Frontend, kind: PointerKind, column: u16, row: u16) {
+    frontend
+        .input(Input::Mouse(PointerEvent {
+            kind,
+            column,
+            row,
+            modifiers: 0,
+        }))
+        .unwrap();
+}
+
 #[test]
 fn stdout_hangup_child() {
     let Some(socket) = std::env::var_os("NEXTTY_TEST_OUTPUT_HANGUP_SOCKET") else {
@@ -240,16 +251,6 @@ fn file_click_resizes_the_existing_pane_and_drag_only_edits_the_agent_draft() {
     finish(frontend.ui.files.as_mut().unwrap());
     draw(&mut frontend);
     let full = frontend.layout().view.num_lines;
-    let mouse = |frontend: &mut Frontend, kind, column, row| {
-        frontend
-            .input(Input::Mouse(PointerEvent {
-                kind,
-                column,
-                row,
-                modifiers: 0,
-            }))
-            .unwrap();
-    };
     mouse(&mut frontend, PointerKind::Press(0), 2, 1);
     mouse(&mut frontend, PointerKind::Release(0), 2, 1);
     finish(frontend.ui.files.as_mut().unwrap());
@@ -334,7 +335,7 @@ fn sparse_redraw_erases_old_text_and_keeps_styled_trailing_spaces() {
         grid.ansi(&mut output, Some(&previous)).unwrap();
         output
     };
-    let core = Core::new(size(40, 2), 0xcccccc, 0x202020);
+    let core = Core::new(size(40, 2), 0xeeeeee, 0x111111);
     let mut update = Update::capture(&core, true);
     let mut cells = vec![Cell::default(); 40];
     cells[0].c = 'x';
@@ -383,6 +384,37 @@ fn frontend_with_text(host: WindowSize, rows: u16) -> (Frontend, crate::wire::Pe
     let mut frontend = Frontend::new(client, host, Config::default()).unwrap();
     frontend.poll().unwrap();
     (frontend, server, terminal)
+}
+
+#[test]
+fn terminal_motion_restores_link_and_tab_hover() {
+    let host = size(80, 24);
+    let (mut frontend, mut server, mut terminal) = frontend_with_text(host, 22);
+    Parser::new().advance(&mut terminal, b"\x1b[Hhttps://example.com\x1b[K");
+    let state = Response::State(None, vec![(1, Update::capture(&terminal, true))], 0);
+    server.send_response(state).unwrap();
+    server.flush().unwrap();
+    frontend.poll().unwrap();
+    let mut screen = Core::new(host, 0xcccccc, 0x202020);
+    let mut parser = Parser::new();
+    for _ in 0..2 {
+        parser.advance(&mut screen, &draw(&mut frontend));
+    }
+    let mut motion = |column, row| {
+        frontend.dirty = false;
+        frontend.screen_dirty = false;
+        mouse(&mut frontend, PointerKind::Motion, column, row);
+        assert!(frontend.dirty || frontend.screen_dirty);
+        parser.advance(&mut screen, &draw(&mut frontend));
+        (screen.row(0).cells.clone(), screen.row(1).cells.clone())
+    };
+    let baseline = motion(40, 1);
+    let link = motion(4, 1);
+    assert_ne!(link.1[4].bg, baseline.1[4].bg);
+    assert_eq!(motion(41, 1), baseline);
+    let plus = baseline.0.iter().position(|cell| cell.c == '+').unwrap();
+    assert_ne!(motion(plus as u16, 0).0, baseline.0);
+    assert_eq!(motion(41, 1), baseline);
 }
 
 #[test]

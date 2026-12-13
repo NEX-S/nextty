@@ -1,7 +1,52 @@
 use crate::model::{Call, Reply};
 use anyhow::{Context, Result, bail, ensure};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashSet;
+
+#[derive(Serialize)]
+struct Messages<'a> {
+    max_tokens: u64,
+    messages: Vec<Message<'a>>,
+    model: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_config: Option<Value>,
+    stream: bool,
+    system: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking: Option<Value>,
+    tools: Vec<Value>,
+}
+
+#[derive(Serialize)]
+struct Message<'a> {
+    content: Vec<Block<'a>>,
+    role: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Block<'a> {
+    Native(&'a Value),
+    ToolResult {
+        content: &'a Value,
+        tool_use_id: &'a Value,
+        r#type: &'static str,
+    },
+    Other(Value),
+}
+
+impl<'a> Messages<'a> {
+    fn content(&mut self, role: &'static str) -> &mut Vec<Block<'a>> {
+        if self.messages.last().is_none_or(|m| m.role != role) {
+            self.messages.push(Message {
+                role,
+                content: vec![],
+            });
+        }
+        &mut self.messages.last_mut().unwrap().content
+    }
+}
 
 pub(super) fn body(
     model: &str,
@@ -11,65 +56,65 @@ pub(super) fn body(
     tools: &[Value],
     max: u64,
     stream: bool,
-) -> Result<Value> {
-    let mut messages: Vec<Value> = vec![];
+) -> Result<Vec<u8>> {
+    let (thinking, output_config) = match effort {
+        Some("auto") => (Some(json!({"type":"adaptive"})), None),
+        Some(level @ ("low" | "medium" | "high" | "xhigh" | "max")) => {
+            (None, Some(json!({"effort": level})))
+        }
+        None => (None, None),
+        Some(other) => bail!("unsupported Messages effort: {other}"),
+    };
+    let mut body = Messages {
+        max_tokens: max,
+        messages: vec![],
+        model,
+        output_config,
+        stream,
+        system: instructions,
+        thinking,
+        tools: tools.iter().map(|t| json!({
+            "name": t["name"], "description": t["description"], "input_schema": t["parameters"]
+        })).collect(),
+    };
     for item in input {
-        let (role, blocks) = match item["type"].as_str() {
-            Some("anthropic_assistant") => (
-                "assistant",
-                item["content"]
+        match item["type"].as_str() {
+            Some("anthropic_assistant") => {
+                let blocks = item["content"]
                     .as_array()
-                    .context("invalid assistant blocks")?
-                    .clone(),
-            ),
-            Some("function_call") => (
-                "assistant",
-                vec![
-                    json!({"type":"tool_use","id":item["call_id"],"name":item["name"],
-                "input":serde_json::from_str::<Value>(item["arguments"].as_str().context("missing arguments")?)?}),
-                ],
-            ),
-            Some("function_call_output") => (
-                "user",
-                vec![
-                    json!({"type":"tool_result","tool_use_id":item["call_id"],"content":item["output"]}),
-                ],
-            ),
+                    .context("invalid assistant blocks")?;
+                body.content("assistant")
+                    .extend(blocks.iter().map(Block::Native));
+            }
+            Some("function_call") => {
+                let args = item["arguments"].as_str().context("missing arguments")?;
+                body.content("assistant").push(Block::Other(json!({
+                    "type":"tool_use", "id": item["call_id"], "name": item["name"],
+                    "input": serde_json::from_str::<Value>(args)?
+                })));
+            }
+            Some("function_call_output") => body.content("user").push(Block::ToolResult {
+                content: &item["output"],
+                tool_use_id: &item["call_id"],
+                r#type: "tool_result",
+            }),
             None => {
                 let role = match item["role"].as_str() {
                     Some("user" | "developer") => "user",
                     Some("assistant") => "assistant",
                     _ => bail!("unsupported message role: {}", item["role"]),
                 };
-                (
-                    role,
-                    vec![
-                        json!({"type":"text","text":item["content"].as_str().context("expected text message")?}),
-                    ],
-                )
+                let text = item["content"].as_str().context("expected text message")?;
+                body.content(role)
+                    .push(Block::Other(json!({"type":"text","text":text})));
             }
             other => bail!("unsupported Messages input: {other:?}"),
-        };
-        if let Some(last) = messages.last_mut().filter(|m| m["role"] == role) {
-            last["content"].as_array_mut().unwrap().extend(blocks);
-        } else {
-            messages.push(json!({"role":role,"content":blocks}));
         }
     }
-    let tools: Vec<_> = tools.iter().map(|t| json!({"name":t["name"],"description":t["description"],"input_schema":t["parameters"]})).collect();
-    let mut body = json!({"model":model,"system":instructions,"messages":messages,"max_tokens":max,"tools":tools,"stream":stream});
-    match effort {
-        Some("auto") => body["thinking"] = json!({"type":"adaptive"}),
-        Some(level @ ("low" | "medium" | "high" | "xhigh" | "max")) => {
-            body["output_config"] = json!({"effort":level});
-        }
-        None => (),
-        Some(other) => bail!("unsupported Messages effort: {other}"),
-    }
-    Ok(body)
+    Ok(serde_json::to_vec(&body)?)
 }
 
-pub(super) fn reply(data: &Value) -> Result<Reply> {
+pub(super) fn reply(mut data: Value) -> Result<Reply> {
     ensure!(
         data["type"] == "message" && data["role"] == "assistant",
         "expected an assistant message"
@@ -121,7 +166,7 @@ pub(super) fn reply(data: &Value) -> Result<Reply> {
         calls,
         text,
         output: vec![],
-        native: Some(data["content"].clone()),
+        native: Some(data["content"].take()),
     })
 }
 
@@ -275,13 +320,21 @@ mod tests {
             complete["usage"],
             json!({"input_tokens":37,"output_tokens":19})
         );
-        let mut input = reply(&complete)?.items();
+        let mut input = reply(complete)?.take_items();
         input.extend([
             json!({"type":"function_call_output","call_id":"a","output":"first"}),
             json!({"type":"function_call_output","call_id":"b","output":"second"}),
             json!({"role":"user","content":"Continue."}),
         ]);
-        let next = body("model", Some("auto"), "test", &input, &[], 4096, true)?;
+        let next: Value = serde_json::from_slice(&body(
+            "model",
+            Some("auto"),
+            "test",
+            &input,
+            &[],
+            4096,
+            true,
+        )?)?;
         assert_eq!(next["messages"][0]["content"], content);
         assert_eq!(
             next["messages"][1]["content"],

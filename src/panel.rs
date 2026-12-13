@@ -197,9 +197,7 @@ impl Grid {
             row.cells.fill(blank);
             row.wrapped = false;
             row.used = 0;
-            if !row.extras().is_empty() {
-                row.clear_all_extras();
-            }
+            row.extras.clear();
         }
     }
 

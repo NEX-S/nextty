@@ -257,6 +257,61 @@ fn history_and_command_reads_keep_main_screen_contents_while_alternate_is_active
 }
 
 #[test]
+fn archived_styles_preserve_display_columns_and_hide_concealed_text() {
+    let mut core = disk_core(20, 4, 8 * MIB);
+    let mut parser = Parser::new();
+    let lines = "lead\r\n\x1b[31m中x\r\n\x1b[8mA秘\x1b[0mz\r\nend\r\n";
+    feed(
+        &mut core,
+        &mut parser,
+        format!("{lines}{}", "more\r\n".repeat(600)).as_bytes(),
+    );
+
+    let expected = "lead\n中x\n   z\nend";
+    let page = read(&mut core, None, None, None);
+    assert!(page.text.starts_with(expected));
+    let top = -(core.history_size() as i32);
+    select(&mut core, (top, 0), (top + 3, 19));
+    assert_eq!(
+        text(core.copy_selection().recv().unwrap().unwrap()),
+        expected
+    );
+
+    let mut search = |query| {
+        core.search(query, &Arc::default())
+            .recv()
+            .unwrap()
+            .unwrap()
+            .matches
+    };
+    assert!(search("秘").is_empty());
+    let matches = search("x");
+    assert_eq!(matches.len(), 1);
+    assert_eq!(
+        (
+            matches[0].start_row,
+            matches[0].start_column,
+            matches[0].end_column
+        ),
+        (1, 2, 3)
+    );
+}
+
+#[test]
+fn history_reads_keep_their_snapshot_during_overwrite_reflow_and_scroll() {
+    let mut core = disk_core(10, 3, 8 * MIB);
+    let mut parser = Parser::new();
+    feed(&mut core, &mut parser, "abc\r\n中e\u{301}".as_bytes());
+    let first = core.read_history(None, None, None).0;
+    feed(&mut core, &mut parser, b"\x1b[Hxyz");
+    let second = core.read_history(None, None, None).0;
+    resize(&mut core, 8, 2);
+    feed(&mut core, &mut parser, &b"123456\r\n".repeat(1200));
+    assert_eq!(first.recv().unwrap().unwrap().text, "abc\n中e\u{301}");
+    assert_eq!(second.recv().unwrap().unwrap().text, "xyz\n中e\u{301}");
+}
+
+#[test]
 fn history_read_pages_utf8_searches_across_rows_and_rejects_stale_cursors() {
     let mut core = disk_core(64, 4, 8 * MIB);
     let mut parser = Parser::new();

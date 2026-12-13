@@ -86,8 +86,7 @@ pub(crate) fn list(
     let entries = files.scan.entries.iter().skip(layout.first).take(rows);
     for (index, entry) in (layout.first..).zip(entries) {
         let y = layout.body.y + (index - layout.first) as u16;
-        let label = files.entry_label(entry);
-        let label = crate::width::fit_middle(&label, width);
+        let label = files.entry_label(entry, width);
         if index != files.selection() {
             grid.text(x, y, width, &label, muted, background);
             continue;

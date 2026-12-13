@@ -5,7 +5,7 @@ mod input;
 pub mod preview;
 
 use crate::config::{Config, TabStyle};
-use crate::core::{Flags, Mode, Point, SelectionRange, Side, WindowSize};
+use crate::core::{Cell, Flags, Mode, Point, SelectionRange, Side, WindowSize};
 use crate::input::{KeyResult, PasteTarget, PointerKind};
 use crate::panel::{Grid, MUTED, rect, rgb};
 use crate::screen::Screen;
@@ -292,7 +292,7 @@ struct Frontend {
     client: Client,
     size: WindowSize,
     running: bool,
-    /// Something other than terminal output changed, so the next draw repaints everything.
+    /// The chrome or layout changed, so the next draw repaints everything.
     dirty: bool,
     screen_dirty: bool,
     /// The last drawn frame; `None` repaints everything.
@@ -553,10 +553,11 @@ impl Frontend {
             kind,
             modifiers,
         } = event;
-        let moved = self.pointer.replace((column, row)) != Some((column, row));
-        self.dirty |= moved || kind != PointerKind::Motion;
+        let previous = self.pointer.replace((column, row));
+        let moved = previous != self.pointer;
         if self.ui.resources.dragging && kind == PointerKind::Motion {
             let rows = self.size.num_lines.saturating_sub(row + 2);
+            self.dirty |= moved;
             return if self.ui.resources.resize(rows, self.size.num_lines - 2) {
                 self.resize()
             } else {
@@ -564,6 +565,17 @@ impl Frontend {
             };
         }
         let (area, column, row) = self.locate(column, row);
+        // Motion within the terminal only affects hover. Drawing already checks both
+        // the previous and current highlights before allowing an incremental update.
+        if kind == PointerKind::Motion
+            && area == Area::Terminal
+            && self.ui.capture().is_none()
+            && previous.is_none_or(|(x, y)| self.locate(x, y).0 == Area::Terminal)
+        {
+            self.screen_dirty |= moved;
+        } else {
+            self.dirty |= moved || kind != PointerKind::Motion;
+        }
         // The host reports no position within a cell.
         let side = match kind {
             PointerKind::Press(_) => Side::Left,
@@ -760,12 +772,6 @@ impl Frontend {
         Some((pane, point))
     }
 
-    fn hovered_object(&self) -> Option<(PaneId, crate::context::Object)> {
-        let (pane, point) = self.hovered()?;
-        crate::context::object_at(self.client.screens().get(&pane)?, point)
-            .map(|object| (pane, object))
-    }
-
     fn draw(&mut self, output: &mut Vec<u8>) -> io::Result<()> {
         let Some(snapshot) = self.client.snapshot() else {
             self.frame = None;
@@ -784,10 +790,13 @@ impl Frontend {
         let host_columns = size.num_cols + left;
         let screen = rect(0, 0, self.size.num_cols, self.size.num_lines);
         let (foreground, background) = (self.config.foreground, self.config.background);
-        let hovered = self
-            .hovered()
-            .and_then(|(pane, point)| crate::ui::block_at(&self.client, pane, point));
-        let object = self.hovered_object();
+        let pointer = self.hovered();
+        let hovered =
+            pointer.and_then(|(pane, point)| crate::ui::block_at(&self.client, pane, point));
+        let object = pointer.and_then(|(pane, point)| {
+            crate::context::object_at(self.client.screens().get(&pane)?, point)
+                .map(|object| (pane, object.range))
+        });
         let plain = hovered.is_none()
             && object.is_none()
             && !(self.ui.resources.open
@@ -840,9 +849,8 @@ impl Frontend {
                 .min(usize::from(pane.rect.rows))
                 .min(usize::from(size.num_lines.saturating_sub(pane.rect.y)));
             let object = object
-                .as_ref()
                 .filter(|(id, _)| *id == pane.id)
-                .map(|(_, object)| object.range);
+                .map(|(_, range)| range);
             for row in 0..rows {
                 if incremental {
                     if !screen.dirty[row] {
@@ -1037,7 +1045,7 @@ fn paint_row(
     } else {
         let text_end = data.cells[..columns]
             .iter()
-            .rposition(|cell| *cell != crate::core::Cell::default())
+            .rposition(|cell| *cell != Cell::default())
             .map_or(0, |column| column + 1);
         data.extras()
             .last()
@@ -1047,7 +1055,19 @@ fn paint_row(
             .min(columns)
     };
     target.used = previous_used.max(start + used);
-    for column in 0..physical_columns {
+    // Beyond the last styled or selected cell, resolve the default colors just once.
+    let painted = if used < columns && columns == physical_columns && object.is_none() {
+        let blank = Cell::default();
+        target.cells[start + used..start + columns].fill(Cell {
+            fg: Color::Spec(screen.color(blank.fg)),
+            bg: Color::Spec(screen.color(blank.bg)),
+            ..blank
+        });
+        used
+    } else {
+        physical_columns
+    };
+    for column in 0..painted {
         let index = start + column;
         let hide = {
             let cell = &mut target.cells[index];

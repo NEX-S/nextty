@@ -122,7 +122,7 @@ impl Profile {
         name: &str,
         workspace: &Path,
         saved: Option<&Value>,
-        seen: &BTreeMap<&str, &str>,
+        seen: &BTreeMap<String, String>,
     ) -> Result<Self> {
         let root = crate::xdg("XDG_CONFIG_HOME", ".config")?.join("agent/profiles");
         ensure!(root.is_absolute(), "profile config root must be absolute");
@@ -159,7 +159,7 @@ impl Profile {
             for skill in &skills {
                 let p = skill.path.to_string_lossy();
                 if let Some(base) = seen.get(p.as_ref()) {
-                    handbooks.insert(p.into_owned(), (*base).to_owned());
+                    handbooks.insert(p.into_owned(), base.clone());
                 }
             }
             crate::files::verify(handbooks)

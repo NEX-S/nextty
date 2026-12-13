@@ -1,6 +1,7 @@
 //! Shared asynchronous file navigation for terminal front ends.
 
 use crate::ui::TextField;
+use crate::width::{fit_middle, text_width};
 use crate::worker::Worker;
 use std::borrow::Cow;
 use std::cmp::Reverse;
@@ -27,6 +28,7 @@ pub enum FileFocus {
 pub struct FileEntry {
     pub path: PathBuf,
     pub is_dir: bool,
+    shared_tail: usize,
 }
 
 impl FileEntry {
@@ -35,6 +37,19 @@ impl FileEntry {
             .file_name()
             .unwrap_or(self.path.as_os_str())
             .to_string_lossy()
+    }
+
+    fn short_name(&self, width: u16) -> String {
+        let name = self.display_name();
+        if !self.is_dir
+            && let Some((stem, ext)) = name.rsplit_once('.')
+            && !stem.is_empty()
+            && text_width(ext) + 1 < usize::from(width)
+        {
+            let stem = fit_middle(stem, width - text_width(ext) as u16 - 1);
+            return format!("{stem}.{ext}");
+        }
+        fit_middle(&name, width).into_owned()
     }
 }
 
@@ -399,20 +414,35 @@ impl FileNav {
         true
     }
 
-    pub fn entry_label(&self, entry: &FileEntry) -> String {
+    pub fn entry_label(&self, entry: &FileEntry, width: u16) -> String {
         let relative = entry.path.strip_prefix(&self.directory).unwrap();
         if self.is_search() {
-            return relative.to_string_lossy().into_owned();
+            let path = relative.to_string_lossy();
+            if text_width(&path) <= usize::from(width) {
+                return path.into_owned();
+            }
+            if let Some(dir) = relative.iter().rev().nth(entry.shared_tail) {
+                let separator = if entry.shared_tail > 1 { "/…/" } else { "/" };
+                let budget = width.saturating_sub(text_width(separator) as u16);
+                let folder = dir.to_string_lossy();
+                let folder = fit_middle(&folder, budget / 2);
+                let name = entry.short_name(budget - text_width(&folder) as u16);
+                return format!("{folder}{separator}{name}");
+            }
+            return entry.short_name(width);
         }
-        let indent = 2 * relative.components().count().saturating_sub(1);
         let marker = if !entry.is_dir {
-            " "
+            ""
         } else if self.expanded.contains(&entry.path) {
-            "\u{f078}"
+            "\u{f078} "
         } else {
-            "\u{f054}"
+            "\u{f054} "
         };
-        format!("{:indent$}{marker} {}", "", entry.display_name())
+        let available = width.saturating_sub(text_width(marker) as u16);
+        let name = entry.short_name(available);
+        let depth = relative.components().count() - usize::from(entry.is_dir);
+        let indent = (2 * depth).min(usize::from(available).saturating_sub(text_width(&name)));
+        format!("{:indent$}{marker}{name}", "")
     }
 
     /// Takes finished scans and previews; whether anything changed.
@@ -506,7 +536,7 @@ fn read_preview(path: &Path) -> io::Result<Preview> {
             "Binary or non-UTF-8 file; preview unavailable",
         ));
     };
-    if !truncated && text.split('\n').count() <= PREVIEW_LINE_LIMIT {
+    if !truncated && text.split('\n').nth(PREVIEW_LINE_LIMIT).is_none() {
         return Ok(Preview {
             doc: Some(crate::editor::Document::new(text)),
             ..Preview::default()
@@ -574,7 +604,11 @@ fn browse(
             return;
         }
         if let Some((path, is_dir, _)) = entry_info(entry, &mut scan.error) {
-            entries.push(FileEntry { path, is_dir });
+            entries.push(FileEntry {
+                path,
+                is_dir,
+                shared_tail: 0,
+            });
         }
     }
     entries.sort_unstable_by(|a, b| {
@@ -589,6 +623,39 @@ fn browse(
     }
 }
 
+fn search_results(matches: Vec<(Reverse<i64>, PathBuf)>, error: Option<io::Error>) -> Scan {
+    let mut entries: Vec<_> = matches
+        .into_iter()
+        .map(|(_, path)| FileEntry {
+            path,
+            is_dir: false,
+            shared_tail: 1,
+        })
+        .collect();
+    // In reverse-component order a path shares its longest suffix with a neighbour.
+    // Find the distinguishing folder once per batch without disturbing match order.
+    let mut order: Vec<_> = (0..entries.len()).collect();
+    order.sort_unstable_by(|&a, &b| {
+        entries[a]
+            .path
+            .iter()
+            .rev()
+            .cmp(entries[b].path.iter().rev())
+    });
+    for &[a, b] in order.array_windows() {
+        let shared = entries[a]
+            .path
+            .iter()
+            .rev()
+            .zip(entries[b].path.iter().rev())
+            .take_while(|(x, y)| x == y)
+            .count();
+        entries[a].shared_tail = entries[a].shared_tail.max(shared);
+        entries[b].shared_tail = entries[b].shared_tail.max(shared);
+    }
+    Scan { entries, error }
+}
+
 /// Fuzzy-matches the paths of all files below `directory`, best first. Directory links are not followed.
 fn search(
     directory: &Path,
@@ -599,16 +666,6 @@ fn search(
     let pattern: Vec<char> = query.to_lowercase().chars().collect();
     let mut error = None;
     let mut matches: Vec<(Reverse<i64>, PathBuf)> = Vec::new();
-    let results = |matches: &[(Reverse<i64>, PathBuf)], error| Scan {
-        entries: matches
-            .iter()
-            .map(|(_, path)| FileEntry {
-                path: path.clone(),
-                is_dir: false,
-            })
-            .collect(),
-        error,
-    };
     let mut directories = vec![directory.to_path_buf()];
     let mut last_update = Instant::now();
     let mut dirty = false;
@@ -632,33 +689,37 @@ fn search(
             let relative = path.strip_prefix(directory).unwrap().to_string_lossy();
             if let Some(score) = fuzzy_score(&pattern, &relative) {
                 let candidate = (Reverse(score), path);
-                let position = matches.partition_point(|current| *current < candidate);
-                if position < SEARCH_LIMIT {
+                if matches.len() < SEARCH_LIMIT || candidate < matches[SEARCH_LIMIT - 1] {
+                    let position = matches.partition_point(|current| *current < candidate);
                     matches.insert(position, candidate);
                     matches.truncate(SEARCH_LIMIT);
                     dirty = true;
                 }
             }
             if dirty && last_update.elapsed() >= Duration::from_millis(40) {
-                publish(results(&matches, None));
+                publish(search_results(matches.clone(), None));
                 dirty = false;
                 last_update = Instant::now();
             }
         }
     }
-    results(&matches, error)
+    search_results(matches, error)
 }
 
 /// Matches the lowercase `pattern` characters in order, scoring early, word-start and
 /// consecutive matches higher and longer candidates lower.
 fn fuzzy_score(pattern: &[char], candidate: &str) -> Option<i64> {
     let candidate = candidate.to_lowercase();
-    let mut needle = pattern.iter().peekable();
+    let mut needle = pattern;
     let mut score = 0;
     let mut previous_match = None;
     let mut previous = '/';
     for (index, ch) in candidate.chars().enumerate() {
-        if needle.next_if_eq(&&ch).is_some() {
+        let Some((&wanted, rest)) = needle.split_first() else {
+            break;
+        };
+        if wanted == ch {
+            needle = rest;
             score += 32 - index as i64;
             if matches!(previous, '/' | '_' | '-' | '.' | ' ') {
                 score += 24;
@@ -671,8 +732,7 @@ fn fuzzy_score(pattern: &[char], candidate: &str) -> Option<i64> {
         previous = ch;
     }
     needle
-        .peek()
-        .is_none()
+        .is_empty()
         .then(|| score - candidate.chars().count() as i64)
 }
 
@@ -748,7 +808,11 @@ pub(crate) mod tests {
         assert!(nav.enter_selected());
         finish(&mut nav);
         assert_eq!(nav.scan.entries.len(), 6);
-        assert!(nav.entry_label(&nav.scan.entries[3]).starts_with("    "));
+        assert!(
+            nav.entry_label(&nav.scan.entries[3], 20)
+                .starts_with("    ")
+        );
+        assert_eq!(nav.entry_label(&nav.scan.entries[3], 7), "z-child");
         assert!(nav.enter_selected());
         assert_eq!(nav.selected().unwrap().path, first);
         nav.move_selection(1);
@@ -759,6 +823,28 @@ pub(crate) mod tests {
         finish(&mut nav);
         assert_eq!(nav.scan.entries.len(), 4);
         assert_eq!(nav.selected().unwrap().path, fixture.0.join("z-dir"));
+    }
+
+    #[test]
+    fn narrow_search_keeps_the_differing_directory_and_extension() {
+        let fixture = Fixture::new();
+        for directory in ["client", "服务", "worker"] {
+            fixture.file(format!("src/api/{directory}/shared/connection_manager.rs"));
+        }
+        let mut nav = FileNav::new(fixture.0.clone()).unwrap();
+        set_query(&mut nav, "connection");
+        finish(&mut nav);
+        let labels: Vec<_> = nav
+            .scan
+            .entries
+            .iter()
+            .map(|entry| nav.entry_label(entry, 24))
+            .collect();
+        for directory in ["client", "服务", "worker"] {
+            assert!(labels.iter().any(|label| label.starts_with(directory)
+                && label.ends_with(".rs")
+                && text_width(label) <= 24));
+        }
     }
 
     #[test]
@@ -811,6 +897,9 @@ pub(crate) mod tests {
         assert!(nav.scan.error.is_none());
         assert_eq!(nav.scan.entries.len(), SEARCH_LIMIT);
         assert_eq!(nav.scan.entries[0].path, best);
+        for (i, entry) in nav.scan.entries[1..].iter().enumerate() {
+            assert_eq!(entry.display_name(), format!("{i:03}-needle-suffix.txt"));
+        }
     }
 
     #[test]

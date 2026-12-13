@@ -371,6 +371,21 @@ fn top_anchored_scroll_region_preserves_history_and_fixed_footer() {
 }
 
 #[test]
+fn clearing_a_row_also_erases_right_prompt_padding_outside_the_text() {
+    let (mut core, mut parser) = terminal(10, 2);
+    feed(&mut core, &mut parser, "x\x1b[8G\x1b]133;P;2\x07");
+    assert_eq!(core.row(0).used(), 1);
+    assert!(core.row(0).cells[6].flags.contains(Flags::PROMPT));
+    feed(&mut core, &mut parser, "\x1b[2K");
+    assert!(
+        core.row(0)
+            .cells
+            .iter()
+            .all(|cell| *cell == Cell::default())
+    );
+}
+
+#[test]
 fn clearing_a_shortened_row_also_clears_the_colored_wide_wrap_gap() {
     for erase in ["\x1b[2J", "\x1b[2K", "\x1b[K", "\x1b[1;7H\x1b[1K"] {
         let (mut core, mut parser) = terminal(7, 3);

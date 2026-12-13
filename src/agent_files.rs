@@ -162,31 +162,41 @@ pub(crate) fn execute(
 }
 
 fn edit_change(path: PathBuf, before: &str, after: &str) -> AgentChange {
-    let old: Vec<_> = before.split_inclusive('\n').collect();
-    let new: Vec<_> = after.split_inclusive('\n').collect();
-    let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
-    let suffix = old[prefix..]
-        .iter()
-        .rev()
-        .zip(new[prefix..].iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    let removed = &old[prefix..old.len() - suffix];
-    let added = &new[prefix..new.len() - suffix];
     let mut change = AgentChange {
         path,
-        added: added.len() as u32,
-        removed: removed.len() as u32,
         ..AgentChange::default()
     };
-    if removed.is_empty() && added.is_empty() {
+    if before == after {
         return change;
     }
-    let context_before = &old[prefix.saturating_sub(2)..prefix];
-    let context_after = &old[old.len() - suffix..][..suffix.min(2)];
-    let context = context_before.len() + context_after.len();
-    let start = prefix - context_before.len();
-    let (old_count, new_count) = (removed.len() + context, added.len() + context);
+    let (start, suffix_len) = unchanged_lines(before, after);
+    let (prefix, old) = before.split_at(start);
+    let new = &after[start..];
+    let (removed, suffix) = old.split_at(old.len() - suffix_len);
+    let added = &new[..new.len() - suffix_len];
+    let lines = |s: &str| {
+        memchr::memchr_iter(b'\n', s.as_bytes()).count()
+            + usize::from(!s.is_empty() && !s.ends_with('\n'))
+    };
+    let (old_len, new_len) = (lines(removed), lines(added));
+    change.removed = old_len as u32;
+    change.added = new_len as u32;
+    let lead = prefix
+        .split_inclusive('\n')
+        .rev()
+        .take(2)
+        .map(str::len)
+        .sum::<usize>();
+    let tail = suffix
+        .split_inclusive('\n')
+        .take(2)
+        .map(str::len)
+        .sum::<usize>();
+    let (skipped, context_before) = prefix.split_at(prefix.len() - lead);
+    let context_after = &suffix[..tail];
+    let context = lines(context_before) + lines(context_after);
+    let start = lines(skipped);
+    let (old_count, new_count) = (old_len + context, new_len + context);
     let (old_start, new_start) = (
         start + usize::from(old_count != 0),
         start + usize::from(new_count != 0),
@@ -202,7 +212,7 @@ fn edit_change(path: PathBuf, before: &str, after: &str) -> AgentChange {
         (" ", context_after),
     ]
     .into_iter()
-    .flat_map(|(mark, lines)| lines.iter().map(move |line| (mark, *line)));
+    .flat_map(|(mark, text)| text.split_inclusive('\n').map(move |line| (mark, line)));
     for (mark, line) in lines {
         let missing_newline = if line.ends_with('\n') {
             ""
@@ -219,6 +229,34 @@ fn edit_change(path: PathBuf, before: &str, after: &str) -> AgentChange {
         }
     }
     change
+}
+
+fn unchanged_lines(before: &str, after: &str) -> (usize, usize) {
+    // Compare bytes, then round inward to whole lines before slicing UTF-8.
+    let same = before
+        .bytes()
+        .zip(after.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let start = memchr::memrchr(b'\n', &before.as_bytes()[..same]).map_or(0, |i| i + 1);
+    let old = &before[start..];
+    let new = &after[start..];
+    let same = old
+        .bytes()
+        .rev()
+        .zip(new.bytes().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    // One side can match to its beginning while the other starts mid-line.
+    let suffix_len = if [old, new].iter().all(|s| {
+        let rest = &s.as_bytes()[..s.len() - same];
+        rest.is_empty() || rest.ends_with(b"\n")
+    }) {
+        same
+    } else {
+        memchr::memchr(b'\n', &old.as_bytes()[old.len() - same..]).map_or(0, |i| same - i - 1)
+    };
+    (start, suffix_len)
 }
 
 fn check_canceled(canceled: &AtomicBool) -> io::Result<()> {
@@ -276,76 +314,96 @@ struct FileSearch<'a> {
 impl FileSearch<'_> {
     fn search(&mut self, path: &Path) -> io::Result<bool> {
         check_canceled(self.canceled)?;
-        if fs::symlink_metadata(path)?.is_dir() {
-            let mut names = Vec::new();
-            for entry in fs::read_dir(path)? {
-                check_canceled(self.canceled)?;
-                names.push(entry?.file_name());
-            }
-            names.sort_unstable();
-            for name in names {
-                if self.search(&path.join(name))? {
-                    return Ok(true);
-                }
-            }
-        } else if fs::metadata(path)?.is_file() {
-            let (mut file, metadata) = open_regular(path)?;
-            if metadata.len() > FILE_LIMIT as u64 {
-                self.truncated = true;
-                return Ok(false);
-            }
-            let bytes = read_bounded(&mut file, metadata.len(), FILE_LIMIT + 1, self.canceled)?;
-            if bytes.len() > FILE_LIMIT {
-                self.truncated = true;
-                return Ok(false);
-            }
-            let Ok(text) = std::str::from_utf8(&bytes) else {
-                return Ok(false);
+        let kind = fs::symlink_metadata(path)?.file_type();
+        if kind.is_file() || (kind.is_symlink() && fs::metadata(path)?.is_file()) {
+            return self.search_file(path);
+        }
+        if !kind.is_dir() {
+            return Ok(false);
+        }
+
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(path)? {
+            check_canceled(self.canceled)?;
+            let entry = entry?;
+            entries.push((entry.file_name(), entry.file_type()?.is_file()));
+        }
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        for (name, regular) in entries {
+            let child = path.join(name);
+            // open_regular checks the opened file. Recheck directories before descending.
+            let done = if regular {
+                self.search_file(&child)?
+            } else {
+                self.search(&child)?
             };
-            if text.contains('\0') {
-                return Ok(false);
+            if done {
+                return Ok(true);
             }
-            let mut offset = 0;
-            let mut line = 1;
-            while offset < text.len() {
-                check_canceled(self.canceled)?;
-                let Some(found) = self.finder.find(&bytes[offset..]) else {
-                    break;
-                };
-                let found = offset + found;
-                let skipped = &bytes[offset..found];
-                line += memchr::memchr_iter(b'\n', skipped).count() as u64;
-                let start =
-                    memchr::memrchr(b'\n', skipped).map_or(offset, |index| offset + index + 1);
-                let match_end = found + self.finder.needle().len();
-                let end = memchr::memchr(b'\n', &bytes[match_end..])
-                    .map_or(bytes.len(), |end| match_end + end);
-                offset = memchr::memchr(b'\n', &bytes[found..])
-                    .map_or(bytes.len(), |end| found + end + 1);
-                let text = &text[start..end];
-                let found = found - start;
-                if self.matches.len() == MATCH_LIMIT || self.remaining == 0 {
-                    self.truncated = true;
-                    return Ok(true);
-                }
-                let start = if text.len() > self.remaining {
-                    found
-                } else {
-                    0
-                };
-                let end = text.floor_char_boundary(text.len().min(start + self.remaining));
-                self.truncated |= start != 0 || end != text.len();
-                if end == start && !text.is_empty() {
-                    return Ok(true);
-                }
-                self.remaining -= end - start;
-                self.matches.push(FileMatch {
-                    path: path.to_owned(),
-                    line,
-                    text: text[start..end].to_owned(),
-                });
-                line += 1;
+        }
+        Ok(false)
+    }
+
+    fn search_file(&mut self, path: &Path) -> io::Result<bool> {
+        check_canceled(self.canceled)?;
+        let (mut file, metadata) = open_regular(path)?;
+        if metadata.len() > FILE_LIMIT as u64 {
+            self.truncated = true;
+            return Ok(false);
+        }
+        let bytes = read_bounded(&mut file, metadata.len(), FILE_LIMIT + 1, self.canceled)?;
+        if bytes.len() > FILE_LIMIT {
+            self.truncated = true;
+            return Ok(false);
+        }
+        let Some(mut found) = self.finder.find(&bytes) else {
+            return Ok(false);
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return Ok(false);
+        };
+        if text.contains('\0') {
+            return Ok(false);
+        }
+        let mut offset = 0;
+        let mut line = 1;
+        while offset < text.len() {
+            check_canceled(self.canceled)?;
+            let skipped = &bytes[offset..found];
+            line += memchr::memchr_iter(b'\n', skipped).count() as u64;
+            let start = memchr::memrchr(b'\n', skipped).map_or(offset, |index| offset + index + 1);
+            let match_end = found + self.finder.needle().len();
+            let end = memchr::memchr(b'\n', &bytes[match_end..])
+                .map_or(bytes.len(), |end| match_end + end);
+            offset =
+                memchr::memchr(b'\n', &bytes[found..]).map_or(bytes.len(), |end| found + end + 1);
+            let text = &text[start..end];
+            let column = found - start;
+            if self.matches.len() == MATCH_LIMIT || self.remaining == 0 {
+                self.truncated = true;
+                return Ok(true);
             }
+            let start = if text.len() > self.remaining {
+                column
+            } else {
+                0
+            };
+            let end = text.floor_char_boundary(text.len().min(start + self.remaining));
+            self.truncated |= start != 0 || end != text.len();
+            if end == start && !text.is_empty() {
+                return Ok(true);
+            }
+            self.remaining -= end - start;
+            self.matches.push(FileMatch {
+                path: path.to_owned(),
+                line,
+                text: text[start..end].to_owned(),
+            });
+            line += 1;
+            let Some(next) = self.finder.find(&bytes[offset..]) else {
+                break;
+            };
+            found = offset + next;
         }
         Ok(false)
     }
@@ -520,6 +578,7 @@ mod tests {
         fs::write(directory.0.join("binary"), b"a+b?\0").unwrap();
         fs::write(directory.0.join("invalid"), b"a+b?\xff").unwrap();
         symlink(&directory.0, directory.0.join("loop")).unwrap();
+        symlink("a", directory.0.join("link")).unwrap();
         let root = &directory.0;
         let (path, matches, truncated) = search(root.clone(), "a+b?");
         assert!(!truncated);
@@ -531,6 +590,7 @@ mod tests {
         };
         let expected = [
             found("a".as_ref(), 1, "a+b? first"),
+            found("link".as_ref(), 1, "a+b? first"),
             found(name, 1, "a+b? middle"),
             found("z".as_ref(), 2, "second a+b?\r"),
         ];
@@ -714,6 +774,20 @@ mod tests {
         assert!(matches.is_empty());
         assert!(!truncated);
     }
+    #[test]
+    fn edit_context_requires_whole_lines_on_both_sides() {
+        let before = "out\none\ntwo\n中\r\ntail\nlast\nout";
+        let after = "out\none\ntwo\n前中\r\ntail\nlast\nout";
+        let change = edit_change("test".into(), before, after);
+        assert_eq!((change.added, change.removed), (1, 1));
+        assert_eq!(
+            change.diff,
+            "--- a/test\n+++ b/test\n@@ -2,5 +2,5 @@\n one\n two\n-中\r\n+前中\r\n tail\n last\n"
+        );
+        let change = edit_change("test".into(), "中\n", "丮\n");
+        assert!(change.diff.ends_with("-中\n+丮\n"));
+    }
+
     #[test]
     fn edit_evidence_uses_committed_whole_lines_and_reports_clipped_text() {
         let directory = Directory::new();

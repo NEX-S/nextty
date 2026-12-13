@@ -1,4 +1,4 @@
-use crate::store::{Event, Store};
+use crate::store::Store;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -27,12 +27,14 @@ pub struct Reply {
 }
 
 impl Reply {
-    pub fn items(&self) -> Vec<Value> {
-        if let Some(content) = &self.native {
-            return vec![json!({"type":"anthropic_assistant","content":content})];
+    pub fn take_items(&mut self) -> Vec<Value> {
+        if let Some(content) = self.native.take() {
+            let mut item = json!({"type":"anthropic_assistant"});
+            item["content"] = content;
+            return vec![item];
         }
         if !self.output.is_empty() {
-            return self.output.clone();
+            return std::mem::take(&mut self.output);
         }
         // Older Responses journals recorded only the visible text and tool calls.
         let mut items = Vec::new();
@@ -42,22 +44,24 @@ impl Reply {
         items.extend(self.calls.iter().map(|c| json!({"type":"function_call","name":c.name,"call_id":c.id,"arguments":c.args.to_string()})));
         items
     }
-    fn parse(v: &Value) -> Result<Self> {
+    fn parse(mut v: Value) -> Result<Self> {
         ensure!(
             v["status"] == "completed",
             "model response not completed: {} ({})",
             v["status"],
             v["incomplete_details"]
         );
-        let output = v["output"].as_array().context("missing response.output")?;
+        let output = v["output"]
+            .as_array_mut()
+            .context("missing response.output")?;
         let mut reply = Self {
             calls: vec![],
             text: String::new(),
-            output: output.clone(),
+            output: std::mem::take(output),
             native: None,
         };
         let mut ids = HashSet::new();
-        for item in output {
+        for item in &reply.output {
             match item["type"].as_str() {
                 Some("reasoning") => {}
                 Some("message") => {
@@ -221,13 +225,29 @@ pub struct Model {
     store: Store,
     used: Mutex<u64>,
 }
+
+#[derive(Serialize)]
+struct Responses<'a> {
+    include: [&'static str; 1],
+    input: &'a [Value],
+    instructions: &'a str,
+    max_output_tokens: u64,
+    model: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<Value>,
+    store: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream: Option<bool>,
+    tools: &'a [Value],
+}
+
 impl Model {
     pub fn new(
         settings: ModelSettings,
         base: Option<String>,
         key_file: Option<PathBuf>,
         store: Store,
-        history: &[Event],
+        used: u64,
     ) -> Result<Self> {
         let env_base = env::var("LLMUX_BASE_URL").ok();
         let selected = env_base
@@ -278,17 +298,6 @@ impl Model {
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(180))
             .build()?;
-        let mut used = 0;
-        for e in history {
-            if e.kind == "Reserve" {
-                used += e.body.as_u64().context("invalid reservation")?
-            }
-            if e.kind == "Usage"
-                && let Some(total) = e.body["usage"]["total_tokens"].as_u64()
-            {
-                used = used - e.body["reserved"].as_u64().context("invalid usage")? + total;
-            }
-        }
         Ok(Self {
             settings,
             client,
@@ -310,7 +319,7 @@ impl Model {
         mut delta: Option<impl FnMut(&str) + Send>,
     ) -> Result<Reply> {
         let effort = self.settings.effort.as_deref().filter(|s| *s != "swarm");
-        let (body, request) = if self.messages() {
+        let (bytes, request) = if self.messages() {
             (
                 crate::messages::body(
                     &self.settings.model,
@@ -327,20 +336,28 @@ impl Model {
                     .header("anthropic-version", "2023-06-01"),
             )
         } else {
-            let mut body = json!({"model":self.settings.model,"instructions":instructions,"input":input,"tools":tools,"max_output_tokens":OUTPUT,"store":false,"include":["reasoning.encrypted_content"]});
-            if let Some(effort) = effort.filter(|level| *level != "auto") {
-                body["reasoning"] = json!({"effort": effort});
-            }
-            if delta.is_some() {
-                body["stream"] = true.into();
-            }
             (
-                body,
+                serde_json::to_vec(&Responses {
+                    include: ["reasoning.encrypted_content"],
+                    input,
+                    instructions,
+                    max_output_tokens: OUTPUT,
+                    model: &self.settings.model,
+                    reasoning: effort
+                        .filter(|level| *level != "auto")
+                        .map(|level| json!({"effort":level})),
+                    store: false,
+                    stream: delta.is_some().then_some(true),
+                    tools,
+                })?,
                 self.client.post(self.url.clone()).bearer_auth(&self.key),
             )
         };
         // Input bytes are a conservative allowance, not a tokenizer or billed usage.
-        let reserved = body.to_string().len() as u64 + OUTPUT;
+        let reserved = bytes.len() as u64 + OUTPUT;
+        let request = request
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(bytes);
         let seq = {
             let mut used = self.used.lock().await;
             ensure!(
@@ -352,11 +369,7 @@ impl Model {
                 .record(task, "Reserve", None, json!(reserved))
                 .await?
         };
-        let response = request
-            .json(&body)
-            .send()
-            .await
-            .map_err(reqwest::Error::without_url)?;
+        let response = request.send().await.map_err(reqwest::Error::without_url)?;
         let status = response.status();
         let mut publish = |s: &str| {
             if let Some(publish) = &mut delta {
@@ -404,9 +417,9 @@ impl Model {
             );
         }
         if self.messages() {
-            crate::messages::reply(&data)
+            crate::messages::reply(data)
         } else {
-            Reply::parse(&data)
+            Reply::parse(data)
         }
     }
 }

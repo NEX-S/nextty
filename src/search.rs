@@ -20,51 +20,64 @@ pub(crate) struct SearchResult {
     pub alternate: bool,
 }
 
-pub(crate) struct Matcher {
+pub(crate) struct Matcher<'a> {
+    finder: memchr::memmem::Finder<'a>,
     pattern: Vec<char>,
-    // The last `pattern.len()` characters of the current line with their start positions.
-    window: VecDeque<(char, (u64, u16))>,
+    // KMP prefix lengths let a mismatch or an overlapping match reuse its suffix.
+    prefix: Vec<usize>,
+    // Physical coordinates of the prefix matched so far, across soft wraps.
+    starts: VecDeque<(u64, u16)>,
     matches: VecDeque<SearchMatch>,
     truncated: bool,
 }
-impl Matcher {
-    pub fn new(query: &str) -> Self {
+impl<'a> Matcher<'a> {
+    pub fn new(query: &'a str) -> Self {
+        let pattern: Vec<_> = query.chars().collect();
+        let mut prefix = vec![0; pattern.len()];
+        for i in 1..pattern.len() {
+            let mut n = prefix[i - 1];
+            while n > 0 && pattern[n] != pattern[i] {
+                n = prefix[n - 1];
+            }
+            prefix[i] = n + usize::from(pattern[n] == pattern[i]);
+        }
         Self {
-            pattern: query.chars().collect(),
-            window: VecDeque::new(),
+            finder: memchr::memmem::Finder::new(query.as_bytes()),
+            pattern,
+            prefix,
+            starts: VecDeque::new(),
             matches: VecDeque::new(),
             truncated: false,
         }
     }
+    fn fallback(&mut self) {
+        let n = self.starts.len();
+        self.starts.drain(..n - self.prefix[n - 1]);
+    }
     fn character(&mut self, character: char, start: (u64, u16), end: (u64, u16)) {
-        if self.window.len() == self.pattern.len() {
-            self.window.pop_front();
+        while self.pattern[self.starts.len()] != character {
+            if self.starts.is_empty() {
+                return;
+            }
+            self.fallback();
         }
-        self.window.push_back((character, start));
-        if self.window.len() == self.pattern.len()
-            && self
-                .window
-                .iter()
-                .map(|(c, _)| *c)
-                .eq(self.pattern.iter().copied())
-        {
+        self.starts.push_back(start);
+        if self.starts.len() == self.pattern.len() {
             self.matches.push_back(SearchMatch {
-                start_row: self.window[0].1.0,
+                start_row: self.starts[0].0,
                 end_row: end.0,
-                start_column: self.window[0].1.1,
+                start_column: self.starts[0].1,
                 end_column: end.1,
             });
+            self.fallback();
             if self.matches.len() > MATCH_LIMIT {
                 self.matches.pop_front();
                 self.truncated = true;
             }
         }
     }
-    pub fn line_break(&mut self) {
-        self.window.clear();
-    }
     pub fn gap(&mut self) {
-        self.line_break();
+        self.starts.clear();
         self.truncated = true;
     }
     pub fn row(&mut self, id: u64, row: &Row) {
@@ -77,12 +90,14 @@ impl Matcher {
             self.character(character, start, end);
         }
         if !row.wrapped {
-            self.line_break();
+            self.starts.clear();
         }
     }
-    /// A row of unstyled text, one character per column.
+    /// A row of text with one character per column.
     pub fn plain(&mut self, id: u64, text: &str, wrapped: bool) {
-        if self.pattern.is_empty() {
+        if self.pattern.is_empty()
+            || (!wrapped && self.starts.is_empty() && self.finder.find(text.as_bytes()).is_none())
+        {
             return;
         }
         for (column, character) in text.chars().enumerate() {
@@ -90,7 +105,7 @@ impl Matcher {
             self.character(character, (id, column), (id, column + 1));
         }
         if !wrapped {
-            self.line_break();
+            self.starts.clear();
         }
     }
     pub fn finish(self, columns: usize, alternate: bool) -> SearchResult {
@@ -141,6 +156,21 @@ mod tests {
             found(&overlapping, "aba", 3),
             [((10, 0), (10, 3)), ((10, 2), (11, 1)), ((11, 2), (12, 1))]
         );
+    }
+
+    #[test]
+    fn repeated_prefixes_reuse_the_correct_start_across_wraps_and_gaps() {
+        let mut matcher = Matcher::new("ababac");
+        matcher.plain(0, "abab", true);
+        matcher.gap();
+        matcher.plain(2, "acabab", true);
+        matcher.plain(3, "ababac", false);
+        let result = matcher.finish(6, false);
+        assert!(result.truncated);
+        assert_eq!(result.matches.len(), 1);
+        let found = &result.matches[0];
+        assert_eq!((found.start_row, found.start_column), (3, 0));
+        assert_eq!((found.end_row, found.end_column), (3, 6));
     }
 
     #[test]

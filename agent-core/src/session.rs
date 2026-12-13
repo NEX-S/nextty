@@ -2,7 +2,7 @@ use crate::{
     Options, ToolCall, WorkspaceTools, files,
     model::{Call, Model, ModelSettings, Reply},
     profile::Profile,
-    store::{Event, Store},
+    store::{Event, History, Store},
     tools,
     worker::Workspace,
 };
@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashSet, VecDeque},
     fs,
     os::unix::fs::MetadataExt,
     path::PathBuf,
@@ -132,11 +132,10 @@ pub struct Session {
     events: mpsc::UnboundedSender<Update>,
 }
 
-fn key(e: &Event) -> Result<&str> {
-    e.key.as_deref().context("missing event key")
-}
-fn output(call: &str, result: &Value) -> Value {
-    json!({"type":"function_call_output","call_id":call,"output":result.to_string()})
+fn output(call: &str, result: String) -> Value {
+    let mut item = json!({"type":"function_call_output","call_id":call});
+    item["output"] = Value::String(result);
+    item
 }
 
 #[derive(serde::Deserialize)]
@@ -449,6 +448,167 @@ async fn only_the_designated_pane_command_verifies_the_latest_edit() {
     assert!(evidence.verdict(String::new(), true).await.is_err());
 }
 
+#[derive(Default)]
+struct Resume {
+    header: Option<Value>,
+    settings: Option<Value>,
+    seen: BTreeMap<String, String>,
+    used: u64,
+}
+
+impl Resume {
+    fn apply(&mut self, event: Event<'_>) -> Result<()> {
+        match event.kind {
+            "Session" => self.header = Some(serde_json::from_str(event.body)?),
+            "ModelSettings" => self.settings = Some(serde_json::from_str(event.body)?),
+            "Reserve" => {
+                self.used +=
+                    serde_json::from_str::<u64>(event.body).context("invalid reservation")?
+            }
+            "Usage" => {
+                let body: Value = serde_json::from_str(event.body)?;
+                if let Some(total) = body["usage"]["total_tokens"].as_u64() {
+                    self.used =
+                        self.used - body["reserved"].as_u64().context("invalid usage")? + total;
+                }
+            }
+            // Results are needed at open only to verify previously read skill manuals.
+            "Result"
+                if self
+                    .header
+                    .as_ref()
+                    .is_some_and(|h| h["profile"]["skills"].get(0).is_some()) =>
+            {
+                let body: Value = serde_json::from_str(event.body)?;
+                if let (Some(path), Some(base)) = (body["path"].as_str(), body["base"].as_str()) {
+                    self.seen.insert(path.into(), base.into());
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Replay {
+    input: Vec<Value>,
+    intents: BTreeMap<String, bool>,
+    issued: HashSet<String>,
+    pending: VecDeque<Call>,
+    final_text: Option<String>,
+    final_deliveries: Option<Value>,
+    steering: Vec<Value>,
+    superseded: bool,
+    main_goal: bool,
+    evidence: Evidence,
+}
+
+impl Replay {
+    fn apply(&mut self, root: &std::path::Path, event: Event<'_>) -> Result<()> {
+        match event.kind {
+            "Input" => {
+                let body: Value = serde_json::from_str(event.body)?;
+                self.main_goal = true;
+                self.superseded = !self.pending.is_empty();
+                self.final_text = None;
+                self.final_deliveries = None;
+                self.evidence.corrected = false;
+                self.evidence.swarm_required = body["swarm"] == true;
+                self.evidence.branches.clear();
+                self.evidence.unmerged.clear();
+                let text = body
+                    .as_str()
+                    .or(body["text"].as_str())
+                    .context("invalid user input in journal")?;
+                let message = json!({"role":"user","content":text});
+                if self.superseded {
+                    self.steering.push(message);
+                } else {
+                    self.input.push(message);
+                }
+            }
+            "Acceptance" => {
+                let body: Value = serde_json::from_str(event.body)?;
+                self.final_text = None;
+                self.evidence.corrected = true;
+                self.input.push(json!({"role":"developer","content":body}));
+            }
+            "Response" => {
+                let mut reply: Reply = serde_json::from_str(event.body)?;
+                self.input.extend(reply.take_items());
+                self.final_text = reply.calls.is_empty().then_some(reply.text);
+                self.final_deliveries = None;
+                self.issued.extend(reply.calls.iter().map(|c| c.id.clone()));
+                self.pending = reply.calls.into();
+                self.superseded = false;
+            }
+            "Intent" => {
+                let id = event.key.context("missing event key")?;
+                let body: Value = serde_json::from_str(event.body)?;
+                self.intents
+                    .insert(id.into(), body["private_workers"] == true);
+            }
+            "Result" => {
+                let id = event.key.context("missing event key")?;
+                let mut body: Value = serde_json::from_str(event.body)?;
+                self.input.push(output(id, event.body.to_owned()));
+                self.intents.remove(id);
+                if let Some(index) = self.pending.iter().position(|c| c.id == id) {
+                    let call = self.pending.remove(index).unwrap();
+                    self.evidence.record(&call, &body);
+                    if !self.superseded {
+                        self.evidence.delivery(root, &call, &body);
+                        if let Some(value) = self.evidence.final_batch(&call, &body) {
+                            self.final_text = Some(serde_json::to_string_pretty(value)?);
+                            self.final_deliveries = Some(body["deliveries"].take());
+                        }
+                    }
+                }
+                if self.pending.is_empty() {
+                    self.input.append(&mut self.steering);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn replay_defers_new_input_until_the_interrupted_batch_is_closed() -> Result<()> {
+    let mut state = Replay::default();
+    let mut apply =
+        |kind, key, body| state.apply(std::path::Path::new("."), Event { kind, key, body });
+    apply("Input", None, r#""first""#)?;
+    apply(
+        "Response",
+        None,
+        r#"{"text":"","calls":[
+        {"id":"a","name":"read","args":{}},
+        {"id":"b","name":"edit","args":{}}
+    ]}"#,
+    )?;
+    apply("Intent", Some("a"), r#"{"name":"read"}"#)?;
+    apply("Result", Some("a"), r#"{"path":"file","base":"v1"}"#)?;
+    apply("Intent", Some("b"), r#"{"name":"edit"}"#)?;
+    apply("Input", None, r#""next""#)?;
+    assert!(state.superseded && state.intents.contains_key("b"));
+    assert_eq!(state.input.last().unwrap()["call_id"], "a");
+    state.apply(
+        std::path::Path::new("."),
+        Event {
+            kind: "Result",
+            key: Some("b"),
+            body: r#"{"error":"unknown"}"#,
+        },
+    )?;
+    assert_eq!(state.input[4]["call_id"], "b");
+    assert_eq!(state.input[5], json!({"role":"user","content":"next"}));
+    assert_eq!(state.evidence.observed["file"], "v1");
+    Ok(())
+}
+
 impl Session {
     pub async fn open(options: Options, events: mpsc::UnboundedSender<Update>) -> Result<Self> {
         let Options {
@@ -481,8 +641,12 @@ impl Session {
             (root, identity)
         };
         let store = Store::open(resume.as_deref()).await?;
-        let history = store.events().await?;
-        let header = history.first().map(|e| &e.body);
+        let history = if resume.is_some() {
+            store.events(History::Resume, Resume::apply).await?
+        } else {
+            Resume::default()
+        };
+        let header = history.header.as_ref();
         ensure!(resume.is_none() || header.is_some(), "empty session");
         if let Some(h) = header {
             ensure!(
@@ -495,30 +659,16 @@ impl Session {
             .as_deref()
             .or_else(|| header.and_then(|h| h["name"].as_str()))
             .unwrap_or("dev");
-        let mut seen = BTreeMap::new();
         if let Some(h) = header {
             ensure!(h["name"] == name, "session profile changed: {}", h["name"]);
-            for e in history
-                .iter()
-                .filter(|e| e.task == "root" && e.kind == "Result")
-            {
-                if let (Some(path), Some(base)) = (e.body["path"].as_str(), e.body["base"].as_str())
-                {
-                    seen.insert(path, base);
-                }
-            }
         }
-        let saved = history
-            .iter()
-            .rev()
-            .find(|e| e.task == "session" && e.kind == "ModelSettings");
-        let settings = match saved.map(|e| &e.body).or(header) {
+        let settings = match history.settings.as_ref().or(header) {
             Some(saved) => {
-                serde_json::from_value(saved.clone()).context("invalid session model settings")?
+                serde::Deserialize::deserialize(saved).context("invalid session model settings")?
             }
             None => settings,
         };
-        let model = Model::new(settings, base_url, key_file, store.clone(), &history)?;
+        let model = Model::new(settings, base_url, key_file, store.clone(), history.used)?;
         let protocol = if model.messages() {
             "messages"
         } else {
@@ -533,7 +683,7 @@ impl Session {
         let profile = if remote.is_some() {
             Profile::default()
         } else {
-            Profile::load(name, &root, header.map(|h| &h["profile"]), &seen).await?
+            Profile::load(name, &root, header.map(|h| &h["profile"]), &history.seen).await?
         };
         if let Some(w) = &mut workspace {
             w.schemas.retain(|s| {
@@ -689,88 +839,28 @@ impl Session {
             self.profile.instructions,
             serde_json::to_string(&self.profile.skills)?
         );
-        let mut history = self.store.events().await?;
-        history.retain(|e| e.task == "root");
-        let mut input = vec![];
-        let mut intents = BTreeMap::new();
-        let mut issued = HashSet::new();
-        let mut pending: Vec<Call> = vec![];
-        let mut final_text = None;
-        let mut final_deliveries = None;
-        let mut steering = vec![];
-        let mut superseded = false;
-        let mut main_goal = false;
-        let mut evidence = Evidence::default();
+        let root = self.root.clone();
+        let Replay {
+            mut input,
+            intents,
+            mut issued,
+            mut pending,
+            final_text,
+            final_deliveries,
+            mut steering,
+            mut superseded,
+            main_goal,
+            mut evidence,
+        } = self
+            .store
+            .events(History::Replay, move |state: &mut Replay, event| {
+                state.apply(&root, event)
+            })
+            .await?;
+        ensure!(main_goal, "session has no task; supply a message");
         let can_check = schema
             .iter()
             .any(|s| matches!(s["name"].as_str(), Some("run" | "shell")));
-        for e in &history {
-            match e.kind.as_str() {
-                "Input" => {
-                    main_goal = true;
-                    superseded = !pending.is_empty();
-                    final_text = None;
-                    final_deliveries = None;
-                    evidence.corrected = false;
-                    evidence.swarm_required = e.body["swarm"] == true;
-                    evidence.branches.clear();
-                    evidence.unmerged.clear();
-                    let text = e
-                        .body
-                        .as_str()
-                        .or(e.body["text"].as_str())
-                        .context("invalid user input in journal")?;
-                    let message = json!({"role":"user","content":text});
-                    if superseded {
-                        steering.push(message);
-                    } else {
-                        input.push(message);
-                    }
-                }
-                "Acceptance" => {
-                    final_text = None;
-                    evidence.corrected = true;
-                    input.push(json!({"role":"developer","content":e.body}));
-                }
-                "Response" => {
-                    let reply: Reply = serde_json::from_value(e.body.clone())?;
-                    input.extend(reply.items());
-                    final_text = reply.calls.is_empty().then_some(reply.text);
-                    final_deliveries = None;
-                    issued.extend(reply.calls.iter().map(|c| c.id.clone()));
-                    pending = reply.calls;
-                    superseded = false;
-                }
-                "Intent" => {
-                    intents.insert(key(e)?, e.body["private_workers"] == true);
-                }
-                "Result" => {
-                    let id = key(e)?;
-                    if let Some(c) = pending.iter().find(|c| c.id == id) {
-                        evidence.record(c, &e.body);
-                        if !superseded {
-                            evidence.delivery(&self.root, c, &e.body);
-                        }
-                    }
-                    input.push(output(id, &e.body));
-                    if !superseded
-                        && let Some(value) = pending
-                            .iter()
-                            .find(|c| c.id == id)
-                            .and_then(|c| evidence.final_batch(c, &e.body))
-                    {
-                        final_text = Some(serde_json::to_string_pretty(value)?);
-                        final_deliveries = Some(value);
-                    }
-                    pending.retain(|c| c.id != id);
-                    if pending.is_empty() {
-                        input.append(&mut steering);
-                    }
-                }
-                _ => {}
-            }
-        }
-        ensure!(main_goal, "session has no task; supply a message");
         if evidence.swarm_required {
             ensure!(
                 schema.iter().any(|s| s["name"] == "delegate"),
@@ -779,7 +869,7 @@ impl Session {
             instructions.push_str("\nThe current user turn requires multiple agents. Obtain and integrate at least two distinct worker deliveries; use a later batch when one depends on an earlier result.");
         }
         if let Some(text) = final_text {
-            if let Some(deliveries) = final_deliveries {
+            if let Some(deliveries) = &final_deliveries {
                 verify_deliveries(deliveries).await?;
             }
             match evidence.verdict(text, can_check).await {
@@ -885,7 +975,7 @@ impl Session {
                 if !superseded {
                     evidence.delivery(&self.root, &call, &result);
                 }
-                input.push(output(&call.id, &result));
+                input.push(output(&call.id, result.to_string()));
                 if !superseded && let Some(deliveries) = evidence.final_batch(&call, &result) {
                     return evidence
                         .verdict(serde_json::to_string_pretty(deliveries)?, can_check)
@@ -907,7 +997,7 @@ impl Session {
                 sent.push_str(piece);
                 let _ = events.send(Update::ReplyText(piece.to_owned()));
             };
-            let reply = self
+            let mut reply = self
                 .model
                 .request(
                     "root",
@@ -932,7 +1022,7 @@ impl Session {
             self.store
                 .record("root", "Response", None, serde_json::to_value(&reply)?)
                 .await?;
-            input.extend(reply.items());
+            input.extend(reply.take_items());
             if panel
                 && !reply.calls.is_empty()
                 && let Some(tail) = reply.text.strip_prefix(&sent).filter(|s| !s.is_empty())
@@ -949,7 +1039,7 @@ impl Session {
                     Err(e) => return Err(e),
                 }
             }
-            pending = reply.calls;
+            pending = reply.calls.into();
         }
     }
     async fn correct(
@@ -1260,7 +1350,7 @@ impl Session {
         }
         let mut checked: Option<Value> = None;
         while input.len() < 32 {
-            let reply = self
+            let mut reply = self
                 .model
                 .request(id, &inst, &input, &schema, None::<fn(&str)>)
                 .await?;
@@ -1286,7 +1376,7 @@ impl Session {
                 }
                 return Ok(delivery);
             }
-            input.extend(reply.items());
+            input.extend(reply.take_items());
             for call in reply.calls {
                 let r = match call.name.as_str() {
                     "read" => {
@@ -1344,7 +1434,7 @@ impl Session {
                     }
                     _ => bail!("child tool was not granted: {}", call.name),
                 };
-                input.push(output(&call.id, &r));
+                input.push(output(&call.id, r.to_string()));
             }
         }
         bail!("child delivered no answer within its evidence budget")

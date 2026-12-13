@@ -81,7 +81,7 @@ pub(crate) struct HistoryRead {
     pub start: (u64, usize),
     pub end: (u64, usize),
     pub hot_start: u64,
-    pub hot: Vec<Row>,
+    pub hot: Vec<Arc<Row>>,
     pub cursor: HistoryCursor,
     pub query: Option<String>,
     pub incomplete: bool,
@@ -92,7 +92,7 @@ pub(crate) struct HistoryRead {
 pub(crate) struct HistorySearch {
     pub query: String,
     pub hot_start: u64,
-    pub hot: Vec<Row>,
+    pub hot: Vec<Arc<Row>>,
     pub columns: usize,
     pub alternate: bool,
     pub cancelled: Arc<AtomicBool>,
@@ -102,7 +102,7 @@ pub(crate) struct HistoryCopyRequest {
     pub start: (u64, usize),
     pub end: (u64, usize),
     pub hot_start: u64,
-    pub hot: Vec<Row>,
+    pub hot: Vec<Arc<Row>>,
     pub kind: Option<SelectionType>,
     pub incomplete: bool,
     // The archive failed: the copy holds hot rows only, and the history directory is not trusted.
@@ -163,7 +163,7 @@ impl Pane {
                 segments,
                 (end, &[]),
                 start..=end - 1,
-                0..0,
+                None,
                 |item| {
                     if let Item::Row(_, row) = item {
                         rows.push(row.clone());
@@ -391,14 +391,18 @@ impl History {
             pane.reply(result.map(|()| Reply::Cleared), true);
         });
     }
-    /// Runs `run` on its own thread over the segments written so far and sends it the result.
+    /// Snapshot only segments reachable from this request, in writer order.
     fn snapshot<T: Send + 'static>(
         &self,
+        first: u64,
         sender: mpsc::Sender<io::Result<T>>,
         run: impl FnOnce(&Path, &[Segment]) -> io::Result<T> + Send + 'static,
     ) {
         self.with_pane(move |pane| {
-            let segments: Vec<_> = pane.segments.iter().cloned().collect();
+            let skip = pane
+                .segments
+                .partition_point(|segment| segment.end <= first);
+            let segments: Vec<_> = pane.segments.range(skip..).cloned().collect();
             let budget = pane.budget.clone();
             let task = crate::sys::task(move || {
                 if sender.send(run(&budget.directory, &segments)).is_ok() {
@@ -411,17 +415,22 @@ impl History {
         });
     }
     pub fn search(&self, search: HistorySearch, sender: mpsc::Sender<io::Result<SearchResult>>) {
-        self.snapshot(sender, move |directory, segments| {
+        self.snapshot(0, sender, move |directory, segments| {
             search_archive(directory, segments, &search)
         });
     }
     pub fn copy(&self, request: HistoryCopyRequest, sender: mpsc::Sender<io::Result<HistoryCopy>>) {
-        self.snapshot(sender, move |directory, segments| {
+        // A word or logical line may extend back into earlier segments.
+        let first = match request.kind {
+            None | Some(SelectionType::Simple) => request.start.0,
+            _ => 0,
+        };
+        self.snapshot(first, sender, move |directory, segments| {
             copy_archive(directory, segments, request)
         });
     }
     pub fn read(&self, read: HistoryRead, sender: mpsc::Sender<io::Result<HistoryPage>>) {
-        self.snapshot(sender, move |directory, segments| {
+        self.snapshot(read.cursor.row, sender, move |directory, segments| {
             read_archive(directory, segments, &read)
         });
     }
@@ -441,19 +450,20 @@ impl Drop for History {
 enum Item<'a> {
     /// Rows are missing up to this id, e.g. evicted by the budget.
     Gap(u64),
-    /// A row stored without styles, one character per column, and its wrap flag.
-    Plain(u64, &'a str, bool),
+    /// Stored UTF-8 that can be used directly for this operation.
+    Text(u64, &'a str, bool),
     Row(u64, &'a Row),
 }
 
 /// Visits rows `ids` in order, cold ones from the segments first and then the hot ones.
-/// Only rows in `plain` may be handed over undecoded. `visit` returns true to stop.
+/// `text` gives the whole rows eligible for direct text and any flags requiring cells.
+/// `visit` returns true to stop.
 fn walk(
     directory: &Path,
     segments: &[Segment],
-    (hot_start, hot): (u64, &[Row]),
+    (hot_start, hot): (u64, &[Arc<Row>]),
     ids: RangeInclusive<u64>,
-    plain: Range<u64>,
+    text: Option<(Range<u64>, Flags)>,
     mut visit: impl FnMut(Item) -> io::Result<bool>,
 ) -> io::Result<()> {
     let (mut next, last) = (*ids.start(), *ids.end());
@@ -476,11 +486,11 @@ fn walk(
         };
         skip_rows(&mut reader, next - segment.start)?;
         while next < end {
-            let buffer = reader.fill_buf()?;
-            let stop = if let Some((length, text, wrapped)) =
-                plain.contains(&next).then(|| plain_row(buffer)).flatten()
+            let stop = if let Some((range, flags)) = &text
+                && range.contains(&next)
+                && let Some((length, text, wrapped)) = stored_text(reader.fill_buf()?, *flags)
             {
-                let stop = visit(Item::Plain(next, text, wrapped))?;
+                let stop = visit(Item::Text(next, text, wrapped))?;
                 reader.consume(length);
                 stop
             } else {
@@ -511,8 +521,9 @@ fn walk(
     Ok(())
 }
 
-/// The unstyled row at the start of `bytes`: its stored length, text and wrap flag.
-fn plain_row(bytes: &[u8]) -> Option<(usize, &str, bool)> {
+/// Color and decoration do not affect the text. Hidden characters and spacers that
+/// weren't encoded as part of a wide pair always require the cell renderer.
+fn stored_text(bytes: &[u8], needs_cells: Flags) -> Option<(usize, &str, bool)> {
     let header = bytes.get(..9)?;
     let field = |at: usize| u16::from_le_bytes([header[at], header[at + 1]]);
     let (columns, used, stored, extras) = (field(0), field(2), field(4), field(7));
@@ -526,11 +537,20 @@ fn plain_row(bytes: &[u8]) -> Option<(usize, &str, bool)> {
     let body = bytes.get(9..19)?;
     let length = u32::from_le_bytes(body[..4].try_into().unwrap()) as usize;
     let text_bytes = u32::from_le_bytes(body[4..8].try_into().unwrap()) as usize;
-    let runs = u16::from_le_bytes([body[8], body[9]]);
-    if runs != 0 || length != 6 + text_bytes {
+    let runs = usize::from(u16::from_le_bytes([body[8], body[9]]));
+    const RUN_BYTES: usize = 14; // start, end, foreground, background, flags
+    if length != 6 + text_bytes + RUN_BYTES * runs {
         return None;
     }
-    let text = std::str::from_utf8(bytes.get(19..13 + length)?).ok()?;
+    let (text, styles) = bytes.get(19..13 + length)?.split_at(text_bytes);
+    let mask = needs_cells | Flags::HIDDEN | Flags::WIDE_CHAR_SPACER;
+    for run in styles.chunks_exact(RUN_BYTES) {
+        let flags = Flags::from_bits(u16::from_le_bytes([run[12], run[13]]));
+        if flags.intersects(mask) {
+            return None;
+        }
+    }
+    let text = std::str::from_utf8(text).ok()?;
     Some((13 + length, text, wrapped))
 }
 
@@ -555,9 +575,6 @@ fn search_archive(
     search: &HistorySearch,
 ) -> io::Result<SearchResult> {
     let mut matcher = Matcher::new(&search.query);
-    let finder = memchr::memmem::Finder::new(search.query.as_bytes());
-    // The previous row soft-wraps into this one, so a match may continue across them.
-    let mut joined = false;
     let first = segments
         .first()
         .map_or(search.hot_start, |segment| segment.start)
@@ -567,29 +584,15 @@ fn search_archive(
         segments,
         (search.hot_start, &search.hot),
         first..=u64::MAX,
-        0..u64::MAX,
+        Some((0..u64::MAX, Flags::WIDE_CHAR)),
         |item| {
             if search.cancelled.load(Ordering::Relaxed) {
                 return Err(io::ErrorKind::Interrupted.into());
             }
             match item {
-                Item::Gap(_) => {
-                    matcher.gap();
-                    joined = false;
-                }
-                Item::Plain(_, text, false)
-                    if !joined && finder.find(text.as_bytes()).is_none() =>
-                {
-                    matcher.line_break();
-                }
-                Item::Plain(id, text, wrapped) => {
-                    matcher.plain(id, text, wrapped);
-                    joined = wrapped;
-                }
-                Item::Row(id, row) => {
-                    matcher.row(id, row);
-                    joined = row.wrapped;
-                }
+                Item::Gap(_) => matcher.gap(),
+                Item::Text(id, text, wrapped) => matcher.plain(id, text, wrapped),
+                Item::Row(id, row) => matcher.row(id, row),
             }
             Ok(false)
         },
@@ -629,11 +632,11 @@ fn copy_archive(
         segments,
         (hot_start, &hot),
         start.0..=end.0,
-        start.0 + 1..end.0,
+        Some((start.0 + 1..end.0, Flags::PROMPT)),
         |item| {
             match item {
                 Item::Gap(_) => incomplete = true,
-                Item::Plain(_, text, wrapped) => {
+                Item::Text(_, text, wrapped) => {
                     file.write_all(text.as_bytes())?;
                     if !wrapped {
                         file.write_all(b"\n")?;
@@ -677,7 +680,7 @@ fn expand_selection(
     segments: &[Segment],
     start: &mut (u64, usize),
     end: &mut (u64, usize),
-    (hot_start, hot): (u64, &[Row]),
+    (hot_start, hot): (u64, &[Arc<Row>]),
     kind: SelectionType,
 ) -> io::Result<()> {
     const WINDOW: u64 = 64;
@@ -693,7 +696,9 @@ fn expand_selection(
         }
         let id = id as u64;
         if id >= hot_start {
-            return Ok(hot.get((id - hot_start) as usize).map(Cow::Borrowed));
+            return Ok(hot
+                .get((id - hot_start) as usize)
+                .map(|row| Cow::Borrowed(row.as_ref())));
         }
         if !(window.0..window.0 + window.1.len() as u64).contains(&id) {
             let from = id.saturating_sub(WINDOW / 2).max(first);
@@ -704,7 +709,7 @@ fn expand_selection(
                 segments,
                 (hot_start, &[]),
                 from..=last,
-                0..0,
+                None,
                 |item| {
                     if let Item::Row(_, row) = item {
                         window.1.push(row.clone());
@@ -916,7 +921,7 @@ fn read_archive(
         segments,
         (read.hot_start, &read.hot),
         read.cursor.row..=read.end.0,
-        read.start.0 + 1..read.end.0,
+        Some((read.start.0 + 1..read.end.0, Flags::default())),
         |item| {
             if read.cancelled.load(Ordering::Relaxed) {
                 return Err(io::ErrorKind::Interrupted.into());
@@ -927,7 +932,7 @@ fn read_archive(
                     output.skip_to(next);
                     Ok(output.found)
                 }
-                Item::Plain(id, text, wrapped) => {
+                Item::Text(id, text, wrapped) => {
                     rendered.clear();
                     rendered.push_str(text);
                     if !wrapped {
@@ -991,16 +996,21 @@ const WIDE_PAIRS: u16 = 1 << 15;
 fn write_row(bytes: &mut Vec<u8>, row: &Row) {
     let used = row.used();
     let extras = row.extras();
-    let stored = row.cells[used..]
-        .iter()
-        .rposition(|cell| *cell != Cell::default())
-        .map_or(used, |column| used + column + 1);
+    let stored = row.stored_len();
     bytes.extend_from_slice(&(row.cells.len() as u16).to_le_bytes());
     bytes.extend_from_slice(&(used as u16).to_le_bytes());
     bytes.extend_from_slice(&(stored as u16).to_le_bytes());
     bytes.push(u8::from(row.wrapped));
     bytes.extend_from_slice(&(extras.len() as u16).to_le_bytes());
     if stored == 0 && extras.is_empty() {
+        return;
+    }
+    if row.plain_ascii && extras.is_empty() {
+        let length = stored as u32;
+        bytes.extend_from_slice(&(6 + length).to_le_bytes());
+        bytes.extend_from_slice(&length.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend(row.cells[..stored].iter().map(|cell| cell.c as u8));
         return;
     }
     // Length, text length and run count are filled in once the row is written.
@@ -1239,7 +1249,7 @@ pub(crate) mod tests {
         let search = HistorySearch {
             query: query.into(),
             hot_start,
-            hot,
+            hot: hot.into_iter().map(Arc::new).collect(),
             columns: 80,
             alternate: false,
             cancelled: Default::default(),
@@ -1281,7 +1291,7 @@ pub(crate) mod tests {
             start: (0, 0),
             end: (end, 71),
             hot_start,
-            hot,
+            hot: hot.into_iter().map(Arc::new).collect(),
             cursor: HistoryCursor {
                 epoch: 0,
                 row: 0,
@@ -1348,14 +1358,14 @@ pub(crate) mod tests {
             Row::from_parts(styled, false, 0, Vec::new()),
             Row::from_parts(cells, false, 10, Vec::new()),
         ];
-        rows[0].extras_mut().push((
+        rows[0].extras.push((
             0,
             Extra {
                 zerowidth: vec!['\u{301}'].into(),
                 underline_color: Some(Color::Indexed(17)),
             },
         ));
-        rows[0].extras_mut().extend([
+        rows[0].extras.extend([
             (
                 1,
                 Extra {
@@ -1516,7 +1526,7 @@ pub(crate) mod tests {
         let mut rows = vec![blank(false); 2000];
         rows[910] = row(910);
         rows[1000] = row(1000);
-        rows[1000].extras_mut().push((
+        rows[1000].extras.push((
             0,
             Extra {
                 zerowidth: vec!['\u{301}'].into(),

@@ -320,9 +320,14 @@ pub struct Row {
     pub cells: Vec<Cell>,
     pub wrapped: bool,
     pub(crate) used: usize,
+    // Only the live grid can guarantee unstyled ASCII with a default tail.
+    // After any other write, use the full encoder until the next clear.
+    pub(crate) plain_ascii: bool,
+    // A right prompt or wide wrap can leave styled blanks beyond `used`.
+    padded: bool,
     pub(crate) revision: u64,
     // Column order avoids scanning unrelated extras for cell access and erasure.
-    pub(crate) extras: Option<Arc<Vec<(usize, Extra)>>>,
+    pub(crate) extras: Vec<(usize, Extra)>,
 }
 
 impl From<&Row> for Row {
@@ -342,12 +347,21 @@ impl Row {
             cells,
             wrapped,
             used,
+            plain_ascii: false,
+            padded: true,
             revision: 0,
-            extras: (!extras.is_empty()).then(|| Arc::new(extras)),
+            extras,
         }
     }
     pub fn used(&self) -> usize {
         self.used
+    }
+    pub(crate) fn stored_len(&self) -> usize {
+        if self.padded {
+            self.used.max(self.non_default_len())
+        } else {
+            self.used
+        }
     }
     pub(crate) fn leading_column(&self, column: usize) -> usize {
         column
@@ -360,15 +374,7 @@ impl Row {
             .map_or(0, |column| column + 1)
     }
     pub fn extras(&self) -> &[(usize, Extra)] {
-        self.extras.as_deref().map_or(&[], Vec::as_slice)
-    }
-
-    pub(crate) fn extras_mut(&mut self) -> &mut Vec<(usize, Extra)> {
-        Arc::make_mut(self.extras.get_or_insert_default())
-    }
-
-    pub(crate) fn clear_all_extras(&mut self) {
-        self.extras = None;
+        &self.extras
     }
 
     pub(crate) fn cells_with_extras(
@@ -439,8 +445,10 @@ impl Row {
             cells: vec![blank; columns],
             wrapped: false,
             used: 0,
+            plain_ascii: blank == Cell::default(),
+            padded: blank != Cell::default(),
             revision: 0,
-            extras: None,
+            extras: Vec::new(),
         }
     }
 
@@ -453,7 +461,7 @@ impl Row {
     }
 
     pub(crate) fn extra_mut(&mut self, column: usize) -> &mut Extra {
-        let extras = self.extras_mut();
+        let extras = &mut self.extras;
         let index = extras
             .binary_search_by_key(&column, |(column, _)| *column)
             .unwrap_or_else(|index| {
@@ -468,22 +476,23 @@ impl Row {
         let first = extras.partition_point(|(column, _)| *column < start);
         let last = extras.partition_point(|(column, _)| *column < end);
         if first != last {
-            self.extras_mut().drain(first..last);
+            self.extras.drain(first..last);
         }
     }
 
     fn clear(&mut self, blank: Cell) {
-        if blank.bg == Color::Named(NamedColor::Background) {
-            self.cells[..self.used].fill(blank);
-            // A wide character can wrap before the last cell without consuming it.
-            *self.cells.last_mut().unwrap() = blank;
-            self.used = 0;
+        let plain = blank == Cell::default();
+        let end = if self.padded || !plain {
+            self.cells.len()
         } else {
-            self.cells.fill(blank);
-            self.used = self.cells.len();
-        }
+            self.used
+        };
+        self.cells[..end].fill(blank);
+        self.used = if plain { 0 } else { self.cells.len() };
+        self.plain_ascii = plain;
+        self.padded = false;
         self.wrapped = false;
-        self.clear_all_extras();
+        self.extras.clear();
     }
 
     fn clear_range(&mut self, mut start: usize, end: usize, blank: Cell) {
@@ -498,6 +507,7 @@ impl Row {
         self.cells[start..end].fill(blank);
         self.clear_extras(start, end);
         if blank.bg != Color::Named(NamedColor::Background) {
+            self.plain_ascii = false;
             self.used = self.used.max(end);
         } else if end >= self.used {
             self.used = self.used.min(start);
@@ -507,46 +517,82 @@ impl Row {
         }
     }
 
+    fn write_text(&mut self, column: usize, text: &str, template: Cell) -> (usize, usize) {
+        let cells = &mut self.cells[column..];
+        let bytes = &text.as_bytes()[..cells.len().min(text.len())];
+        let mut width = 0;
+        let mut length = 0;
+        if bytes.is_ascii() {
+            if self.plain_ascii && template == Cell::default() {
+                for (cell, byte) in cells.iter_mut().zip(bytes) {
+                    cell.c = char::from(*byte);
+                }
+            } else {
+                self.plain_ascii = false;
+                for (cell, byte) in cells.iter_mut().zip(bytes) {
+                    *cell = Cell {
+                        c: char::from(*byte),
+                        ..template
+                    };
+                }
+            }
+            width = bytes.len();
+            length = bytes.len();
+        } else {
+            self.plain_ascii = false;
+            for c in text.chars() {
+                let cols = usize::from(scalar_width(c));
+                if cols == 0 || width + cols > cells.len() {
+                    break;
+                }
+                let mut cell = Cell { c, ..template };
+                if cols == 2 {
+                    cell.flags.insert(Flags::WIDE_CHAR);
+                    cells[width + 1] = template.wide_spacer();
+                }
+                cells[width] = cell;
+                width += cols;
+                length += c.len_utf8();
+            }
+        }
+        if length != 0 {
+            self.finish_write(column, column + width, template.bg);
+        }
+        (length, column + width)
+    }
+
+    // Check the neighbours after writing: either may be half of an overwritten wide cell.
     #[inline(always)]
-    fn prepare_write(&mut self, column: usize, width: usize, bg: Color) {
+    fn finish_write(&mut self, column: usize, end: usize, bg: Color) {
         let blank = Cell {
             bg,
             ..Cell::default()
         };
-        let start = self.leading_column(column);
-        let mut end = column + width;
-        if start != column {
+        let mut start = column;
+        let mut clear_end = end;
+        if column > 0 && self.cells[column - 1].flags.contains(Flags::WIDE_CHAR) {
+            start -= 1;
             self.cells[start] = blank;
         }
-        if self.cells[end - 1].flags.contains(Flags::WIDE_CHAR) && end < self.cells.len() {
+        if end < self.cells.len() && self.cells[end].flags.contains(Flags::WIDE_CHAR_SPACER) {
             self.cells[end] = blank;
-            end += 1;
+            clear_end += 1;
         }
-        self.clear_extras(start, end);
-        self.used = if bg == Color::Named(NamedColor::Background) && end >= self.used {
-            column + width
+        if !self.extras.is_empty() {
+            self.clear_extras(start, clear_end);
+        }
+        self.used = if bg == Color::Named(NamedColor::Background) && clear_end >= self.used {
+            end
         } else {
-            self.used.max(end)
+            self.used.max(clear_end)
         };
-        if end == self.cells.len() {
+        if clear_end == self.cells.len() {
             self.wrapped = false;
         }
     }
 
-    #[inline(always)]
-    fn write(&mut self, column: usize, cell: Cell, underline_color: Option<Color>) {
-        let width = cell.width();
-        self.prepare_write(column, width, cell.bg);
-        self.cells[column] = cell;
-        if width == 2 {
-            self.cells[column + 1] = cell.wide_spacer();
-        }
-        if let Some(color) = underline_color {
-            self.extra_mut(column).underline_color = Some(color);
-        }
-    }
-
     fn repair_wide(&mut self, start: usize, blank: Cell) {
+        self.plain_ascii = false;
         let end = self.non_default_len();
         for x in start..end {
             let flags = self.cells[x].flags;
@@ -728,8 +774,68 @@ impl Cursor {
     }
 }
 
+// A history reader may outlive this frame. Share only the rows it sees so
+// normal PTY writes don't pay for an atomic uniqueness check on every edit.
+#[derive(Clone)]
+enum GridRow {
+    Live(Row),
+    Shared(Arc<Row>),
+}
+
+impl GridRow {
+    fn take(&mut self) -> Self {
+        std::mem::replace(self, Self::Live(Row::new(0, Cell::default())))
+    }
+
+    fn snapshot(&mut self) -> Arc<Row> {
+        if let Self::Shared(row) = self {
+            return Arc::clone(row);
+        }
+        let shared = Arc::new(self.take().into_row());
+        *self = Self::Shared(Arc::clone(&shared));
+        shared
+    }
+
+    #[cold]
+    fn unshare(&mut self) {
+        *self = Self::Live(self.take().into_row());
+    }
+
+    #[inline]
+    fn into_row(self) -> Row {
+        match self {
+            Self::Live(row) => row,
+            Self::Shared(row) => Arc::unwrap_or_clone(row),
+        }
+    }
+}
+
+impl std::ops::Deref for GridRow {
+    type Target = Row;
+
+    fn deref(&self) -> &Row {
+        match self {
+            Self::Live(row) => row,
+            Self::Shared(row) => row,
+        }
+    }
+}
+
+impl std::ops::DerefMut for GridRow {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Row {
+        if matches!(self, Self::Shared(_)) {
+            self.unshare();
+        }
+        match self {
+            Self::Live(row) => row,
+            Self::Shared(_) => unreachable!(),
+        }
+    }
+}
+
 struct Screen {
-    rows: VecDeque<Row>,
+    rows: VecDeque<GridRow>,
     cursor: Cursor,
     saved: Cursor,
     offset: usize,
@@ -737,7 +843,7 @@ struct Screen {
 impl Screen {
     fn new(columns: usize, lines: usize) -> Self {
         Self {
-            rows: vec![Row::new(columns, Cell::default()); lines].into(),
+            rows: vec![GridRow::Live(Row::new(columns, Cell::default())); lines].into(),
             cursor: Cursor::default(),
             saved: Cursor::default(),
             offset: 0,
@@ -763,7 +869,7 @@ impl Screen {
                     .last()
                     .is_some_and(|(column, _)| *column >= columns)
                 {
-                    row.extras_mut().retain(|(column, _)| *column < columns);
+                    row.extras.retain(|(column, _)| *column < columns);
                 }
                 row.repair_wide(0, Cell::default());
             }
@@ -771,7 +877,8 @@ impl Screen {
         }
         self.rows.truncate(lines);
         while self.rows.len() < lines {
-            self.rows.push_back(Row::new(columns, Cell::default()));
+            self.rows
+                .push_back(GridRow::Live(Row::new(columns, Cell::default())));
         }
         for cursor in [&mut self.cursor, &mut self.saved] {
             cursor.point.line = cursor.point.line.min(lines as i32 - 1);
@@ -825,7 +932,7 @@ pub struct Core {
     titles: Vec<Option<String>>,
     history: Option<DiskHistory>,
     // Rows that left the hot area, kept to be cleared and scrolled in again.
-    recycled: VecDeque<Row>,
+    recycled: Vec<Row>,
     blocks: VecDeque<Block>,
     next_block: u64,
     prompt_scope: Flags,
@@ -866,7 +973,7 @@ impl Core {
             title: None,
             titles: Vec::new(),
             history: None,
-            recycled: VecDeque::new(),
+            recycled: Vec::new(),
             blocks: VecDeque::new(),
             next_block: 1,
             prompt_scope: Flags::default(),
@@ -996,7 +1103,7 @@ impl Core {
     fn absolute_row(&self, line: i32) -> Option<&Row> {
         let index = self.hot_history_size() as i64 + i64::from(line);
         if let Ok(index) = usize::try_from(index) {
-            return self.active.rows.get(index);
+            return self.active.rows.get(index).map(std::ops::Deref::deref);
         }
 
         if !self.mode.contains(Mode::ALT_SCREEN)
@@ -1055,27 +1162,44 @@ impl Core {
         // damage. Scrolled back, the view keeps its rows and nothing visible changes.
         let full_page = history && bottom == self.screen_lines();
         let live = full_page && self.active.offset == 0;
-        for _ in 0..count {
-            if history {
-                let mut recycled = self
+        let base = self.hot_history_size();
+        if history && self.history.is_some() {
+            for i in 0..count {
+                let row = self
                     .recycled
-                    .pop_front()
+                    .pop()
                     .filter(|row| row.cells.len() == self.columns())
                     .unwrap_or_else(|| Row::new(self.columns(), blank));
-                recycled.clear(blank);
-                let base = self.hot_history_size();
-                self.active.rows.insert(base + bottom, recycled);
-                self.block_origin += 1;
-                if self.active.offset > 0 {
-                    self.active.offset = (self.active.offset + 1).min(self.history_size());
-                }
+                let row = GridRow::Live(row);
+                let inserted = if full_page {
+                    self.active.rows.push_back_mut(row)
+                } else {
+                    self.active.rows.insert_mut(base + bottom + i, row)
+                };
+                inserted.clear(blank);
+            }
+        } else if top == 0 && bottom == self.screen_lines() && !down {
+            for _ in 0..count {
+                let mut row = self.active.rows.pop_front().unwrap();
+                row.clear(blank);
+                self.active.rows.push_back(row);
+            }
+        } else {
+            let (from, to) = if down {
+                (bottom - 1, top)
             } else {
-                let base = self.hot_history_size();
-                let from = if down { bottom - 1 } else { top };
-                let to = if down { top } else { bottom - 1 };
-                let mut recycled = self.active.rows.remove(base + from).unwrap();
-                recycled.clear(blank);
-                self.active.rows.insert(base + to, recycled);
+                (top, bottom - 1)
+            };
+            for _ in 0..count {
+                let mut row = self.active.rows.remove(base + from).unwrap();
+                row.clear(blank);
+                self.active.rows.insert(base + to, row);
+            }
+        }
+        if history {
+            self.block_origin += count as u64;
+            if self.active.offset > 0 {
+                self.active.offset = (self.active.offset + count).min(self.history_size());
             }
         }
         let delta = if down { count as i32 } else { -(count as i32) };
@@ -1083,7 +1207,9 @@ impl Core {
 
         if history {
             self.trim_blocks();
-            self.spill_history();
+            if self.history.is_some() {
+                self.spill_history();
+            }
             if !full_page {
                 self.damage_all();
             } else if live {
@@ -1397,7 +1523,7 @@ impl Core {
 }
 
 struct RowReflow {
-    output: VecDeque<Row>,
+    output: VecDeque<GridRow>,
     row: Row,
     column: usize,
     points: Vec<Point>,
@@ -1423,7 +1549,7 @@ impl RowReflow {
         let columns = self.row.cells.len();
         let mut row = std::mem::replace(&mut self.row, Row::new(columns, Cell::default()));
         row.wrapped = wrapped;
-        self.output.push_back(row);
+        self.output.push_back(GridRow::Live(row));
         self.column = 0;
     }
     fn finish(&mut self) {
@@ -1460,12 +1586,7 @@ impl RowReflow {
         }
         used = used.min(self.old_columns);
         let limit = if row.wrapped { row.used } else { used };
-        let mut extras = row
-            .extras
-            .map(Arc::unwrap_or_clone)
-            .unwrap_or_default()
-            .into_iter()
-            .peekable();
+        let mut extras = row.extras.into_iter().peekable();
         for source in 0..used {
             let cell = row.cells[source];
             if (cell.flags.contains(Flags::WIDE_CHAR) && self.column + 1 == columns && columns > 1)
@@ -1481,6 +1602,8 @@ impl RowReflow {
                 continue;
             }
             self.row.cells[self.column] = cell;
+            self.row.plain_ascii &= row.plain_ascii;
+            self.row.padded |= row.padded;
             if columns == 1 {
                 self.row.cells[self.column].flags.remove(Flags::WIDE_CHAR);
             }
@@ -1488,7 +1611,7 @@ impl RowReflow {
                 self.row.used = self.column + 1;
             }
             if let Some(extra) = extra {
-                self.row.extras_mut().push((self.column, extra));
+                self.row.extras.push((self.column, extra));
             }
             self.column += 1;
         }
@@ -1543,7 +1666,7 @@ fn resize_screen(
         for (id, row) in rows.into_iter().enumerate() {
             let (here, tail) = rest.split_at(rest.partition_point(|anchor| anchor.0 <= id as u64));
             rest = tail;
-            flow.row(id as u64, row, here);
+            flow.row(id as u64, row.into_row(), here);
         }
         flow.finish();
         (flow.output, flow.points, flow.view_top.unwrap())
@@ -1562,7 +1685,7 @@ fn resize_screen(
         .min(mapped[0].line as usize);
     output.truncate(screen_start + lines);
     while output.len() < lines {
-        output.push_back(Row::new(columns, Cell::default()));
+        output.push_back(GridRow::Live(Row::new(columns, Cell::default())));
     }
     let new_history = output.len() - lines;
     for (index, point) in mapped.iter_mut().enumerate() {
@@ -1583,6 +1706,7 @@ fn resize_screen(
 }
 
 impl Core {
+    #[inline]
     fn finish_write(&mut self, end: usize) {
         let columns = self.columns();
         self.active.cursor.wrap_pending = end >= columns;
@@ -1595,6 +1719,7 @@ impl Core {
         self.last_char = text.chars().next_back().or(self.last_char);
         if text.len() == 1
             || self.mode.contains(Mode::INSERT)
+            || self.active.cursor.underline_color.is_some()
             || !matches!(
                 self.active.cursor.charsets[self.active.cursor.charset],
                 StandardCharset::Ascii
@@ -1606,96 +1731,21 @@ impl Core {
             return;
         }
         let template = self.text_template();
-        let underline_color = self.active.cursor.underline_color;
         while !text.is_empty() {
-            if !text.as_bytes()[0].is_ascii() {
-                // Avoid probing common narrow Unicode ranges a second time.
-                if text.as_bytes()[0] >= 0xe3 && underline_color.is_none() {
-                    let length = self.input_wide_text(text, template);
-                    if length != 0 {
-                        text = &text[length..];
-                        continue;
-                    }
-                }
-                let mut end = text.len();
-                for (index, c) in text.char_indices() {
-                    if c.is_ascii() {
-                        end = index;
-                        break;
-                    }
-                    self.input(c);
-                }
-                text = &text[end..];
-                continue;
-            }
-            if self.active.cursor.wrap_pending {
-                self.input(char::from(text.as_bytes()[0]));
-                text = &text[1..];
-                continue;
-            }
-            let point = self.active.cursor.point;
-            let available = self.columns() - point.column;
-            let bytes = &text.as_bytes()[..available.min(text.len())];
-            let length = if bytes.is_ascii() {
-                bytes.len()
-            } else {
-                bytes.iter().position(|byte| !byte.is_ascii()).unwrap()
-            };
-            let end = point.column + length;
-            let row = self.screen_row_mut(point.line as usize);
-            row.prepare_write(point.column, length, template.bg);
-            for (cell, byte) in row.cells[point.column..end].iter_mut().zip(text.as_bytes()) {
-                *cell = Cell {
-                    c: char::from(*byte),
-                    ..template
-                };
-            }
-            if let Some(color) = underline_color {
-                for column in point.column..end {
-                    row.extra_mut(column).underline_color = Some(color);
+            if !self.active.cursor.wrap_pending {
+                let point = self.active.cursor.point;
+                let row = self.screen_row_mut(point.line as usize);
+                let (length, end) = row.write_text(point.column, text, template);
+                if length != 0 {
+                    self.finish_write(end);
+                    text = &text[length..];
+                    continue;
                 }
             }
-            self.finish_write(end);
-            text = &text[length..];
-        }
-    }
-
-    fn input_wide_text(&mut self, text: &str, template: Cell) -> usize {
-        let point = self.active.cursor.point;
-        let columns = self.columns();
-        if self.active.cursor.wrap_pending || columns - point.column < 2 {
             let c = text.chars().next().unwrap();
             self.input(c);
-            return c.len_utf8();
+            text = &text[c.len_utf8()..];
         }
-        let mut count = 0;
-        let mut length = 0;
-        for c in text.chars().take((columns - point.column) / 2) {
-            if scalar_width(c) < 2 {
-                break;
-            }
-            count += 1;
-            length += c.len_utf8();
-        }
-        if count != 0 {
-            let end = point.column + count * 2;
-            let row = self.screen_row_mut(point.line as usize);
-            row.prepare_write(point.column, count * 2, template.bg);
-            for (cells, c) in row.cells[point.column..end]
-                .chunks_exact_mut(2)
-                .zip(text[..length].chars())
-            {
-                cells[0] = Cell {
-                    c,
-                    flags: template.flags | Flags::WIDE_CHAR,
-                    ..template
-                };
-                cells[1] = template.wide_spacer();
-            }
-            self.finish_write(end);
-            return length;
-        }
-        0
     }
 
     pub(crate) fn input(&mut self, c: char) {
@@ -1742,6 +1792,7 @@ impl Core {
                 let row = self.screen_row_mut(point.line as usize);
                 row.clear_range(point.column, point.column + 1, blank);
                 row.used = point.column;
+                row.padded = blank != Cell::default();
                 row.wrapped = true;
                 self.damage_line(point.line as usize);
                 self.linefeed();
@@ -1754,12 +1805,20 @@ impl Core {
         if self.mode.contains(Mode::INSERT) {
             self.shift_chars(width, true);
         }
-        let mut cell = self.text_template();
+        let template = self.text_template();
         let underline_color = self.active.cursor.underline_color;
-        cell.c = c;
+        let mut cell = Cell { c, ..template };
         cell.flags.set(Flags::WIDE_CHAR, width == 2);
         let row = self.screen_row_mut(point.line as usize);
-        row.write(point.column, cell, underline_color);
+        row.plain_ascii &= c.is_ascii() && template == Cell::default();
+        row.cells[point.column] = cell;
+        if width == 2 {
+            row.cells[point.column + 1] = cell.wide_spacer();
+        }
+        row.finish_write(point.column, point.column + width, cell.bg);
+        if let Some(color) = underline_color {
+            row.extra_mut(point.column).underline_color = Some(color);
+        }
         self.finish_write(point.column + width);
     }
 
@@ -1840,7 +1899,7 @@ impl Core {
             .last()
             .is_some_and(|(column, _)| *column >= point.column)
         {
-            let extras = row.extras_mut();
+            let extras = &mut row.extras;
             let first = extras.partition_point(|(column, _)| *column < point.column);
             if right {
                 for (column, _) in &mut extras[first..] {
@@ -2459,13 +2518,17 @@ impl Core {
             Some(history) if !history.failed => {
                 while rows.len() >= lines + HOT_ROWS + BATCH && !history.io.busy() {
                     let start = self.block_origin - (rows.len() - lines) as u64;
-                    history.io.append(start, rows.drain(..BATCH).collect());
+                    history
+                        .io
+                        .append(start, rows.drain(..BATCH).map(GridRow::into_row).collect());
                 }
             }
             history => {
                 let kept = lines + history.as_ref().map_or(0, |_| HOT_ROWS);
-                self.recycled
-                    .extend(rows.drain(..rows.len().saturating_sub(kept)));
+                self.recycled.extend(
+                    rows.drain(..rows.len().saturating_sub(kept))
+                        .map(GridRow::into_row),
+                );
                 if let Some(history) = history {
                     history.first = self.block_origin - (rows.len() - lines) as u64;
                 }
@@ -2679,6 +2742,8 @@ impl Core {
                 let row = self.screen_row_mut(cursor.line as usize);
                 // Cursor-positioned right prompts own their blank padding too.
                 if row.used < cursor.column {
+                    row.plain_ascii = false;
+                    row.padded = true;
                     for cell in &mut row.cells[row.used..cursor.column] {
                         cell.flags.insert(Flags::PROMPT);
                     }
@@ -2777,6 +2842,9 @@ impl Core {
             .map_or_else(|| self.hot_start(), |history| history.first)
     }
     fn trim_blocks(&mut self) {
+        if self.blocks.is_empty() {
+            return;
+        }
         let first = self.first_row();
         while self
             .blocks
@@ -2883,9 +2951,9 @@ impl Core {
         let query = query.to_owned();
         let cancelled = Arc::clone(cancelled);
         self.submit(move |core, sender| {
-            let history = core.history.as_ref().unwrap();
             let alternate = core.mode.contains(Mode::ALT_SCREEN);
             let (hot_start, hot) = core.copy_rows(!alternate, 0, u64::MAX);
+            let history = core.history.as_ref().unwrap();
             history.io.search(
                 HistorySearch {
                     query,
@@ -2962,7 +3030,9 @@ impl Core {
         self.submit(move |core, sender| {
             let (block, start, end) = core.block_output(id)?;
             let history = core.history.as_ref().unwrap();
+            let incomplete = block.incomplete || block.prompt.row < history.first;
             let (hot_start, hot) = core.copy_rows(true, start.row, end.row);
+            let history = core.history.as_ref().unwrap();
             history.io.copy(
                 HistoryCopyRequest {
                     start: (start.row, start.column),
@@ -2970,7 +3040,7 @@ impl Core {
                     hot_start,
                     hot,
                     kind: None,
-                    incomplete: block.incomplete || block.prompt.row < history.first,
+                    incomplete,
                     in_memory: history.failed,
                 },
                 sender.clone(),
@@ -2984,7 +3054,6 @@ impl Core {
             let range = core
                 .selection_range()
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no selection"))?;
-            let history = core.history.as_ref().unwrap();
             let base = core.screen_base();
             let start = (
                 base.saturating_add_signed(i64::from(range.start.line)),
@@ -2996,6 +3065,7 @@ impl Core {
             );
             let alternate = core.mode.contains(Mode::ALT_SCREEN);
             let (hot_start, hot) = core.copy_rows(!alternate, start.0, end.0);
+            let history = core.history.as_ref().unwrap();
             history.io.copy(
                 HistoryCopyRequest {
                     start,
@@ -3065,6 +3135,7 @@ impl Core {
                 ));
             }
             let (hot_start, hot) = core.copy_rows(true, cursor.row, end.0);
+            let history = core.history.as_ref().unwrap();
             history.io.read(
                 HistoryRead {
                     start,
@@ -3088,11 +3159,12 @@ impl Core {
 impl Core {
     /// The first id and the rows of the hot area that cover rows `start..=end`, of the main screen
     /// or else the alternate one, whose ids start at 0.
-    fn copy_rows(&self, main: bool, start: u64, end: u64) -> (u64, Vec<Row>) {
-        let (rows, hot_start) = if main {
-            (&self.main_screen().rows, self.hot_start())
+    fn copy_rows(&mut self, main: bool, start: u64, end: u64) -> (u64, Vec<Arc<Row>>) {
+        let hot_start = if main { self.hot_start() } else { 0 };
+        let rows = if main && self.mode.contains(Mode::ALT_SCREEN) {
+            &mut self.inactive.rows
         } else {
-            (&self.active.rows, 0)
+            &mut self.active.rows
         };
         let count = rows.len();
         let index = |id: u64| id.saturating_sub(hot_start).min(count as u64) as usize;
@@ -3108,13 +3180,13 @@ impl Core {
         }
         (
             hot_start + from as u64,
-            rows.range(from..to).cloned().collect(),
+            rows.range_mut(from..to).map(GridRow::snapshot).collect(),
         )
     }
 
     fn submit<T: Send + 'static>(
         &mut self,
-        run: impl FnOnce(&Core, &mpsc::Sender<io::Result<T>>) -> io::Result<()> + Send + 'static,
+        run: impl FnOnce(&mut Core, &mpsc::Sender<io::Result<T>>) -> io::Result<()>,
     ) -> mpsc::Receiver<io::Result<T>> {
         let (sender, receiver) = mpsc::channel();
         if let Err(error) = run(self, &sender) {

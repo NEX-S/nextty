@@ -1,6 +1,9 @@
-use crate::{input::keysym, width::scalar_width};
+use crate::{
+    input::keysym,
+    width::{printable_ascii_prefix, scalar_width},
+};
 use nextty_agent_core::files::{replace, version};
-use std::{io, path::Path};
+use std::{borrow::Cow, io, path::Path};
 
 pub(crate) struct Document {
     lines: Vec<String>,
@@ -22,44 +25,48 @@ fn width(c: char) -> usize {
 }
 
 pub(crate) fn line_width(line: &str) -> usize {
-    line.chars().map(width).sum()
+    let prefix = printable_ascii_prefix(line.as_bytes());
+    prefix + line[prefix..].chars().map(width).sum::<usize>()
 }
 
-pub(crate) fn line_view(line: &str, left: usize, columns: usize) -> String {
-    let mut out = String::new();
-    let mut start = 0;
-    for c in line.chars() {
-        let end = start + width(c);
-        if start >= left + columns {
+pub(crate) fn line_view(line: &str, left: usize, columns: usize) -> Cow<'_, str> {
+    let right = left + columns;
+    let limit = right.min(line.len());
+    let mut start = printable_ascii_prefix(&line.as_bytes()[..limit]);
+    let visible = &line[left.min(start)..start];
+    if start == limit {
+        return Cow::Borrowed(visible);
+    }
+    let mut out = visible.to_owned();
+    for c in line[start..].chars() {
+        if start >= right {
             break;
         }
-        if end > left || (start >= left && start == end) {
-            if c == '\t' || start < left || end > left + columns {
-                out.extend(std::iter::repeat_n(
-                    ' ',
-                    end.min(left + columns) - start.max(left),
-                ));
+        let end = start + width(c);
+        if start >= left || end > left {
+            if c == '\t' || start < left || end > right {
+                out.extend(std::iter::repeat_n(' ', end.min(right) - start.max(left)));
             } else {
                 out.push(if c.is_control() { '�' } else { c });
             }
         }
         start = end;
     }
-    out
+    Cow::Owned(out)
 }
 
 impl Document {
     pub fn new(text: &str) -> Self {
         // Normalize a uniformly CRLF file in memory. For a mixed file leave every original
         // carriage return in place, so editing one line never rewrites its neighbours.
-        let crlf =
-            text.contains("\r\n") && text.matches("\r\n").count() == text.matches('\n').count();
+        let crlf = text.contains('\n')
+            && text
+                .match_indices('\n')
+                .all(|(i, _)| text[..i].ends_with('\r'));
+        let newline = if crlf { "\r\n" } else { "\n" };
         Self {
-            lines: text
-                .split(if crlf { "\r\n" } else { "\n" })
-                .map(str::to_owned)
-                .collect(),
-            newline: if crlf { "\r\n" } else { "\n" },
+            lines: text.split(newline).map(str::to_owned).collect(),
+            newline,
             base: version(text.as_bytes()),
             dirty: false,
             disk_changed: false,
@@ -106,14 +113,13 @@ impl Document {
             self.byte += text.len();
             return;
         }
-        let text = text.replace("\r\n", "\n").replace('\r', "\n");
-        let mut lines = text.split('\n');
+        let mut lines = text.split("\r\n").flat_map(|part| part.split(['\r', '\n']));
         let tail = self.lines[self.row].split_off(self.byte);
         self.lines[self.row].push_str(lines.next().unwrap());
-        let count = lines.clone().count();
+        let previous_len = self.lines.len();
         self.lines
             .splice(self.row + 1..self.row + 1, lines.map(str::to_owned));
-        self.row += count;
+        self.row += self.lines.len() - previous_len;
         self.byte = self.lines[self.row].len();
         self.lines[self.row].push_str(&tail);
     }
@@ -206,6 +212,23 @@ mod tests {
     use super::*;
     use crate::files::tests::Fixture;
     use std::fs;
+
+    #[test]
+    fn paste_normalizes_only_the_inserted_line_endings() {
+        let mut doc = Document::new("first\r\nend\n");
+        doc.place(1, 1);
+        doc.insert("a\r\nb\rc\nd\r");
+        assert_eq!(doc.lines(), ["first\r", "ea", "b", "c", "d", "nd", ""]);
+        assert_eq!(doc.cursor(), (5, 0));
+    }
+
+    #[test]
+    fn horizontal_clipping_preserves_mixed_width_columns() {
+        let text = "abc中\tz\r";
+        assert_eq!(line_view(text, 1, 3), "bc ");
+        assert_eq!(line_view(text, 4, 7), "     z�");
+        assert_eq!(line_view(text, 11, 8), "");
+    }
 
     #[test]
     fn multiline_edit_keeps_crlf_and_refuses_a_concurrent_agent_write() {
