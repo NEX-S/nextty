@@ -99,6 +99,7 @@ pub fn run(client: Client, config: Config) -> io::Result<()> {
     let mut frontend = Frontend::new(client, size, config)?;
     // One frame or one clipboard chunk at a time; a slow SSH link never queues more frames.
     let mut output = ENTER.to_vec();
+    let mut written = 0;
     frontend
         .client
         .send(Action::Resize(frontend.layout().view))?;
@@ -125,9 +126,13 @@ pub fn run(client: Client, config: Config) -> io::Result<()> {
                 }
             }
             if !output.is_empty() {
-                match stdout.write(&output) {
+                match stdout.write(&output[written..]) {
                     Ok(count) => {
-                        output.drain(..count);
+                        written += count;
+                        if written == output.len() {
+                            output.clear();
+                            written = 0;
+                        }
                     }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
                     // The host terminal went away.
@@ -281,8 +286,7 @@ struct Layout {
     view: WindowSize,
     /// The window without its tab row and footer; previews float over it.
     canvas: Rect,
-    /// Columns the file panel takes on the left.
-    left: u16,
+    panels: crate::ui::PanelLayout,
     files: Rect,
     preview: Rect,
     agent: Rect,
@@ -299,8 +303,9 @@ struct Frontend {
     frame: Option<Grid>,
     /// The frame before `frame`, kept to reuse its allocation and to diff against.
     spare: Option<Grid>,
-    /// The snapshot of the last full draw, if nothing overlaid the panes.
-    drawn: Option<Snapshot>,
+    /// The previous frame had no transient overlay to erase.
+    unobstructed: bool,
+    panel_cursor: Option<(u16, u16)>,
     ui: Ui,
     config: Config,
     paste: Option<PasteTarget>,
@@ -319,7 +324,8 @@ impl Frontend {
             screen_dirty: false,
             frame: None,
             spare: None,
-            drawn: None,
+            unobstructed: false,
+            panel_cursor: None,
             ui: Ui::new()?,
             config,
             paste: None,
@@ -330,21 +336,12 @@ impl Frontend {
 
     fn layout(&self) -> Layout {
         let (columns, rows) = (self.size.num_cols, self.size.num_lines);
-        let mut agent = if self.ui.agent.open {
-            (columns / 2).clamp(20, 80).min(columns.saturating_sub(2))
-        } else {
-            0
-        };
-        let available = columns - agent;
-        let mut panels = crate::ui::PanelLayout::new(available, available, self.ui.files_open);
-        if self.ui.expand_diff(panels.terminal_columns) {
-            agent = 0;
-            panels = crate::ui::PanelLayout::new(columns, columns, false);
-        }
+        let panels = self.ui.panels(columns, None);
+        let agent = panels.agent_width;
         let monitor = &self.ui.resources;
         let chrome = monitor.rows(rows.saturating_sub(2)) + if monitor.open { 2 } else { 1 };
         let body = rows.saturating_sub(chrome + 1);
-        let document = crate::file_panel::document_rows(body, self.ui.file_preview_open());
+        let document = crate::file_panel::document_rows(body, panels.document);
         let view = WindowSize {
             num_cols: panels.terminal_columns,
             num_lines: (body + 1 - document).max(2),
@@ -353,7 +350,7 @@ impl Frontend {
         let canvas = rect(0, 1, columns, rows.saturating_sub(2));
         Layout {
             view,
-            left: panels.file_width,
+            panels,
             canvas,
             files: rect(0, 1, panels.file_width, body),
             preview: rect(panels.file_width, 1, panels.terminal_columns, document),
@@ -520,7 +517,7 @@ impl Frontend {
             Area::Monitor
         } else if layout.agent.contains(column, row) {
             Area::Agent
-        } else if column < layout.left || layout.preview.contains(column, row) {
+        } else if column < layout.files.cols || layout.preview.contains(column, row) {
             Area::Files
         } else {
             Area::Terminal
@@ -528,7 +525,7 @@ impl Frontend {
         match area {
             Area::Terminal => (
                 area,
-                column.saturating_sub(layout.left),
+                column.saturating_sub(layout.files.cols),
                 row.saturating_sub(layout.preview.rows),
             ),
             Area::Monitor => (area, column, row - top - 1),
@@ -549,11 +546,8 @@ impl Frontend {
         if self.ui.resources.dragging && kind == PointerKind::Motion {
             let rows = self.size.num_lines.saturating_sub(row + 2);
             self.dirty |= moved;
-            return if self.ui.resources.resize(rows, self.size.num_lines - 2) {
-                self.resize()
-            } else {
-                Ok(())
-            };
+            self.dirty |= self.ui.resources.resize(rows, self.size.num_lines - 2);
+            return Ok(());
         }
         let (area, column, row) = self.locate(column, row);
         // Motion within the terminal only affects hover. Drawing already checks both
@@ -621,7 +615,7 @@ impl Frontend {
                     CursorShape::Beam => 6,
                     _ => 2,
                 };
-                let column = x + u32::from(layout.left) + 1;
+                let column = x + u32::from(layout.files.cols) + 1;
                 return write!(
                     output,
                     "\x1b[0m\x1b[{shape} q\x1b[{};{column}H\x1b[?25h",
@@ -677,13 +671,13 @@ impl Frontend {
     }
 
     fn input(&mut self, event: Input) -> io::Result<()> {
-        let panels = self.ui.panel_state();
+        let view = self.layout().view;
         match event {
             Input::Mouse(pointer) => self.mouse(pointer)?,
             event => self.dispatch(event)?,
         }
         self.uncover_focus();
-        if panels != self.ui.panel_state() {
+        if view != self.layout().view {
             self.resize()?;
         }
         Ok(())
@@ -697,7 +691,8 @@ impl Frontend {
                 self.dirty = true;
                 return Ok(());
             }
-            if self.ui.alt(&mut self.client, char::from(key))? {
+            let panels = self.layout().panels;
+            if self.ui.alt(&mut self.client, char::from(key), panels)? {
                 self.dirty = true;
                 return Ok(());
             }
@@ -772,12 +767,12 @@ impl Frontend {
         output.write_all(b"\x1b[?2026h")?;
         let Layout {
             view: size,
-            left,
             preview,
             files,
             agent,
             ..
         } = self.layout();
+        let left = files.cols;
         let host_columns = size.num_cols + left;
         let screen = rect(0, 0, self.size.num_cols, self.size.num_lines);
         let (foreground, background) = (self.config.foreground, self.config.background);
@@ -788,23 +783,18 @@ impl Frontend {
             crate::context::object_at(self.client.screens().get(&pane)?, point)
                 .map(|object| (pane, object.range))
         });
-        let plain = hovered.is_none()
+        let unobstructed = hovered.is_none()
             && object.is_none()
-            && !(self.ui.resources.open
-                || self.ui.files_open
-                || self.ui.diff.is_some()
-                || self.ui.agent.open
-                || self.ui.search.open
-                || self.ui.close_prompt.is_some());
+            && self.ui.agent.active().context.preview.is_none()
+            && !self.ui.search.open
+            && !self.ui.modal();
         // Terminal output alone repaints only the rows the screens report as damaged.
-        let incremental = plain
+        let incremental = self.unobstructed
+            && unobstructed
             && !self.dirty
             && self.frame.is_some()
-            && self.spare.is_some()
-            && self
-                .drawn
-                .as_ref()
-                .is_some_and(|drawn| same_view(drawn, snapshot));
+            && self.spare.is_some();
+        self.unobstructed = unobstructed;
         let (mut frame, mut previous) = if incremental {
             (self.frame.take().unwrap(), self.spare.take())
         } else {
@@ -813,7 +803,6 @@ impl Frontend {
                 .take()
                 .unwrap_or_else(|| Grid::new(screen, foreground, background));
             frame.reset(screen, foreground, background);
-            self.drawn = plain.then(|| snapshot.clone());
             let pointer = self.pointer.filter(|&(_, row)| row == 0);
             let pointer = pointer.map(|(column, _)| column);
             let config = &self.config;
@@ -821,15 +810,18 @@ impl Frontend {
                 &mut frame,
                 &mut self.ui,
                 snapshot,
-                host_columns,
+                self.size.num_cols,
                 pointer,
                 config,
             );
             (frame, self.frame.take())
         };
-        let mut damage = Vec::new();
+        if incremental {
+            frame.damage.resize(frame.rows.len(), false);
+            frame.damage.fill(false);
+        }
         for pane in &snapshot.panes {
-            if files.rows == 0 {
+            if files.rows == 0 || agent.x == 0 {
                 break;
             }
             let Some(screen) = self.client.screens().get(&pane.id) else {
@@ -839,25 +831,52 @@ impl Frontend {
                 .screen_lines()
                 .min(usize::from(pane.rect.rows))
                 .min(usize::from(size.num_lines.saturating_sub(pane.rect.y)));
+            let top = usize::from(preview.rows + pane.rect.y);
+            let scroll = screen.scrolled;
+            // ANSI scroll margins span the entire host width, including any sidebars.
+            let full_width = size.num_cols == self.size.num_cols
+                && pane.rect.x == 0
+                && pane.rect.cols == self.size.num_cols
+                && screen.columns() == usize::from(self.size.num_cols);
+            let shift = incremental
+                && full_width
+                && scroll != 0
+                && scroll < rows
+                && rows == screen.screen_lines();
+            if shift {
+                let bottom = top + rows;
+                write!(output, "\x1b[{};{bottom}r\x1b[{scroll}S\x1b[r", top + 1)?;
+                frame.rows[top..bottom].rotate_left(scroll);
+                // The host filled these rows with its own default colors.
+                for row in &mut frame.rows[bottom - scroll..bottom] {
+                    row.cells.fill(Cell::default());
+                }
+            }
             let object = object
                 .filter(|(id, _)| *id == pane.id)
                 .map(|(_, range)| range);
             for row in 0..rows {
                 if incremental {
-                    if !screen.dirty[row] {
+                    if !screen.dirty[row] && (scroll == 0 || shift) {
                         continue;
                     }
                     // Panes side by side share a host row; keep its old cells once.
-                    let y = usize::from(pane.rect.y) + row;
-                    if !damage.contains(&y) {
-                        previous.as_mut().unwrap().rows[y].clone_from(&frame.rows[y]);
-                        damage.push(y);
+                    let y = top + row;
+                    if !frame.damage[y] {
+                        let old = &mut previous.as_mut().unwrap().rows[y];
+                        if full_width {
+                            std::mem::swap(old, &mut frame.rows[y]);
+                            frame.rows[y].used = 0;
+                        } else {
+                            old.clone_from(&frame.rows[y]);
+                        }
+                        frame.damage[y] = true;
                     }
                 }
                 let highlight = hovered.is_some_and(|(id, block)| {
                     id == pane.id
                         && screen
-                            .row_output(pane, row)
+                            .row_output(row)
                             .is_some_and(|current| current.id == block)
                 });
                 let painted = (highlight, object);
@@ -872,15 +891,29 @@ impl Frontend {
                 );
             }
         }
-        let mut cursor = None;
         if !incremental {
+            self.panel_cursor = None;
             draw_separators(&mut frame, snapshot, size, left, preview.rows);
+            if self.ui.terminal_input()
+                && let Some((x, y, mark)) = crate::ui::focus_mark(snapshot)
+                && x < size.num_cols
+                && y < size.num_lines
+            {
+                frame.text(
+                    x + left,
+                    y + preview.rows,
+                    1,
+                    mark,
+                    crate::panel::ACCENT,
+                    background,
+                );
+            }
             self.draw_resources(&mut frame);
             if files.rows != 0 && (files.cols != 0 || preview.rows != 0) {
                 self.draw_files(&mut frame);
             }
             if agent.cols != 0 && agent.rows != 0 {
-                cursor = self.draw_agent(&mut frame)?;
+                self.panel_cursor = self.draw_agent(&mut frame)?;
             }
             if self.ui.search.open {
                 let columns = self.size.num_cols;
@@ -890,7 +923,7 @@ impl Frontend {
                     .display("", usize::from(columns.saturating_sub(2)));
                 let label = [" ", &label].concat();
                 frame.text(0, 0, columns, &label, foreground, crate::panel::CHROME);
-                cursor = Some((caret as u16 + 1, 0));
+                self.panel_cursor = Some((caret as u16 + 1, 0));
             }
             let (columns, rows) = (self.size.num_cols, self.size.num_lines);
             let pointer = self.pointer;
@@ -899,16 +932,15 @@ impl Frontend {
                     grid.border(crate::panel::mix_color(foreground, background, 64));
                 }
                 frame.blit(&grid);
-                cursor = None;
+                self.panel_cursor = None;
             }
         }
-        frame.damage = incremental.then_some(damage);
         frame.ansi(output, previous.as_ref())?;
         let (_, screens) = self.client.snapshot_and_screens_mut().unwrap();
         for screen in screens.values_mut() {
             screen.reset_damage();
         }
-        self.draw_cursor(output, cursor)?;
+        self.draw_cursor(output, self.panel_cursor)?;
         self.spare = previous;
         self.frame = Some(frame);
         output.write_all(b"\x1b[?2026l")
@@ -946,17 +978,6 @@ impl Frontend {
     }
 }
 
-/// Whether two snapshots draw the same; input generations, prompts and process data change per keystroke.
-fn same_view(a: &Snapshot, b: &Snapshot) -> bool {
-    (&a.name, a.controller, a.focused, a.active_tab, &a.tabs)
-        == (&b.name, b.controller, b.focused, b.active_tab, &b.tabs)
-        && a.panes.len() == b.panes.len()
-        && a.panes.iter().zip(&b.panes).all(|(a, b)| {
-            (a.id, a.tab, a.rect, &a.title, &a.cwd, &a.blocks)
-                == (b.id, b.tab, b.rect, &b.title, &b.cwd, &b.blocks)
-        })
-}
-
 /// Draws the tab row, lit at the hovered `pointer` column.
 fn draw_tabs(
     frame: &mut Grid,
@@ -968,41 +989,29 @@ fn draw_tabs(
 ) {
     let row = crate::ui::tab_row_color(config);
     frame.text(0, 0, columns, "", MUTED, row);
-    let status = if snapshot.controller {
-        ""
-    } else {
-        "Read-only  "
-    };
-    ui.paint_tabs(
-        snapshot,
-        columns,
-        status,
-        pointer,
-        config,
-        |part| match part {
-            TabPart::Tab { x, width, color } => match config.tab_style {
-                TabStyle::Angled => {
-                    frame.text(x, 0, 1, "◢", color, row);
-                    frame.text(x + 1, 0, width - 2, "", color, color);
-                    frame.text(x + width - 1, 0, 1, "◣", color, row);
-                }
-                TabStyle::Flat => frame.text(x, 0, width, "", color, color),
-            },
-            TabPart::Text {
-                x,
-                width,
-                text,
-                color,
-                background,
-            } => frame.text(x, 0, width, text, color, background),
-            TabPart::Underline { x, width, color } => {
-                for column in usize::from(x)..usize::from(x + width) {
-                    frame.rows[0].cells[column].flags.insert(Flags::UNDERLINE);
-                    frame.rows[0].extra_mut(column).underline_color = Some(rgb(color));
-                }
+    ui.paint_tabs(snapshot, columns, pointer, config, |part| match part {
+        TabPart::Tab { x, width, color } => match config.tab_style {
+            TabStyle::Angled => {
+                frame.text(x, 0, 1, "◢", color, row);
+                frame.text(x + 1, 0, width - 2, "", color, color);
+                frame.text(x + width - 1, 0, 1, "◣", color, row);
             }
+            TabStyle::Flat => frame.text(x, 0, width, "", color, color),
         },
-    );
+        TabPart::Text {
+            x,
+            width,
+            text,
+            color,
+            background,
+        } => frame.text(x, 0, width, text, color, background),
+        TabPart::Underline { x, width, color } => {
+            for column in usize::from(x)..usize::from(x + width) {
+                frame.rows[0].cells[column].flags.insert(Flags::UNDERLINE);
+                frame.rows[0].extra_mut(column).underline_color = Some(rgb(color));
+            }
+        }
+    });
 }
 
 fn paint_row(
@@ -1109,13 +1118,12 @@ fn draw_border(frame: &mut Grid, x: u16, y: u16, count: u16, vertical: bool) {
         } else {
             (x + step, y)
         };
-        if let Some(cell) = frame
-            .rows
-            .get_mut(usize::from(y))
-            .and_then(|row| row.cells.get_mut(usize::from(x)))
+        if let Some(row) = frame.rows.get_mut(usize::from(y))
+            && let Some(cell) = row.cells.get_mut(usize::from(x))
         {
             cell.c = if vertical { '│' } else { '─' };
             cell.fg = crate::panel::rgb(crate::panel::BORDER);
+            row.used = row.used.max(usize::from(x) + 1);
         }
     }
 }

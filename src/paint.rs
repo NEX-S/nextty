@@ -87,7 +87,7 @@ impl LineCache {
         let columns = term.columns();
         let selection = term.selection_range();
         // Lines that scrolled through since the previous frame; the cache shifts with them.
-        let scroll = std::mem::take(&mut term.scrolled).min(row_count);
+        let scroll = term.scrolled.min(row_count);
         if self.rows.len() != row_count || self.columns != columns {
             term.dirty.fill(true);
         }
@@ -112,7 +112,7 @@ impl LineCache {
         // its visibility without any PTY damage.
         let previous = self
             .block_cursor
-            .map(|(row, column)| (row.saturating_sub(scroll), column));
+            .and_then(|(row, column)| Some((row.checked_sub(scroll)?, column)));
         if previous != block_cursor {
             for (row, _) in previous.into_iter().chain(block_cursor) {
                 if let Some(dirty) = term.dirty.get_mut(row) {
@@ -406,6 +406,25 @@ mod tests {
         let run = unfocused.rows[1].runs.last().unwrap();
         assert_eq!(run.text.color, 0xccccccff);
         assert!(run.background.is_none());
+    }
+
+    #[test]
+    fn scrolling_moves_the_text_but_not_the_block_cursor() {
+        let mut core = core(8, 3, 0xcccccc, 0x202020);
+        let mut parser = Parser::new();
+        let mut screen = Screen::default();
+        let mut cache = LineCache::default();
+        parser.advance(&mut core, b"one\r\ntwo\r\nthree\r");
+        screen.apply(Update::capture_since(&core, None));
+        cache.update(&mut screen, true, false);
+        let known = crate::screen::FrameState::new(&core);
+        core.reset_damage();
+        parser.advance(&mut core, b"\nfour\r");
+        screen.apply(Update::capture_since(&core, Some(&known)));
+        let background = cache.update(&mut screen, true, false);
+        assert_eq!(cache.rows[1].text, "three");
+        assert_eq!(cache.rows[1].runs[0].text.color, 0xccccccff);
+        assert_eq!(cache.rows[2].runs[0].text.color, background);
     }
 
     #[test]

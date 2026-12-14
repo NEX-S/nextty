@@ -1,7 +1,7 @@
 use crate::config::Config;
 use crate::workspace::{AgentTool, ToolStatus};
 use nextty_agent_core::{ModelSettings, Options, Session, ToolCall, Update, WorkspaceTools};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     io,
     os::fd::{AsRawFd, OwnedFd, RawFd},
@@ -78,17 +78,28 @@ impl ToolRequest {
             Ok(())
         }
     }
-    pub fn respond(self, result: io::Result<String>) {
-        let _ = self.reply.send(
-            result
-                .and_then(|text| {
-                    if text.len() > TOOL_OUTPUT_LIMIT {
-                        return Err(io::Error::other("Terminal result exceeds 64 KiB"));
-                    }
-                    Ok(serde_json::from_str(&text)?)
-                })
-                .map_err(Into::into),
-        );
+    pub fn respond(self, observation: io::Result<Value>, facts: Option<Value>) {
+        let result = (|| {
+            let mut value = match observation {
+                Ok(value) => value,
+                Err(error) if facts.is_some() => json!({"observation_error":error.to_string()}),
+                Err(error) => return Err(error),
+            };
+            if let Some(facts) = &facts {
+                for (key, fact) in facts.as_object().unwrap() {
+                    value[key] = fact.clone();
+                }
+            }
+            if value.to_string().len() <= TOOL_OUTPUT_LIMIT {
+                return Ok(value);
+            }
+            let mut facts =
+                facts.ok_or_else(|| io::Error::other("Terminal result exceeds 64 KiB"))?;
+            facts["observation_error"] =
+                json!("Terminal observation exceeds 64 KiB; use read with a focused query");
+            Ok(facts)
+        })();
+        let _ = self.reply.send(result.map_err(Into::into));
     }
 }
 
@@ -99,6 +110,11 @@ struct Events {
 impl Events {
     fn push(&self, event: Event) {
         let mut queue = self.queue.lock().unwrap();
+        if let (Event::ReplyText(piece), Some(Event::ReplyText(text))) = (&event, queue.last_mut())
+        {
+            text.push_str(piece);
+            return;
+        }
         let wake = queue.is_empty();
         queue.push(event);
         drop(queue);
@@ -112,13 +128,19 @@ impl Events {
             Update::ReplyText(piece) => Event::ReplyText(piece),
             Update::ToolDetail { id, text } => Event::ToolDetail { id, text },
             Update::Session { .. } => Event::Message("Context", update.to_string()),
-            Update::Working { id, name, label } => Event::Tool {
+            Update::Working {
+                id,
+                name,
+                label,
+                timed,
+            } => Event::Tool {
                 id,
                 tool: AgentTool {
+                    elapsed_ms: timed.then_some(0),
+                    sampled_at: std::time::Instant::now(),
                     name,
                     label,
                     status: ToolStatus::Running,
-                    elapsed_ms: None,
                     exit_code: None,
                 },
             },
@@ -388,10 +410,10 @@ fn dispatch(call: ToolCall, default_pane: u64, events: &Events, canceled: &Arc<A
 
 const TOOLS: &str = concat!(
     r#"[{"type":"function","name":"shell","#,
-    r#""description":"Submit one command only when the selected pane's latest shell_prompt is non-null, with no conflicting user input. For independent commands while the pane is occupied, use open_terminal and its returned new pane ID. Preserves the existing shell's cwd, environment, functions and jobs. Observes up to one second and returns command ID, bounded output and exit state; if running, also its live screen. Continue using terminal_read or input. input_queued and command ID survive observation errors; never repeat an uncertain submission without inspecting state.","#,
+    r#""description":"Submit one command only when the selected pane's latest shell_prompt is non-null, with no conflicting user input. Use a terminal for its shell state, live output, interaction or user handoff. For independent local work prefer run when available. If another terminal is needed, reuse a suitable pane or use open_terminal. Preserves the existing shell's cwd, environment, functions and jobs. Observes up to one second and returns command ID, bounded output and exit state; if running, also its live screen. Continue using terminal_read or input. input_queued and command ID survive observation errors; never repeat an uncertain submission without inspecting state.","#,
     r#""parameters":{"type":"object","properties":{"pane":{"type":"integer","description":"Pane ID from workspace context or terminal_read source workspace."},"command":{"type":"string"},"check":{"type":"boolean","description":"True for the acceptance command verifying the final edit. Wait for its exit status with terminal_read if needed."}},"required":["pane","command"],"additionalProperties":false}},"#,
     r#"{"type":"function","name":"input","#,
-    r#""description":"Send literal text or control characters only to the selected pane's current foreground program. For independent shell commands while it is occupied, use open_terminal and the returned new pane ID. Include Enter when submitting. Requires a previous screen observation of that pane and preserves user drafts. Observes screen activity up to 100 milliseconds, returning a fresh screen and outcome changed or timeout. Use this evidence before another read. input_queued confirms acceptance; activity does not prove readiness or completion. observation_error preserves acceptance when observation fails.","#,
+    r#""description":"Send literal text or control characters only to the selected pane's current foreground program. Never type an independent command into an occupied pane. Use local run when suitable, or another terminal. Include Enter when submitting. Requires a previous screen observation of that pane and preserves user drafts. Observes screen activity up to 100 milliseconds, returning a fresh screen and outcome changed or timeout. Use this evidence before another read. input_queued confirms acceptance; activity does not prove readiness or completion. observation_error preserves acceptance when observation fails.","#,
     r#""parameters":{"type":"object","properties":{"pane":{"type":"integer","description":"Pane ID from workspace context or read source workspace."},"text":{"type":"string"}},"required":["pane","text"],"additionalProperties":false}},"#,
     r#"{"type":"function","name":"terminal_read","#,
     r#""description":"Read without moving the user's viewport or selection. workspace lists panes across all tabs with directories, process and command state. screen returns live rows with original coordinates, wrapping and cursor; query retains matching context and visible input row. command reads one command ID's output and exit state; history reads retained main-screen text. Text returns a continuation cursor even at EOF; has_more means unread text in this snapshot, incomplete means missing evidence. Literal queries search forward from cursor (or retained start), selecting one bounded excerpt; cursor is its continuation position, not match coordinates. Queries are not streaming conditions. wait is seconds, 0 or omitted for immediate, up to 1800: command waits for completion, screen/history for activity. outcome is current/completed/changed/timeout. Command timeout includes a live screen for interactive prompts. Timeouts leave programs running. Express monitoring conditions in a command that exits when met, then wait on that command. History cannot recover evicted text or overwritten frames; stale cursors require fresh reads.","#,
@@ -405,7 +427,7 @@ const TOOLS: &str = concat!(
     r#""description":"Create a visible terminal tab in the selected source pane's directory without changing the user's focus. Returns the exact new pane ID and a fresh screen observation, waiting up to one second for an integrated shell prompt. Starts the default shell, without copying another shell's runtime environment, functions or jobs. The returned observation authorizes input; use shell only when shell_prompt is non-null. If startup is unfinished, continue with terminal_read. created and pane survive observation errors; never repeat confirmed creation. A failed/interrupted request without confirmation may have created the terminal; inspect workspace before repeating.","#,
     r#""parameters":{"type":"object","properties":{"pane":{"type":"integer","description":"Source pane whose directory is used for the new terminal tab. Use the returned new pane ID for subsequent commands."}},"required":["pane"],"additionalProperties":false}},"#,
     r#"{"type":"function","name":"read_file","#,
-    r#""description":"Read exact text from one regular UTF-8 file on the workspace daemon host. To list directory entries, use shell in an available shell pane. Returns at most 16 KiB, resolved path, byte offset, next_offset and has_more. Continue using next_offset; offsets belong to the current file contents. Native file access does not follow an ssh process running inside a local pane.","#,
+    r#""description":"Read exact text from one regular UTF-8 file on the workspace daemon host. For directory listings use a command on the correct host. Returns at most 16 KiB, resolved path, byte offset, next_offset and has_more. Continue using next_offset; offsets belong to the current file contents. Native file access does not follow an ssh process running inside a local pane.","#,
     r#""parameters":{"type":"object","properties":{"pane":{"type":"integer","description":"Filesystem context and base directory on the workspace daemon host; works while this pane is occupied, without PTY input."},"path":{"type":"string","description":"Regular UTF-8 file path, absolute or relative to the selected pane directory; not a directory."},"offset":{"type":"integer","minimum":0}},"required":["pane","path"],"additionalProperties":false}},"#,
     r#"{"type":"function","name":"search_files","#,
     r#""description":"Search literal file contents in a file or recursively in a directory on the workspace daemon host. Returns matching paths, 1-based lines and excerpts, bounded to 100 matches and 16 KiB. Searches UTF-8 regular files up to 8 MiB, skips binary files and symlink directories. truncated reports capped or clipped evidence; narrow path/query or use shell for a broader search. Does not build an index or modify files.","#,

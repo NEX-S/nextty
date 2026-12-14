@@ -65,7 +65,7 @@ fn drive(terminal: &mut Terminal, budget: &HistoryBudget, timeout: Duration) {
         let mut count = 0u64;
         unsafe { libc::read(fds[2].fd, (&raw mut count).cast(), 8) };
     }
-    terminal.step(fds[0].revents, fds[1].revents).unwrap();
+    terminal.step(fds[0].revents, fds[1].revents, true).unwrap();
 }
 
 fn wait_for(terminal: &mut Terminal, budget: &HistoryBudget, expected: char) {

@@ -5,7 +5,7 @@ pub(crate) mod markdown;
 pub mod owner;
 pub(crate) mod panel;
 
-use crate::agent::harness::{Event, Harness, MAX_READ_WAIT, TOOL_OUTPUT_LIMIT, Tool, ToolRequest};
+use crate::agent::harness::{Event, Harness, MAX_READ_WAIT, Tool, ToolRequest};
 use crate::config::Config;
 use crate::context::ContextItem;
 use crate::workspace::{
@@ -16,6 +16,7 @@ use nextty_agent_core::{EFFORTS, ModelSettings};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -41,7 +42,6 @@ pub(crate) struct Agent {
     messages: Vec<AgentMessage>,
     changes: Arc<Vec<AgentChange>>,
     changes_omitted: u32,
-    revision: u64,
     turn: u64,
     rewind: Option<String>,
     runtime: Option<Harness>,
@@ -55,8 +55,8 @@ pub(crate) struct Agent {
     pending_send: Option<AgentSend>,
     sent_context: BTreeMap<u64, Vec<ContextItem>>,
     dirty: bool,
-    published: Vec<usize>,
-    published_revision: Option<u64>,
+    // Only the last published message can grow. Any other edit invalidates this cursor.
+    published: Option<(usize, usize)>,
     published_changes: Arc<Vec<AgentChange>>,
 }
 
@@ -189,7 +189,7 @@ impl Agent {
         if !basket.is_empty() {
             target["attached_historical_snapshots"] = serde_json::to_value(basket)?;
         }
-        let activity = client.terminal_revision(pane)?;
+        let screen = client.pane_screen(pane)?;
         let view = pane_view(client, pane)?;
         let root = view
             .cwd
@@ -221,13 +221,13 @@ impl Agent {
                 self.settings(config),
             )?);
         }
-        let generation = view.input_generation;
         self.runtime
             .as_ref()
             .unwrap()
             .send(self.turn + 1, input, pane, target, root, rewind)?;
-        self.observed_input.insert(pane, generation);
-        self.observed_activity.insert(pane, activity);
+        self.observed_input
+            .insert(pane, screen.shell.input_generation);
+        self.observed_activity.insert(pane, screen.activity);
         if !basket.is_empty() {
             self.sent_context.insert(self.turn + 1, basket.to_vec());
         }
@@ -246,8 +246,7 @@ impl Agent {
         let cancel = self.operation.take().and_then(|operation| {
             // Queue known execution facts before abort publishes cancellation and wakes the worker.
             let action = cancel_action(&operation.stage);
-            let result = failed(&operation, io::ErrorKind::Interrupted.into());
-            operation.request.respond(result);
+            operation.respond(Err(io::ErrorKind::Interrupted.into()));
             action
         });
         if let Some(runtime) = &self.runtime {
@@ -281,7 +280,7 @@ impl Agent {
                         .find(|m| m.turn == self.turn && m.id.as_ref() == Some(&id))
                     {
                         message.text = text;
-                        self.revision += 1;
+                        self.published = None;
                     }
                 }
                 Event::Receipt {
@@ -301,11 +300,12 @@ impl Agent {
                     {
                         tool.status = status;
                         tool.elapsed_ms = elapsed_ms;
+                        tool.sampled_at = Instant::now();
                         tool.exit_code = exit_code;
                         if tool.name != "delegate" || message.text.is_empty() {
                             message.text = text;
                         }
-                        self.revision += 1;
+                        self.published = None;
                         if status == ToolStatus::Running
                             && let Some(key) = shell
                         {
@@ -337,7 +337,7 @@ impl Agent {
                     {
                         if message.text != text {
                             message.text = text;
-                            self.revision += 1;
+                            self.published = None;
                         }
                     } else {
                         self.message(role, text);
@@ -352,7 +352,7 @@ impl Agent {
                         self.message("Error", error);
                     } else {
                         self.messages.retain(|message| message.turn < turn);
-                        self.revision += 1;
+                        self.published = None;
                         self.turn += 1;
                         self.message("You", text);
                     }
@@ -362,8 +362,9 @@ impl Agent {
                         if let Some(tool) = &mut message.tool
                             && tool.status == ToolStatus::Running
                         {
+                            tool.elapsed_ms = tool.elapsed();
                             tool.status = ToolStatus::Interrupted;
-                            self.revision += 1;
+                            self.published = None;
                         }
                     }
                     self.running_shells.clear();
@@ -385,7 +386,7 @@ impl Agent {
             self.trim();
         }
         self.advance(client);
-        if let Some(snapshot) = client.snapshot() {
+        if client.snapshot().is_some() {
             self.running_shells.retain(|&(pane, cmd), (turn, id)| {
                 let Some(message) = self
                     .messages
@@ -396,26 +397,26 @@ impl Agent {
                     return false;
                 };
                 let tool = message.tool.as_mut().unwrap();
-                let block = snapshot
-                    .pane(pane)
-                    .and_then(|p| p.command_blocks.iter().find(|b| b.id == cmd));
+                let block = client
+                    .screens()
+                    .get(&pane)
+                    .and_then(|screen| screen.shell.commands.iter().find(|b| b.id == cmd));
                 let status = match block {
                     Some(b) if b.status.is_none() => ToolStatus::Running,
                     Some(b) if b.status == Some(0) => ToolStatus::Success,
                     Some(_) => ToolStatus::Failed,
                     None => ToolStatus::Interrupted,
                 };
-                let elapsed_ms = block.and_then(|b| b.elapsed_ms).or(tool.elapsed_ms);
                 let exit_code = block.and_then(|b| b.status);
                 if status != tool.status
-                    || elapsed_ms != tool.elapsed_ms
-                    || exit_code != tool.exit_code
+                    || (tool.elapsed_ms.is_none() && block.is_some_and(|b| b.elapsed_ms.is_some()))
                 {
+                    tool.elapsed_ms = block.and_then(|b| b.elapsed_ms).or_else(|| tool.elapsed());
+                    tool.sampled_at = Instant::now();
                     tool.status = status;
-                    tool.elapsed_ms = elapsed_ms;
                     tool.exit_code = exit_code;
                     self.dirty = true;
-                    self.revision += 1;
+                    self.published = None;
                 }
                 status == ToolStatus::Running
             });
@@ -423,24 +424,19 @@ impl Agent {
         Ok(())
     }
 
-    /// The transcript changes since the last patch; after a revision change, all of it.
     fn patch(&mut self) -> AgentModelPatch {
-        let reset = self.published_revision != Some(self.revision);
-        let (start, prefix_bytes) = if !reset {
-            let start = self
-                .published
-                .iter()
-                .zip(&self.messages)
-                .position(|(length, message)| *length != message.text.len())
-                .unwrap_or(self.published.len().min(self.messages.len()));
-            (start, self.published.get(start).copied().unwrap_or(0))
-        } else {
-            let messages = &self.messages;
-            self.sent_context
-                .retain(|turn, _| messages.iter().any(|message| message.turn == *turn));
-            (0, 0)
+        let (start, prefix_bytes) = match self.published {
+            Some((count, bytes)) if count > 0 && self.messages[count - 1].text.len() != bytes => {
+                (count - 1, bytes)
+            }
+            Some((count, _)) => (count, 0),
+            None => {
+                self.sent_context
+                    .retain(|turn, _| self.messages.iter().any(|m| m.turn == *turn));
+                (0, 0)
+            }
         };
-        let patch = AgentModelPatch {
+        let mut patch = AgentModelPatch {
             session: self.id,
             busy: self.busy,
             start: start as u32,
@@ -460,8 +456,13 @@ impl Agent {
                 .then(|| self.changes.clone()),
             changes_omitted: self.changes_omitted,
         };
-        self.published = self.messages.iter().map(|m| m.text.len()).collect();
-        self.published_revision = Some(self.revision);
+        for tool in patch.messages.iter_mut().filter_map(|m| m.tool.as_mut()) {
+            tool.sample();
+        }
+        self.published = Some((
+            self.messages.len(),
+            self.messages.last().map_or(0, |m| m.text.len()),
+        ));
         self.published_changes.clone_from(&self.changes);
         self.dirty = false;
         patch
@@ -487,7 +488,7 @@ impl Agent {
                 break;
             };
             bytes -= self.messages.remove(index).text.len();
-            self.revision += 1;
+            self.published = None;
         }
         if bytes > TRANSCRIPT_LIMIT {
             let index = self
@@ -496,9 +497,12 @@ impl Agent {
                 .position(|m| m.role != "You")
                 .unwrap_or(0);
             let message = &mut self.messages[index];
-            let start = message.text.ceil_char_boundary(bytes - TRANSCRIPT_LIMIT);
+            // Leave room for streaming deltas before the next full transcript patch.
+            let start = message
+                .text
+                .ceil_char_boundary((bytes - TRANSCRIPT_LIMIT).max(16 * 1024));
             message.text.drain(..start);
-            self.revision += 1;
+            self.published = None;
         }
     }
 }
@@ -520,36 +524,28 @@ fn pane_view(client: &Client, pane: u64) -> io::Result<&PaneView> {
 }
 
 fn terminal_observation(client: &Client, pane: u64, query: Option<&str>) -> io::Result<Value> {
-    let snapshot = client
-        .snapshot()
-        .ok_or_else(|| io::Error::other("No workspace"))?;
-    let view = snapshot
-        .pane(pane)
-        .ok_or_else(|| io::Error::other("Pane no longer exists in this tab"))?;
-    let screen = client
-        .screens()
-        .get(&pane)
-        .ok_or_else(|| io::Error::other("No screen for pane"))?;
-    let mut observation = pane_context(view);
+    let view = pane_view(client, pane)?;
+    let screen = client.pane_screen(pane)?;
+    let mut observation = pane_context(view, &screen.shell);
     observation["history_rows"] = json!(screen.history);
     observation["screen"] = crate::agent::context::shape(screen, query);
     Ok(observation)
 }
 
-fn pane_context(view: &PaneView) -> Value {
+fn pane_context(view: &PaneView, shell: &crate::screen::ShellState) -> Value {
     json!({
-        "pane":view.id,"tab":view.tab,"title":view.title,"cwd":view.cwd,
-        "input_generation":view.input_generation,"shell_prompt":view.shell_prompt,
+        "pane":view.id,"tab":view.tab,"title":view.title,"cwd":view.cwd.as_deref().and_then(Path::to_str),
+        "input_generation":shell.input_generation,"shell_prompt":shell.prompt,
         "process":{
             "foreground_pgid":view.process.foreground_pgid,
             "foreground_scope":"pty_process_group_leader",
-            "foreground_executable":view.process.foreground_executable,
+            "foreground_executable":view.process.foreground_executable.as_deref().and_then(Path::to_str),
             "foreground_argv":view.process.foreground_argv,
-            "foreground_cwd":view.process.foreground_cwd,
+            "foreground_cwd":view.process.foreground_cwd.as_deref().and_then(Path::to_str),
             "sampled_at_ms":view.process.sampled_at_ms,
             "unavailable":view.process.unavailable,
         },
-        "command_blocks":view.command_blocks.iter().rev().map(|b| json!({
+        "command_blocks":shell.commands.iter().rev().map(|b| json!({
             "id":b.id,"has_output":b.has_output,"exit_code":b.status,"output_incomplete":!b.complete,
         })).collect::<Vec<_>>(),
     })
@@ -563,7 +559,9 @@ fn workspace_context(client: &Client) -> io::Result<Value> {
         "workspace":snapshot.name,"active_tab":snapshot.active_tab,
         "connection":if client.is_remote() {"ssh"} else {"local"},
         "ssh_target":client.remote_target(),
-        "panes":snapshot.panes.iter().map(pane_context).collect::<Vec<_>>(),
+        "panes":snapshot.panes.iter().map(|view| {
+            Ok(pane_context(view, &client.pane_screen(view.id)?.shell))
+        }).collect::<io::Result<Vec<_>>>()?,
     }))
 }
 
@@ -572,6 +570,27 @@ static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 struct Operation {
     request: ToolRequest,
     stage: Stage,
+}
+
+impl Operation {
+    // Acknowledgements survive cancellation, missing frames and oversized observations.
+    fn respond(self, observation: io::Result<Value>) {
+        let facts = match self.stage {
+            Stage::NewTerminalOutput { .. } => {
+                Some(json!({"created":true,"pane":self.request.pane}))
+            }
+            Stage::InputOutput { .. } => Some(json!({"input_queued":true})),
+            Stage::Command { command, .. }
+            | Stage::Read {
+                command: Some(command),
+                ..
+            } if self.request.tool == Tool::Shell => {
+                Some(json!({"input_queued":true,"command":command}))
+            }
+            _ => None,
+        };
+        self.request.respond(observation, facts);
+    }
 }
 
 enum Stage {
@@ -635,7 +654,7 @@ impl Agent {
     fn start(&mut self, request: ToolRequest, stage: io::Result<Stage>) {
         match stage {
             Ok(stage) => self.operation = Some(Operation { request, stage }),
-            Err(error) => request.respond(Err(error)),
+            Err(error) => request.respond(Err(error), None),
         }
     }
 
@@ -674,7 +693,7 @@ impl Agent {
 
     fn begin_ready(&mut self, request: ToolRequest, client: &mut Client) {
         if request.tool == Tool::Read && request.input["source"] == "workspace" {
-            request.respond(workspace_context(client).map(|context| context.to_string()));
+            request.respond(workspace_context(client), None);
             return;
         }
         let stage = (|| {
@@ -682,22 +701,19 @@ impl Agent {
             match request.tool {
                 Tool::Shell | Tool::Input => {
                     let shell = request.tool == Tool::Shell;
-                    let view = pane_view(client, pane)?;
+                    let screen = client.pane_screen(pane)?;
                     let field = if shell { "command" } else { "text" };
                     let text = request.input[field]
                         .as_str()
                         .ok_or_else(|| io::Error::other(format!("Missing string {field}")))?;
                     let prompt = if shell {
-                        Some(view.shell_prompt.ok_or_else(|| io::Error::other("This pane has no untouched integrated shell prompt. Use input only to interact with its current foreground program. For independent shell commands, use open_terminal and the returned new pane ID."))?)
+                        Some(screen.shell.prompt.ok_or_else(|| io::Error::other("This pane has no untouched integrated shell prompt. Use input only to interact with its current foreground program. For independent shell commands, use open_terminal and the returned new pane ID."))?)
                     } else {
                         None
                     };
-                    let bracketed = client.screens().get(&pane).is_some_and(|screen| {
-                        screen.mode.contains(crate::core::Mode::BRACKETED_PASTE)
-                    });
                     let data = if !shell {
                         text.to_owned()
-                    } else if bracketed {
+                    } else if screen.mode.contains(crate::core::Mode::BRACKETED_PASTE) {
                         format!("\x1b[200~{text}\x1b[201~\r")
                     } else if text.chars().any(char::is_control) {
                         return Err(io::Error::other(
@@ -710,7 +726,7 @@ impl Agent {
                     let generation = self.observed_input.get(&pane).copied().ok_or_else(|| {
                         io::Error::other("Read the current terminal state before sending input")
                     })?;
-                    let before = client.screen_revision(pane)?;
+                    let before = screen.output_activity;
                     client.send(Action::AgentInput {
                         pane,
                         request: id,
@@ -754,7 +770,7 @@ impl Agent {
                             until: Instant::now() + wait,
                         })
                     } else if !wait.is_zero() || source == "screen" {
-                        let activity = client.terminal_revision(pane)?;
+                        let activity = client.pane_screen(pane)?.activity;
                         self.observed_activity.entry(pane).or_insert(activity);
                         Ok(Stage::Change {
                             until: Instant::now() + wait,
@@ -793,17 +809,17 @@ impl Agent {
                         text,
                         next_offset,
                         has_more,
-                    } => json!({"path":path,"offset":offset,"next_offset":next_offset,"has_more":has_more,"text":text}),
+                    } => json!({"path":path.to_str(),"offset":offset,"next_offset":next_offset,"has_more":has_more,"text":text}),
                     FileResult::Search {
                         path,
                         matches,
                         truncated,
                     } => json!({
-                        "path":path,"truncated":truncated,
-                        "matches":matches.into_iter().map(|found| json!({"path":found.path,"line":found.line,"text":found.text})).collect::<Vec<_>>(),
+                        "path":path.to_str(),"truncated":truncated,
+                        "matches":matches.into_iter().map(|found| json!({"path":found.path.to_str(),"line":found.line,"text":found.text})).collect::<Vec<_>>(),
                     }),
                     FileResult::Edited { mut change } => {
-                        let result = json!({"path":change.path,"written":true});
+                        let result = json!({"path":change.path.to_str(),"written":true});
                         if change.added != 0 || change.removed != 0 {
                             change.turn = self.turn;
                             change.tool_id = std::mem::take(&mut operation.request.id);
@@ -819,14 +835,12 @@ impl Agent {
                             change.truncated |= end != change.diff.len();
                             change.diff.truncate(end);
                             changes.push(change);
-                            self.revision += 1;
+                            self.dirty = true;
                         }
                         result
                     }
                 });
-                operation
-                    .request
-                    .respond(result.map(|result| result.to_string()));
+                operation.respond(result);
             }
             Response::AgentNewTab { result, .. } => match result {
                 Ok(pane) => {
@@ -836,7 +850,7 @@ impl Agent {
                     };
                     self.watch(operation, client);
                 }
-                Err(error) => operation.request.respond(Err(io::Error::other(error))),
+                Err(error) => operation.respond(Err(io::Error::other(error))),
             },
             Response::AgentInput { result, .. } => {
                 let Stage::Input {
@@ -856,28 +870,20 @@ impl Agent {
                         };
                         self.watch(operation, client);
                     }
-                    Ok(Some(command)) if operation.request.check().is_ok() => {
+                    Ok(Some(command)) => {
                         operation.stage = Stage::Command {
                             command,
                             until: Instant::now() + Duration::from_secs(1),
                         };
-                        self.operation = Some(operation);
+                        let result = operation.request.check().map(|()| None);
+                        self.settle(operation, result);
                     }
-                    Ok(Some(command)) => {
-                        let observation = self.observe(client, pane, None);
-                        operation
-                            .request
-                            .respond(Ok(queued_input(observation, Some(command))));
-                    }
-                    Err(error) => operation.request.respond(Err(io::Error::other(error))),
+                    Err(error) => operation.respond(Err(io::Error::other(error))),
                 }
             }
             Response::History { result, .. } => {
                 let Stage::Read {
-                    command,
-                    before,
-                    outcome,
-                    ..
+                    before, outcome, ..
                 } = operation.stage
                 else {
                     unreachable!()
@@ -918,26 +924,18 @@ impl Agent {
                     }
                     Ok(result)
                 });
-                let result = if operation.request.tool == Tool::Shell {
-                    Ok(queued_input(result, command))
-                } else {
-                    result.map(|result| result.to_string())
-                };
-                operation.request.respond(result);
+                operation.respond(result);
             }
             _ => unreachable!(),
         }
     }
 
     /// Keeps an operation that still waits; a finished or failed one answers its tool.
-    fn settle(&mut self, operation: Operation, result: io::Result<Option<String>>) {
+    fn settle(&mut self, operation: Operation, result: io::Result<Option<Value>>) {
         match result {
             Ok(None) => self.operation = Some(operation),
-            Ok(Some(text)) => operation.request.respond(Ok(text)),
-            Err(error) => {
-                let result = failed(&operation, error);
-                operation.request.respond(result);
-            }
+            Ok(Some(value)) => operation.respond(Ok(value)),
+            Err(error) => operation.respond(Err(error)),
         }
     }
 
@@ -953,10 +951,10 @@ impl Agent {
 
     fn observe(&mut self, client: &Client, pane: u64, query: Option<&str>) -> io::Result<Value> {
         let context = terminal_observation(client, pane, query)?;
+        let screen = client.pane_screen(pane)?;
         self.observed_input
-            .insert(pane, pane_view(client, pane)?.input_generation);
-        self.observed_activity
-            .insert(pane, client.terminal_revision(pane)?);
+            .insert(pane, screen.shell.input_generation);
+        self.observed_activity.insert(pane, screen.activity);
         Ok(context)
     }
 
@@ -972,7 +970,7 @@ impl Agent {
             self.begin_ready(operation.request, client);
             return;
         }
-        let result = (|| -> io::Result<Option<String>> {
+        let result = (|| -> io::Result<Option<Value>> {
             let pane = operation.request.pane;
             if let Err(error) = operation.request.check() {
                 if let Some(action) = cancel_action(&operation.stage) {
@@ -994,29 +992,26 @@ impl Agent {
             }
             match &operation.stage {
                 Stage::NewTerminalOutput { until } => {
-                    let view = pane_view(client, pane)?;
-                    if view.shell_prompt.is_some() || Instant::now() >= *until {
+                    let ready = client.pane_screen(pane)?.shell.prompt.is_some();
+                    if ready || Instant::now() >= *until {
                         let mut context = self.observe(client, pane, None)?;
-                        context["outcome"] = json!(if view.shell_prompt.is_some() {
-                            "current"
-                        } else {
-                            "timeout"
-                        });
-                        return Ok(Some(created_terminal(pane, Ok(context))));
+                        context["outcome"] = json!(if ready { "current" } else { "timeout" });
+                        return Ok(Some(context));
                     }
                 }
                 Stage::InputOutput { before, until } => {
-                    let changed = client.screen_revision(pane)? != *before;
+                    let changed = client.pane_screen(pane)?.output_activity != *before;
                     if changed || Instant::now() >= *until {
                         let mut context = self.observe(client, pane, None)?;
                         context["outcome"] = json!(if changed { "changed" } else { "timeout" });
-                        return Ok(Some(queued_input(Ok(context), None)));
+                        return Ok(Some(context));
                     }
                 }
                 Stage::Command { command, until } => {
-                    let view = pane_view(client, pane)?;
-                    let marker = view
-                        .command_blocks
+                    let marker = client
+                        .pane_screen(pane)?
+                        .shell
+                        .commands
                         .iter()
                         .find(|block| block.id == *command);
                     // Older completed commands fall outside the recent-status window.
@@ -1031,7 +1026,7 @@ impl Agent {
                     }
                 }
                 Stage::Change { until } => {
-                    let activity = client.terminal_revision(pane)?;
+                    let activity = client.pane_screen(pane)?.activity;
                     let changed = self
                         .observed_activity
                         .get(&pane)
@@ -1049,7 +1044,7 @@ impl Agent {
                             let query = operation.request.input["query"].as_str();
                             let mut context = self.observe(client, pane, query)?;
                             context["outcome"] = json!(outcome);
-                            return Ok(Some(context.to_string()));
+                            return Ok(Some(context));
                         }
                         self.observed_activity.insert(pane, activity);
                         operation.stage = read_output(client, &operation.request, None, outcome)?;
@@ -1070,54 +1065,6 @@ fn cancel_action(stage: &Stage) -> Option<Action> {
     }
 }
 
-// Accepted input, shell commands and created terminals survive a failed or interrupted observation.
-fn failed(operation: &Operation, error: io::Error) -> io::Result<String> {
-    let command = match operation.stage {
-        Stage::Command { command, .. }
-        | Stage::Read {
-            command: Some(command),
-            ..
-        } if operation.request.tool == Tool::Shell => Some(command),
-        _ => None,
-    };
-    if matches!(operation.stage, Stage::NewTerminalOutput { .. }) {
-        Ok(created_terminal(operation.request.pane, Err(error)))
-    } else if command.is_some() || matches!(operation.stage, Stage::InputOutput { .. }) {
-        Ok(queued_input(Err(error), command))
-    } else {
-        Err(error)
-    }
-}
-
-// Accepted input and created terminals survive a failed or oversized observation.
-fn with_facts(observation: io::Result<Value>, facts: Value) -> String {
-    let mut result =
-        observation.unwrap_or_else(|error| json!({"observation_error":error.to_string()}));
-    for (name, fact) in facts.as_object().unwrap() {
-        result[name] = fact.clone();
-    }
-    let text = result.to_string();
-    if text.len() <= TOOL_OUTPUT_LIMIT {
-        return text;
-    }
-    let mut facts = facts;
-    facts["observation_error"] =
-        json!("Terminal observation exceeds 64 KiB; use read with a focused query");
-    facts.to_string()
-}
-
-fn created_terminal(pane: u64, observation: io::Result<Value>) -> String {
-    with_facts(observation, json!({"created":true,"pane":pane}))
-}
-
-fn queued_input(observation: io::Result<Value>, command: Option<u64>) -> String {
-    let mut facts = json!({"input_queued":true});
-    if let Some(command) = command {
-        facts["command"] = json!(command);
-    }
-    with_facts(observation, facts)
-}
-
 fn read_output(
     client: &mut Client,
     request: &ToolRequest,
@@ -1127,7 +1074,7 @@ fn read_output(
     let cursor = serde_json::from_value(request.input["cursor"].clone())?;
     let id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
     let pane = request.pane;
-    let before = client.terminal_revision(pane)?;
+    let before = client.pane_screen(pane)?.activity;
     client.send(Action::ReadHistory {
         pane,
         request: id,
@@ -1146,33 +1093,6 @@ fn read_output(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn failed_or_oversized_observations_keep_only_the_acceptance_facts() {
-        let oversized = || Ok(json!({"screen":{"rows":[[0, "终".repeat(TOOL_OUTPUT_LIMIT / 3)]]}}));
-        let created = json!({"created":true,"pane":37});
-        for (text, facts) in [
-            (
-                created_terminal(37, Err(io::ErrorKind::Interrupted.into())),
-                created.clone(),
-            ),
-            (created_terminal(37, oversized()), created),
-            (
-                queued_input(oversized(), None),
-                json!({"input_queued":true}),
-            ),
-            (
-                queued_input(oversized(), Some(37)),
-                json!({"input_queued":true,"command":37}),
-            ),
-        ] {
-            assert!(text.len() <= TOOL_OUTPUT_LIMIT);
-            let mut result: Value = serde_json::from_str(&text).unwrap();
-            let error = result.as_object_mut().unwrap().remove("observation_error");
-            assert!(error.unwrap().is_string());
-            assert_eq!(result, facts);
-        }
-    }
 
     #[test]
     fn long_tool_loops_keep_the_current_user_message() {
@@ -1194,5 +1114,9 @@ mod tests {
         assert!(agent.messages.last().unwrap().text.ends_with("verified"));
         assert!(agent.messages.iter().map(|m| m.text.len()).sum::<usize>() <= TRANSCRIPT_LIMIT);
         assert!(agent.messages.len() <= 128);
+        agent.patch();
+        agent.messages.last_mut().unwrap().text.push_str(" OK");
+        agent.trim();
+        assert_eq!(agent.patch().messages[0].text, " OK");
     }
 }

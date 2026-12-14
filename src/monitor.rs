@@ -1,6 +1,6 @@
 use crate::input::keysym;
 use crate::panel::{ACCENT as GREEN, INK, MUTED};
-use crate::system_stats::{MIB, Process, ResourceTrend, SystemStats, dash, gib, percent};
+use crate::system_stats::{MIB, Process, ResourceTrend, SystemStats, Usage, dash, gib, percent};
 use crate::ui::TextField;
 use crate::width::{fit_label, scalar_width, text_width};
 use std::io;
@@ -21,6 +21,14 @@ fn trend_value(value: Option<f32>, unit: &str) -> String {
         "MiB/s" => format!("{v:.1} MiB/s"),
         _ => format!("{v:.1}{unit}"),
     })
+}
+
+fn capacity_readings(usage: Option<Usage>, available: &'static str) -> [(&'static str, String); 3] {
+    [
+        ("Used", dash(usage, |u| gib(u.used))),
+        (available, dash(usage, |u| gib(u.available))),
+        ("Total", dash(usage, |u| gib(u.total))),
+    ]
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -881,7 +889,7 @@ impl Monitor {
         match self.tab {
             Page::Cpu => {
                 let cores = &sample.cpu_cores;
-                let [load, wait, pressure, threads] = &sample.cpu_details;
+                let load = sample.load.as_ref();
                 let facts = [
                     (
                         "Cores",
@@ -889,15 +897,8 @@ impl Monitor {
                             n.to_string()
                         }),
                     ),
-                    (
-                        "Load 1m",
-                        load.1
-                            .split_ascii_whitespace()
-                            .next()
-                            .unwrap_or("—")
-                            .to_owned(),
-                    ),
-                    ("I/O wait", wait.1.clone()),
+                    ("Load 1m", dash(load, |l| l.averages[0].clone())),
+                    ("I/O wait", percent(sample.io_wait)),
                 ];
                 self.graph(&mut body, 0, "CPU usage", trends(0..1), &facts);
                 if expanded {
@@ -906,16 +907,16 @@ impl Monitor {
                         x,
                         y + 1,
                         w,
-                        &[load.clone(), pressure.clone(), threads.clone()],
+                        &[
+                            ("Load 1/5/15m", dash(load, |l| l.averages.join(" / "))),
+                            ("Pressure 10s", percent(sample.cpu_pressure)),
+                            ("Threads run/total", dash(load, |l| l.threads.clone())),
+                        ],
                     );
                 }
             }
             Page::Memory => {
-                let reading = [
-                    ("Used", dash(sample.memory, |u| gib(u.used))),
-                    ("Available", dash(sample.memory, |u| gib(u.available))),
-                    ("Total", dash(sample.memory, |u| gib(u.total))),
-                ];
+                let reading = capacity_readings(sample.memory, "Available");
                 self.graph(&mut body, 0, "Memory", trends(1..2), &reading);
                 if expanded {
                     let [free, cached, buffers] = sample.memory_counters;
@@ -932,25 +933,19 @@ impl Monitor {
                     );
                 }
             }
+            Page::Swap if sample.swap.is_some_and(|u| u.total == 0) => {
+                body.lines(x, 0, w, "Swap is disabled", MUTED);
+            }
             Page::Swap => {
-                if self.stats.swap_disabled() {
-                    body.lines(x, 0, w, "Swap is disabled", MUTED);
-                } else {
-                    let reading = [
-                        ("Used", dash(sample.swap, |u| gib(u.used))),
-                        ("Free", dash(sample.swap, |u| gib(u.available))),
-                        ("Total", dash(sample.swap, |u| gib(u.total))),
-                    ];
-                    self.graph(&mut body, 0, "Swap", trends(4..5), &reading);
-                    if expanded {
-                        self.graph(&mut body, details_y, "Paging traffic", trends(5..7), &[]);
-                    }
+                let reading = capacity_readings(sample.swap, "Free");
+                self.graph(&mut body, 0, "Swap", trends(4..5), &reading);
+                if expanded {
+                    self.graph(&mut body, details_y, "Paging traffic", trends(5..7), &[]);
                 }
             }
             Page::Disk => {
                 self.graph(&mut body, 0, "Disk throughput", trends(2..4), &[]);
                 if expanded {
-                    let [path, capacity, pressure, available] = self.stats.disk_details();
                     let y = if sample.disks.is_empty() {
                         body.lines(x, details_y, w, "No physical disks", MUTED)
                     } else {
@@ -964,7 +959,7 @@ impl Monitor {
                             .collect();
                         body.table(x, details_y, w, ["Device", "Read", "Write", "Busy"], &rows)
                     };
-                    body.details(x, y + 1, w, &[path, capacity, pressure, available]);
+                    body.details(x, y + 1, w, &self.stats.disk_details());
                 }
             }
             Page::Network => {

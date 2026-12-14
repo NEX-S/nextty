@@ -24,17 +24,11 @@ impl WorkspaceView {
         };
         let (cell, style) = (self.cell, self.config.tab_style);
         let columns = ((layout.width - self.control_width()) / cell.0) as u16;
-        let status = if self.client.is_remote() { "SSH" } else { "" };
         let pointer = (self.pointer.1 < layout.top).then(|| self.cell().0);
         let painter = &mut self.painter;
         let config = &self.config;
-        self.ui.paint_tabs(
-            snapshot,
-            columns,
-            status,
-            pointer,
-            config,
-            |part| match part {
+        self.ui
+            .paint_tabs(snapshot, columns, pointer, config, |part| match part {
                 TabPart::Tab { x, width, color } => {
                     let (x, width) = (f32::from(x) * cell.0, f32::from(width) * cell.0);
                     match style {
@@ -58,8 +52,7 @@ impl WorkspaceView {
                     let (x, width) = (f32::from(x) * cell.0, f32::from(width) * cell.0);
                     painter.rect(x, cell.1 - 2., width, 1., opaque(color));
                 }
-            },
-        );
+            });
         self.painter.clip(0., 0., 0., 0.)
     }
 

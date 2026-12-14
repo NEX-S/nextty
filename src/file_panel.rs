@@ -79,31 +79,36 @@ pub(crate) fn list(
     }
     let (x, width) = (rect.x + 1, rect.cols.saturating_sub(2));
     if let Some(query) = &files.query {
-        let (text, _) = query.label(preedit, usize::from(width));
-        grid.text(x, rect.y, width, &text, ACCENT, background);
+        if focused {
+            let (text, _) = query.label(preedit, usize::from(width));
+            grid.text(x, rect.y, width, &text, ACCENT, background);
+        } else {
+            grid.text(
+                x,
+                rect.y,
+                width,
+                &format!("⌕ {}", query.text),
+                muted,
+                background,
+            );
+        }
     }
     let rows = usize::from(layout.body.rows);
     let entries = files.scan.entries.iter().skip(layout.first).take(rows);
     for (index, entry) in (layout.first..).zip(entries) {
         let y = layout.body.y + (index - layout.first) as u16;
         let label = files.entry_label(entry, width);
-        if index != files.selection() {
-            grid.text(x, y, width, &label, muted, background);
-            continue;
+        let selected = index == files.selection();
+        let (color, paper) = match (selected, focused) {
+            (true, true) => (foreground, mix_color(foreground, background, MIX_SOFT)),
+            (true, false) => (muted, mix_color(foreground, background, 12)),
+            _ => (muted, background),
+        };
+        grid.text(x, y, width, &label, color, paper);
+        if selected && rect.cols > 1 {
+            let marker = if focused { ACCENT } else { muted };
+            grid.text(rect.x, y, 1, "▎", marker, paper);
         }
-        let (text, marker, weight) = if focused {
-            (foreground, ACCENT, MIX_SOFT)
-        } else {
-            (muted, muted, 12)
-        };
-        grid.text(x, y, width, &label, text, background);
-        grid.text(rect.x, y, 1, "▎", marker, background);
-        let row = Rect {
-            y,
-            rows: 1,
-            ..layout.body
-        };
-        grid.recolor(row, mix_color(foreground, background, weight));
     }
     let message = match &files.scan.error {
         Some(error) => Some((error.to_string(), DANGER)),
@@ -208,7 +213,7 @@ pub(crate) fn preview(files: &FileNav, rect: Rect, focused: bool, config: &Confi
 
 pub(crate) struct RecordedDiff {
     session: u64,
-    path: std::path::PathBuf,
+    pub path: std::path::PathBuf,
     edit: Option<(u64, String)>,
     rows: Vec<DiffLine>,
     digits: usize,
@@ -221,6 +226,44 @@ struct DiffLine {
     number: Option<usize>,
     mark: u8,
     text: String,
+    changed: std::ops::Range<usize>,
+}
+
+// A receipt lists removals, then additions. Pair lines in order within each run,
+// ignoring the metadata that can follow a line without a final newline.
+fn mark_changes(rows: &mut [DiffLine]) {
+    fn common(a: impl Iterator<Item = char>, b: impl Iterator<Item = char>) -> usize {
+        a.zip(b)
+            .take_while(|(x, y)| x == y)
+            .map(|(c, _)| c.len_utf8())
+            .sum()
+    }
+    for run in rows.split_mut(|r| r.mark == b' ' || r.mark == 0 && !r.text.starts_with("\\ ")) {
+        let Some(at) = run.iter().position(|r| r.mark == b'+') else {
+            continue;
+        };
+        let (old, new) = run.split_at_mut(at);
+        let removed = old.iter_mut().filter(|r| r.mark == b'-');
+        let added = new.iter_mut().filter(|r| r.mark == b'+');
+        for (a, b) in removed.zip(added) {
+            let prefix = common(a.text.chars(), b.text.chars());
+            let suffix = common(
+                a.text[prefix..].chars().rev(),
+                b.text[prefix..].chars().rev(),
+            );
+            if 2 * (prefix + suffix) < a.text.len().min(b.text.len())
+                || a.text[..prefix].trim().is_empty()
+                    && a.text[a.text.len() - suffix..].trim().is_empty()
+            {
+                continue;
+            }
+            let start = crate::editor::line_width(&a.text[..prefix]);
+            for line in [a, b] {
+                let middle = &line.text[prefix..line.text.len() - suffix];
+                line.changed = start..start + crate::editor::line_width(middle);
+            }
+        }
+    }
 }
 
 impl RecordedDiff {
@@ -237,6 +280,7 @@ impl RecordedDiff {
                 number,
                 mark,
                 text: text.to_owned(),
+                changed: 0..0,
             })
         };
         for (_, entry) in changes.iter().enumerate().filter(|(at, e)| {
@@ -281,6 +325,7 @@ impl RecordedDiff {
                 push(None, 0, "No line changes");
             }
         }
+        mark_changes(&mut rows);
         let digits = rows
             .iter()
             .filter_map(|row| row.number)
@@ -410,6 +455,14 @@ impl RecordedDiff {
                     fg,
                     paper,
                 );
+                let start = row.changed.start.saturating_sub(self.left);
+                let end = row.changed.end.saturating_sub(self.left).min(cols);
+                if start < end {
+                    g.recolor(
+                        rect(area.x + gutter + start as u16, y, (end - start) as u16, 1),
+                        mix_color(color, bg, 68),
+                    );
+                }
             } else {
                 g.text(area.x + 1, y, width, &row.text, muted, bg);
             }
@@ -429,6 +482,24 @@ impl RecordedDiff {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_marks_changed_cells_after_a_tab_and_horizontal_scroll() {
+        let change = crate::workspace::AgentChange {
+            diff: "@@ -1 +1 @@\n-\t中:红;\n+\t中:绿;\n".into(),
+            ..Default::default()
+        };
+        let mut diff = RecordedDiff::new(1, &[change], 0, false).unwrap();
+        diff.left = 6;
+        let grid = diff.grid(rect(3, 1, 10, 5), &Config::default());
+        for row in &grid.rows[2..4] {
+            let text = &row.cells[6..];
+            assert_eq!((text[0].c, text[3].c), (':', ';'));
+            assert_eq!(text[0].bg, text[3].bg);
+            assert_ne!(text[0].bg, text[1].bg);
+            assert_eq!(text[1].bg, text[2].bg);
+        }
+    }
 
     #[test]
     fn loaded_files_render_the_search_row_and_preview_text() {

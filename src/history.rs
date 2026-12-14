@@ -1,5 +1,5 @@
 //! Bounded, workspace-owned disk history. One writer thread owns every pane's archive and each
-//! workspace's byte budget; searches, reads and copies read finished segments on their own threads.
+//! workspace's byte budget; searches, reads and copies share the background I/O pool.
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
@@ -18,9 +18,9 @@ use crate::sys::notify;
 use crate::vt::{Color, NamedColor, Rgb};
 
 pub(crate) const HOT_ROWS: usize = 512;
-pub(crate) const BATCH: usize = 32;
+pub(crate) const BATCH: usize = 64;
 const SEGMENT_BYTES: u64 = 64 * 1024;
-const MAX_PENDING_APPENDS: usize = 8;
+const MAX_PENDING_APPENDS: usize = 4;
 
 /// Segment files of every pane of one workspace share this byte capacity.
 pub struct HistoryBudget {
@@ -151,7 +151,7 @@ impl Pane {
             .front()
             .map_or(self.end, |segment| segment.start)
     }
-    fn page(&mut self, start: u64, count: usize) -> io::Result<(u64, Vec<Row>)> {
+    fn page(&mut self, start: u64, count: usize, columns: usize) -> io::Result<(u64, Vec<Row>)> {
         let end = start.saturating_add(count as u64).min(self.end);
         let start = start.max(self.first()).min(end);
         let mut rows = Vec::new();
@@ -166,7 +166,9 @@ impl Pane {
                 None,
                 |item| {
                     if let Item::Row(_, row) = item {
-                        rows.push(row.clone());
+                        let mut visible = row.clone();
+                        visible.resize_width(columns);
+                        rows.push(visible);
                     }
                     Ok(false)
                 },
@@ -376,9 +378,9 @@ impl History {
             writer.panes[&id].reply(result.map(|()| Reply::Stored(rows)), wake);
         });
     }
-    pub fn page(&self, epoch: u64, start: u64, count: usize) {
+    pub fn page(&self, epoch: u64, start: u64, count: usize, columns: usize) {
         self.with_pane(move |pane| {
-            let result = pane.page(start, count);
+            let result = pane.page(start, count, columns);
             pane.reply(
                 result.map(|(start, rows)| Reply::Page { epoch, start, rows }),
                 true,
@@ -404,14 +406,9 @@ impl History {
                 .partition_point(|segment| segment.end <= first);
             let segments: Vec<_> = pane.segments.range(skip..).cloned().collect();
             let budget = pane.budget.clone();
-            let task = crate::sys::task(move || {
-                if sender.send(run(&budget.directory, &segments)).is_ok() {
-                    budget.notify();
-                }
+            crate::worker::background(budget.notification.clone(), sender, move || {
+                run(&budget.directory, &segments)
             });
-            if let Err(error) = task {
-                eprintln!("start history task: {error}");
-            }
         });
     }
     pub fn search(&self, search: HistorySearch, sender: mpsc::Sender<io::Result<SearchResult>>) {
@@ -1225,7 +1222,7 @@ pub(crate) mod tests {
         }
     }
     fn page(history: &mut History, start: u64, count: usize) -> (u64, Vec<Row>) {
-        history.page(1, start, count);
+        history.page(1, start, count, 80);
         wait(history, |reply| match reply {
             Reply::Page { start, rows, .. } => Some((start, rows)),
             _ => None,
@@ -1233,7 +1230,7 @@ pub(crate) mod tests {
     }
     /// The oldest retained row as announced once every earlier request has run.
     fn first(history: &mut History) -> u64 {
-        history.page(1, 0, 0);
+        history.page(1, 0, 0, 80);
         let mut first = 0;
         wait(history, |reply| match reply {
             Reply::First(announced) => {
@@ -1540,7 +1537,9 @@ pub(crate) mod tests {
             assert_eq!(actual, start);
             assert_eq!(page.len(), 32);
             for (actual, expected) in page.iter().zip(&rows[start as usize..]) {
-                assert_eq!(actual.cells, expected.cells);
+                let (stored, padding) = actual.cells.split_at(expected.cells.len());
+                assert_eq!(stored, expected.cells);
+                assert!(padding.iter().all(|cell| *cell == Cell::default()));
                 assert_eq!(actual.used(), expected.used());
                 assert_eq!(actual.wrapped, expected.wrapped);
                 assert_eq!(actual.extras(), expected.extras());

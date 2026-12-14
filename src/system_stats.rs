@@ -105,7 +105,9 @@ pub(crate) struct Sample {
     directory: Option<PathBuf>,
     branch: Option<String>,
     pub values: [Option<f32>; 7],
-    pub cpu_details: [(&'static str, String); 4],
+    pub load: Option<Load>,
+    pub io_wait: Option<f32>,
+    pub cpu_pressure: Option<f32>,
     /// Free, cached and buffer bytes.
     pub memory_counters: [Option<u64>; 3],
     pub memory_pressure: Option<f32>,
@@ -117,6 +119,21 @@ pub(crate) struct Sample {
     pub disks: Vec<Disk>,
     pub networks: Vec<Network>,
     pub processes: Vec<Process>,
+}
+
+pub(crate) struct Load {
+    pub averages: [String; 3],
+    pub threads: String,
+}
+
+impl Load {
+    fn parse(line: &str) -> Option<Self> {
+        let mut fields = line.split_ascii_whitespace().map(str::to_owned);
+        Some(Self {
+            averages: [fields.next()?, fields.next()?, fields.next()?],
+            threads: fields.next()?,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -151,6 +168,12 @@ pub(crate) fn gib(value: u64) -> String {
 }
 fn mib(rate: f64) -> f32 {
     (rate / MIB) as f32
+}
+
+/// No devices or an unsampled device means the total is unknown, not zero.
+fn total_rate(mut rates: impl Iterator<Item = Option<f32>>) -> Option<f32> {
+    let first = rates.next()??;
+    rates.try_fold(first, |sum, rate| Some(sum + rate?))
 }
 
 impl Network {
@@ -283,10 +306,6 @@ impl SystemStats {
             .filter(|_| self.sample.directory == self.directory)
     }
 
-    pub fn swap_disabled(&self) -> bool {
-        self.sample.swap.is_some_and(|usage| usage.total == 0)
-    }
-
     /// The history within `seconds` as (age in seconds, value), oldest first.
     fn points(
         &self,
@@ -320,10 +339,6 @@ impl SystemStats {
     }
 
     pub fn network_trends(&self, seconds: u32, network: Option<&Network>) -> Vec<ResourceTrend> {
-        fn total(mut values: impl Iterator<Item = Option<f32>>) -> Option<f32> {
-            let first = values.next()??;
-            values.try_fold(first, |sum, value| Some(sum + value?))
-        }
         ["RX", "TX"]
             .into_iter()
             .enumerate()
@@ -331,13 +346,13 @@ impl SystemStats {
                 name,
                 value: match network {
                     Some(network) => network.rates[index],
-                    None => total(self.sample.networks.iter().map(|n| n.rates[index])),
+                    None => total_rate(self.sample.networks.iter().map(|n| n.rates[index])),
                 },
                 points: self.points(seconds, |point| match network {
                     Some(network) => {
                         point.networks.iter().find(|(n, _)| *n == network.name)?.1[index]
                     }
-                    None => total(point.networks.iter().map(|(_, rates)| rates[index])),
+                    None => total_rate(point.networks.iter().map(|(_, rates)| rates[index])),
                 }),
                 unit: "MiB/s",
             })
@@ -389,21 +404,20 @@ impl Sampler {
         let old_cpu = std::mem::replace(&mut self.cpu, cpu);
         let busy = |new, old| share(new, old, 1).map(|idle| 100. - idle);
         let cpu_percent = old_cpu.zip(cpu).and_then(|(old, new)| busy(new, old));
-        let iowait = old_cpu.zip(cpu).and_then(|(old, new)| share(new, old, 2));
+        sample.io_wait = old_cpu.zip(cpu).and_then(|(old, new)| share(new, old, 2));
         let cores = std::mem::take(&mut self.cores);
-        let (mut load, mut tasks, mut pressure) = (None, None, [None; 3]);
         if expanded {
             for (name, new) in cpus {
                 let value = cores.get(name).and_then(|old| busy(new, *old));
                 sample.cpu_cores.push((name.to_owned(), value));
                 self.cores.insert(name.to_owned(), new);
             }
-            if let Some(text) = read("/proc/loadavg") {
-                let mut fields = text.split_ascii_whitespace();
-                load = Some(fields.by_ref().take(3).collect::<Vec<_>>().join(" / "));
-                tasks = fields.next().map(str::to_owned);
-            }
-            pressure = ["cpu", "memory", "io"].map(|resource| {
+            sample.load = read("/proc/loadavg").as_deref().and_then(Load::parse);
+            [
+                sample.cpu_pressure,
+                sample.memory_pressure,
+                sample.io_pressure,
+            ] = ["cpu", "memory", "io"].map(|resource| {
                 let text = read(format!("/proc/pressure/{resource}"))?;
                 text.strip_prefix("some avg10=")?
                     .split(' ')
@@ -425,15 +439,7 @@ impl Sampler {
         };
         sample.memory = usage(kib("MemTotal:"), kib("MemAvailable:"));
         sample.swap = usage(kib("SwapTotal:"), kib("SwapFree:"));
-        sample.cpu_details = [
-            ("Load 1/5/15m", dash(load, |load| load)),
-            ("I/O wait", percent(iowait)),
-            ("Pressure 10s", percent(pressure[0])),
-            ("Threads run/total", dash(tasks, |tasks| tasks)),
-        ];
         sample.memory_counters = ["MemFree:", "Cached:", "Buffers:"].map(kib);
-        sample.memory_pressure = pressure[1];
-        sample.io_pressure = pressure[2];
         let swap = expanded
             .then(|| read("/proc/vmstat"))
             .flatten()
@@ -472,12 +478,7 @@ impl Sampler {
             self.processes.clear();
             Vec::new()
         };
-        let disks_rate = |i: usize| {
-            let rates = sample.disks.iter().map(|disk| disk.rates[i]);
-            rates
-                .sum::<Option<f32>>()
-                .filter(|_| !sample.disks.is_empty())
-        };
+        let disks_rate = |i: usize| total_rate(sample.disks.iter().map(|d| d.rates[i]));
         let percent_of = |usage: Option<Usage>| {
             usage
                 .filter(|u| u.total > 0)

@@ -32,9 +32,9 @@ pub(crate) struct Decoder {
 }
 
 impl Decoder {
-    pub fn feed(&mut self, bytes: &[u8], now: Instant) -> Vec<Input> {
-        let mut output: Vec<_> = self.expire(now).into_iter().collect();
-        let mut input = std::mem::take(&mut self.pending);
+    pub fn feed(&mut self, bytes: &[u8], now: Instant) -> SmallVec<[Input; 2]> {
+        let mut output: SmallVec<_> = self.expire(now).into_iter().collect();
+        let input = &mut self.pending;
         input.extend_from_slice(bytes);
         let mut consumed = 0;
         while consumed < input.len() {
@@ -112,7 +112,6 @@ impl Decoder {
             consumed += length;
         }
         input.drain(..consumed);
-        self.pending = input;
         output
     }
 
@@ -185,7 +184,7 @@ mod tests {
             let mut decoder = Decoder::default();
             let mut events = decoder.feed(&input[..cut], Instant::now());
             events.extend(decoder.feed(&input[cut..], Instant::now()));
-            events
+            events.into_vec()
         })
     }
 
@@ -193,15 +192,15 @@ mod tests {
     fn only_a_lone_escape_expires_and_split_csi_is_preserved() {
         let now = Instant::now();
         let mut decoder = Decoder::default();
-        assert_eq!(decoder.feed(b"\x1b\x1b", now), [bytes(b"\x1b")]);
+        assert_eq!(decoder.feed(b"\x1b\x1b", now).as_slice(), [bytes(b"\x1b")]);
         assert_eq!(decoder.expire(now + ESCAPE_WAIT), Some(bytes(b"\x1b")));
         assert!(decoder.feed(b"\x1b", now).is_empty());
         assert!(decoder.expire(now + Duration::from_millis(24)).is_none());
         assert_eq!(decoder.expire(now + ESCAPE_WAIT), Some(bytes(b"\x1b")));
         assert!(decoder.feed(b"\x1b[1;", now).is_empty());
         assert!(decoder.expire(now + Duration::from_secs(1)).is_none());
-        assert_eq!(decoder.feed(b"5A", now), [bytes(b"\x1b[1;5A")]);
-        assert_eq!(decoder.feed(b"\x1bs", now), [Input::Alt(b's')]);
+        assert_eq!(decoder.feed(b"5A", now).as_slice(), [bytes(b"\x1b[1;5A")]);
+        assert_eq!(decoder.feed(b"\x1bs", now).as_slice(), [Input::Alt(b's')]);
     }
 
     #[test]
@@ -212,7 +211,7 @@ mod tests {
             assert!(decoder.feed(&[0x1b, prefix], now).is_empty());
             assert_eq!(decoder.timeout(now), Some(ESCAPE_WAIT));
             assert_eq!(
-                decoder.feed(b"x", now + ESCAPE_WAIT),
+                decoder.feed(b"x", now + ESCAPE_WAIT).as_slice(),
                 [Input::Alt(prefix), bytes(b"x")]
             );
             assert!(decoder.timeout(now + ESCAPE_WAIT).is_none());
@@ -228,7 +227,7 @@ mod tests {
         }
         let input = "\x1béx".as_bytes();
         assert_eq!(
-            Decoder::default().feed(input, Instant::now()),
+            Decoder::default().feed(input, Instant::now()).as_slice(),
             [bytes(input)]
         );
     }

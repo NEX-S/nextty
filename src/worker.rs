@@ -1,7 +1,38 @@
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
+
+/// Run blocking I/O off the PTY loop. Publish before waking the polling thread.
+pub(crate) fn background<T: Send + 'static>(
+    wake: Arc<OwnedFd>,
+    sender: mpsc::Sender<T>,
+    run: impl FnOnce() -> T + Send + 'static,
+) {
+    static IO: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(4)
+            .thread_name("nextty-io")
+            .build()
+            .expect("cannot initialize daemon I/O pool")
+    });
+    IO.spawn_blocking(move || {
+        // Drop the sender before waking the owner, including during unwinding.
+        let _exit = OnDrop(|| crate::sys::notify(wake.as_raw_fd()));
+        let tx = sender;
+        let _ = tx.send(run());
+    });
+}
+
+pub(crate) fn result<T>(receiver: &mpsc::Receiver<io::Result<T>>) -> Option<io::Result<T>> {
+    match receiver.try_recv() {
+        Ok(result) => Some(result),
+        Err(mpsc::TryRecvError::Empty) => None,
+        Err(mpsc::TryRecvError::Disconnected) => {
+            Some(Err(io::Error::other("background I/O worker disconnected")))
+        }
+    }
+}
 
 struct Work<Request, Output> {
     pending: Option<Request>,

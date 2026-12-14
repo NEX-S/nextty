@@ -90,6 +90,7 @@ pub enum Update {
         id: String,
         name: String,
         label: String,
+        timed: bool,
     },
     ToolDetail {
         id: String,
@@ -907,6 +908,7 @@ impl Session {
                         id: call.id.clone(),
                         name: call.name.clone(),
                         label: evidence.label(&call).replace(['\r', '\n', '\t'], " "),
+                        timed: call.name == "run" || monitored_command(&call).is_some(),
                     });
                     if let Some((pane, id)) = monitored_command(&call) {
                         let wait = &call.args["wait"];
@@ -993,19 +995,14 @@ impl Session {
                 && (!evidence.pane_edit || evidence.checked);
             let events = &self.events;
             let mut sent = String::new();
-            let publish = |piece: &str| {
-                sent.push_str(piece);
-                let _ = events.send(Update::ReplyText(piece.to_owned()));
-            };
             let mut reply = self
                 .model
-                .request(
-                    "root",
-                    &instructions,
-                    &input,
-                    &schema,
-                    live.then_some(publish),
-                )
+                .request("root", &instructions, &input, &schema, |piece| {
+                    if live {
+                        sent.push_str(piece);
+                        let _ = events.send(Update::ReplyText(piece.to_owned()));
+                    }
+                })
                 .await?;
             ensure!(
                 reply.calls.iter().all(|c| issued.insert(c.id.clone())),
@@ -1147,7 +1144,9 @@ impl Session {
             exit_code,
             elapsed_ms: match call.name.as_str() {
                 "shell" => r["elapsed_ms"].as_u64(),
-                "run" => started.map(|s| s.elapsed().as_millis() as u64),
+                _ if call.name == "run" || monitor.is_some() => {
+                    started.map(|s| s.elapsed().as_millis() as u64)
+                }
                 _ => None,
             },
             shell,
@@ -1352,7 +1351,7 @@ impl Session {
         while input.len() < 32 {
             let mut reply = self
                 .model
-                .request(id, &inst, &input, &schema, None::<fn(&str)>)
+                .request(id, &inst, &input, &schema, |_| {})
                 .await?;
             if reply.calls.is_empty() {
                 let mut delivery = json!({"answer":reply.text,"sources":refs});

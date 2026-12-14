@@ -71,8 +71,8 @@ pub(crate) struct Grid {
     pub rect: Rect,
     pub rows: Vec<Row>,
     pub flags: Flags,
-    /// When set, only these rows are compared and emitted by `ansi`.
-    pub damage: Option<Vec<usize>>,
+    /// Empty on full redraws.
+    pub damage: Vec<bool>,
 }
 
 pub(crate) struct TextRun<'a> {
@@ -131,7 +131,7 @@ impl Grid {
                 .map(|_| Row::new(usize::from(rect.cols), blank))
                 .collect(),
             flags: Flags::default(),
-            damage: None,
+            damage: Vec::new(),
         }
     }
 
@@ -196,6 +196,7 @@ impl Grid {
             ..Cell::default()
         };
         self.rect = rect;
+        self.damage.clear();
         self.flags = Flags::default();
         for row in &mut self.rows {
             row.cells.fill(blank);
@@ -215,8 +216,17 @@ impl Grid {
         if start >= end {
             return;
         }
+        // An overlay can cut a wide glyph at either edge.
+        let left = row.leading_column(start);
+        if left < start {
+            row.cells[left].c = ' ';
+            row.cells[left].flags.remove(Flags::WIDE_CHAR);
+        }
+        if let Some(cell) = row.cells.get_mut(end) {
+            cell.flags.remove(Flags::WIDE_CHAR_SPACER);
+        }
         row.cells[start..end].clone_from_slice(&source.cells[..end - start]);
-        row.clear_extras(start, end);
+        row.clear_extras(left, end);
         for (column, extra) in source.extras() {
             if *column < end - start {
                 *row.extra_mut(start + *column) = extra.clone();
@@ -253,24 +263,23 @@ impl Grid {
         let row = &mut self.rows[usize::from(y - self.rect.y)];
         let start = usize::from(x.saturating_sub(self.rect.x));
         let end = (start + usize::from(columns)).min(row.cells.len());
+        if start == end {
+            return;
+        }
         let blank = Cell {
             c: ' ',
             fg: rgb(foreground),
             bg: rgb(background),
             flags: self.flags,
         };
-        if start < end && row.cells[start].flags.contains(Flags::WIDE_CHAR_SPACER) {
-            row.cells[start - 1] = blank;
+        let left = row.leading_column(start);
+        if left < start {
+            row.cells[left] = blank;
         }
-        if end > start
-            && end < row.cells.len()
-            && row.cells[end - 1].flags.contains(Flags::WIDE_CHAR)
-        {
+        if end < row.cells.len() && row.cells[end - 1].flags.contains(Flags::WIDE_CHAR) {
             row.cells[end] = blank;
         }
-        if !row.extras().is_empty() {
-            row.clear_extras(start, end);
-        }
+        row.clear_extras(left, end);
         let text = fit_label(text, (end - start) as u16);
         let mut column = start;
         for c in text.chars() {
@@ -309,24 +318,6 @@ impl Grid {
         }
     }
 
-    fn row_changed(&self, previous: Option<&Self>, index: usize) -> bool {
-        let row = &self.rows[index];
-        if self
-            .damage
-            .as_ref()
-            .is_some_and(|rows| !rows.contains(&index))
-        {
-            return false;
-        }
-        previous.is_none_or(|previous| {
-            previous.rect != self.rect
-                || previous
-                    .rows
-                    .get(index)
-                    .is_none_or(|old| old.cells != row.cells || old.extras() != row.extras())
-        })
-    }
-
     pub fn for_each_run<E>(
         &self,
         previous: Option<&Self>,
@@ -334,19 +325,33 @@ impl Grid {
         mut emit: impl FnMut(TextRun<'_>) -> Result<(), E>,
     ) -> Result<(), E> {
         let mut text = String::new();
-        for (index, row) in self
-            .rows
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| self.row_changed(previous, *index))
-        {
-            text.reserve(row.cells.len().saturating_sub(text.len()));
-            let columns = if trim {
-                row.used.min(row.cells.len())
-            } else {
-                row.cells.len()
-            };
-            let mut cells = row.cells_with_extras(0..columns).peekable();
+        let previous = previous.filter(|grid| grid.rect == self.rect);
+        for (index, row) in self.rows.iter().enumerate() {
+            if !self.damage.is_empty() && !self.damage[index] {
+                continue;
+            }
+            let mut columns = if trim { row.used } else { row.cells.len() };
+            let mut first = 0;
+            if let Some(old) = previous.map(|grid| &grid.rows[index])
+                && row.extras() == old.extras()
+            {
+                let cells = &row.cells[..columns];
+                let Some(last) = cells.iter().zip(&old.cells).rposition(|(a, b)| a != b) else {
+                    continue;
+                };
+                columns = (last + row.cells[last].width()).min(columns);
+                // Keep short runs intact, but skip long prefixes such as a sidebar.
+                let prefix = cells[..last]
+                    .iter()
+                    .zip(&old.cells)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                if prefix >= 16 {
+                    first = row.leading_column(prefix);
+                }
+            }
+            text.reserve((columns - first).saturating_sub(text.len()));
+            let mut cells = row.cells_with_extras(first..columns).peekable();
             while let Some(&(start, cell, extra)) = cells.peek() {
                 let style = cell.flags - (Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER);
                 let underline_color = if style.contains(Flags::UNDERLINE) {
@@ -412,7 +417,16 @@ impl Grid {
             Ok(())
         })?;
         for (index, row) in self.rows.iter().enumerate() {
-            if self.row_changed(previous, index) && row.used < row.cells.len() {
+            if !self.damage.is_empty() && !self.damage[index] {
+                continue;
+            }
+            if row.used < row.cells.len()
+                && previous.is_none_or(|old| {
+                    old.rect != self.rect
+                        || old.rows[index].used > row.used
+                        || old.rows[index].cells[row.used].bg != row.cells[row.used].bg
+                })
+            {
                 let blank = row.cells[row.used];
                 write!(
                     output,
@@ -433,6 +447,25 @@ impl Grid {
 mod tests {
     use super::*;
     use crate::core::{Core, WindowSize};
+
+    #[test]
+    fn overlay_keeps_both_borders_aligned_over_wide_text() {
+        let mut frame = Grid::new(rect(0, 0, 8, 1), INK, BACKGROUND);
+        frame.text(0, 0, 8, "a中\u{301}文测试", INK, BACKGROUND);
+        let mut overlay = Grid::new(rect(2, 0, 4, 1), INK, CHROME);
+        overlay.text(2, 0, 4, "│ok│", INK, CHROME);
+        frame.blit(&overlay);
+        let rendered = |grid: &Grid| {
+            grid.rows[0]
+                .characters(0..8)
+                .map(|(_, c)| c)
+                .collect::<String>()
+        };
+        assert_eq!(rendered(&frame), "a │ok│  ");
+        frame.text(0, 0, 8, "a中\u{301}文测试", INK, BACKGROUND);
+        frame.text(2, 0, 4, "│ok│", INK, CHROME);
+        assert_eq!(rendered(&frame), "a │ok│  ");
+    }
 
     #[test]
     fn ansi_preserves_styles_and_wide_cells_across_the_right_margin() {

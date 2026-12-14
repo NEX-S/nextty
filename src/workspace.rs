@@ -1,7 +1,6 @@
 //! A workspace owns its PTYs independently of any particular frontend.
 pub use crate::agent_files::{AgentChange, FileOperation, FileResult};
 use crate::context::ContextItem;
-pub use crate::core::{BlockMarker, CommandBlock};
 use crate::core::{Core, Event, Mode, Point, Scroll, SelectionType, Side, WindowSize};
 use crate::history::{HistoryBudget, HistoryCopy};
 pub use crate::history::{HistoryCursor, HistoryPage};
@@ -10,6 +9,7 @@ use crate::search::SearchResult;
 use crate::terminal::{INPUT_CAPACITY, Shell, Terminal};
 use crate::wire::Peer;
 pub use crate::wire::Response;
+use crate::worker;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
@@ -104,6 +104,23 @@ pub struct AgentTool {
     pub status: ToolStatus,
     pub elapsed_ms: Option<u64>,
     pub exit_code: Option<i32>,
+    #[serde(skip, default = "Instant::now")]
+    pub(crate) sampled_at: Instant,
+}
+
+impl AgentTool {
+    pub(crate) fn elapsed(&self) -> Option<u64> {
+        self.elapsed_ms.map(|ms| match self.status {
+            ToolStatus::Running => ms + self.sampled_at.elapsed().as_millis() as u64,
+            _ => ms,
+        })
+    }
+
+    // Only durations cross the wire: the owner, daemon and frontend can have different clocks.
+    pub(crate) fn sample(&mut self) {
+        self.elapsed_ms = self.elapsed();
+        self.sampled_at = Instant::now();
+    }
 }
 
 pub use nextty_agent_core::ToolStatus;
@@ -224,7 +241,7 @@ pub enum Action {
     Input {
         pane: PaneId,
         #[serde(with = "crate::wire::bytes")]
-        data: Vec<u8>,
+        data: smallvec::SmallVec<[u8; 16]>,
     },
     AgentInput {
         pane: PaneId,
@@ -349,10 +366,6 @@ pub struct PaneView {
     #[serde(with = "crate::wire::path::option")]
     pub cwd: Option<PathBuf>,
     pub process: Arc<crate::terminal::ProcessMetadata>,
-    pub blocks: Vec<BlockMarker>,
-    pub command_blocks: Vec<CommandBlock>,
-    pub input_generation: u64,
-    pub shell_prompt: Option<u64>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
@@ -578,7 +591,7 @@ impl Client {
         self.send_screen_request(true)?;
         // Each chunk fits the pane's PTY input queue, which takes it whole or later.
         for chunk in data.chunks(INPUT_CAPACITY / 4) {
-            let data = chunk.to_vec();
+            let data = chunk.into();
             self.peer.send_action(&Action::Input { pane, data })?;
         }
         Ok(())
@@ -653,55 +666,40 @@ impl Client {
     }
 
     pub fn poll(&mut self) -> io::Result<Vec<Response>> {
-        let responses = self.peer.flush().and_then(|()| self.peer.responses());
-        let responses = responses.map_err(|error| self.ssh_error(error))?;
+        let sent = self.peer.flush();
+        // The peer may already have acknowledged an action before closing its socket.
+        let responses = match self.peer.responses() {
+            Ok(responses) if !responses.is_empty() => responses,
+            result => sent.and(result).map_err(|error| self.ssh_error(error))?,
+        };
         let mut events = Vec::new();
         for response in responses {
             let event = match response {
                 Response::State(snapshot, updates, request) => {
                     for (id, update) in updates {
                         let screen = self.screens.entry(id).or_default();
-                        if self.agent_delegate && screen.changes_activity(&update) {
-                            screen.activity += 1;
-                            screen.output_activity += 1;
+                        if self.agent_delegate {
+                            screen.observe(&update);
                         }
                         screen.apply(update);
-                    }
-                    if let Some(snapshot) = snapshot {
-                        self.screens.retain(|id, _| snapshot.pane(*id).is_some());
-                        for pane in &snapshot.panes {
-                            let Some(screen) = self.screens.get_mut(&pane.id) else {
-                                continue;
-                            };
-                            let previous = self.snapshot.as_ref().and_then(|old| old.pane(pane.id));
-                            if self.agent_delegate
-                                && previous.is_none_or(|old| {
-                                    old.input_generation != pane.input_generation
-                                        || old.shell_prompt != pane.shell_prompt
-                                        || old.command_blocks != pane.command_blocks
-                                })
-                            {
-                                screen.activity += 1;
-                            }
-                            if let Some(old) = previous
-                                && old.blocks != pane.blocks
-                            {
-                                for row in 0..screen.screen_lines() {
-                                    screen.dirty[row] |= screen.output_changed(old, pane, row);
-                                }
-                            }
-                        }
-                        self.snapshot = Some(snapshot);
                     }
                     if request == self.screen_request {
                         self.screen_pending = false;
                         self.screen_dirty = false;
                     }
-                    Response::ScreenDirty
+                    if let Some(snapshot) = snapshot {
+                        self.screens.retain(|id, _| snapshot.pane(*id).is_some());
+                        self.snapshot = Some(snapshot);
+                        Response::Layout
+                    } else if matches!(events.last(), Some(Response::ScreenDirty)) {
+                        continue;
+                    } else {
+                        Response::ScreenDirty
+                    }
                 }
                 Response::ScreenDirty => {
                     self.screen_dirty = true;
-                    Response::ScreenDirty
+                    continue;
                 }
                 Response::Agent(event) => {
                     self.agent_events.push_back(event);
@@ -716,11 +714,7 @@ impl Client {
                 }
                 response => response,
             };
-            if !matches!(event, Response::ScreenDirty)
-                || !matches!(events.last(), Some(Response::ScreenDirty))
-            {
-                events.push(event);
-            }
+            events.push(event);
         }
         Ok(events)
     }
@@ -741,15 +735,7 @@ impl Client {
         self.agent_delegate || self.controller()
     }
 
-    pub(crate) fn terminal_revision(&self, pane: PaneId) -> io::Result<u64> {
-        self.pane_screen(pane).map(|screen| screen.activity)
-    }
-
-    pub(crate) fn screen_revision(&self, pane: PaneId) -> io::Result<u64> {
-        self.pane_screen(pane).map(|screen| screen.output_activity)
-    }
-
-    fn pane_screen(&self, pane: PaneId) -> io::Result<&Screen> {
+    pub(crate) fn pane_screen(&self, pane: PaneId) -> io::Result<&Screen> {
         (self.screens.get(&pane))
             .ok_or_else(|| io::Error::other("Target terminal no longer exists"))
     }
@@ -991,7 +977,8 @@ struct Tab {
 }
 struct Pane {
     terminal: Terminal,
-    title: String,
+    activity: TabActivity,
+    dirty: bool,
 }
 #[derive(Default)]
 struct AgentState {
@@ -1014,8 +1001,7 @@ struct Workspace {
     budget: Arc<HistoryBudget>,
     /// The pane last told it has focus (mode 1004).
     reported_focus: PaneId,
-    /// Viewers need a new frame; cleared when the broadcast runs.
-    dirty: bool,
+    layout_dirty: bool,
 }
 impl Workspace {
     fn focused(&self) -> PaneId {
@@ -1035,7 +1021,7 @@ impl Workspace {
         result
     }
     fn resize(&mut self, size: WindowSize) -> io::Result<()> {
-        self.dirty = true;
+        self.layout_dirty = true;
         let minimum = self
             .tabs
             .iter()
@@ -1051,15 +1037,13 @@ impl Workspace {
             tab.root.layout(self.area(), &mut layouts);
         }
         for (id, rect) in layouts {
-            self.panes
-                .get_mut(&id)
-                .unwrap()
-                .terminal
-                .resize(WindowSize {
-                    num_cols: rect.cols,
-                    num_lines: rect.rows,
-                    ..self.size
-                })?;
+            let pane = self.panes.get_mut(&id).unwrap();
+            pane.dirty = true;
+            pane.terminal.resize(WindowSize {
+                num_cols: rect.cols,
+                num_lines: rect.rows,
+                ..self.size
+            })?;
         }
         Ok(())
     }
@@ -1085,7 +1069,8 @@ impl Workspace {
             id,
             Pane {
                 terminal,
-                title: "shell".into(),
+                activity: TabActivity::Unknown,
+                dirty: true,
             },
         );
         Ok(id)
@@ -1101,6 +1086,7 @@ impl Workspace {
             root: Node::Pane(id),
             focused: id,
         });
+        self.layout_dirty = true;
         Ok(id)
     }
     /// Ends the panes' terminals and removes them, and their tabs when they were the tabs' last
@@ -1149,7 +1135,7 @@ impl Workspace {
         if self.reported_focus == self.focused() {
             return Ok(());
         }
-        self.dirty = true;
+        self.layout_dirty = true;
         let focused = self.focused();
         let previous = std::mem::replace(&mut self.reported_focus, focused);
         for (id, bytes) in [(previous, b"\x1b[O"), (focused, b"\x1b[I")] {
@@ -1227,9 +1213,9 @@ enum SearchState {
     },
     Ready(SearchResult),
 }
-struct PendingRead {
+struct Pending<T> {
     source: RequestSource,
-    receiver: mpsc::Receiver<io::Result<HistoryPage>>,
+    receiver: mpsc::Receiver<io::Result<T>>,
 }
 
 struct RequestSource {
@@ -1242,19 +1228,13 @@ struct FileJob {
     path: PathBuf,
     operation: FileOperation,
 }
-/// Results of one-shot file tasks; one eventfd wakes the reactor for all of them.
-struct FileResults {
-    sender: mpsc::Sender<(u64, Response)>,
-    receiver: mpsc::Receiver<(u64, Response)>,
-    wake: Arc<OwnedFd>,
-}
 
 struct Connection {
     id: u64,
     peer: Peer,
     workspace: Option<String>,
-    /// The outstanding frame request, answered once `screen_dirty`.
-    screen_request: Option<u64>,
+    /// Request id and whether to wait for damage. A forced read samples every pane.
+    screen_request: Option<(u64, bool)>,
     screen_dirty: bool,
     /// The Agent owner process.
     agent: bool,
@@ -1262,18 +1242,19 @@ struct Connection {
     agent_open: bool,
     size: WindowSize,
     frames: HashMap<PaneId, FrameState>,
-    last_snapshot: Option<Snapshot>,
+    snapshot: Option<Snapshot>,
+    send_layout: bool,
     failed: bool,
     copies: Vec<(bool, mpsc::Receiver<io::Result<HistoryCopy>>)>,
     /// An action held back by PTY input backpressure.
     deferred: Option<Action>,
     /// Told `Detached`; waiting for the peer to close.
     ending: bool,
-    reads: Vec<PendingRead>,
+    reads: Vec<Pending<HistoryPage>>,
     search: Option<PaneSearch>,
     // Jobs run one at a time per connection, in request order.
     files: VecDeque<FileJob>,
-    file: Option<RequestSource>,
+    file: Option<Pending<FileResult>>,
 }
 
 impl Connection {
@@ -1288,7 +1269,8 @@ impl Connection {
             agent_open: false,
             size: CreateOptions::default().size,
             frames: HashMap::new(),
-            last_snapshot: None,
+            snapshot: None,
+            send_layout: false,
             failed: false,
             copies: Vec::new(),
             deferred: None,
@@ -1331,7 +1313,7 @@ impl Connection {
         self.reads.clear();
         self.copies.clear();
         self.search = None;
-        self.cancel_sources(|_| true);
+        self.file = None;
         self.files.clear();
         self.respond(Response::Detached);
     }
@@ -1351,6 +1333,7 @@ impl Connection {
         for source in self
             .file
             .iter()
+            .map(|job| &job.source)
             .chain(self.files.iter().map(|job| &job.source))
             .chain(self.reads.iter().map(|read| &read.source))
             .filter(|source| matches(source))
@@ -1445,12 +1428,7 @@ fn server_loop(listener: UnixListener, history_directory: &Path) -> io::Result<(
     let mut next_client = 1u64;
     // Connections that only probe for the socket do not count: the first real client follows them.
     let mut served = false;
-    let (sender, receiver) = mpsc::channel();
-    let files = FileResults {
-        sender,
-        receiver,
-        wake: Arc::new(crate::sys::new()?),
-    };
+    let files = Arc::new(crate::sys::new()?);
     let mut fds = Vec::new();
     let mut retry_accept = false;
     loop {
@@ -1489,7 +1467,7 @@ fn server_loop(listener: UnixListener, history_directory: &Path) -> io::Result<(
             },
             revents: 0,
         }));
-        fds.push(crate::sys::watch(files.wake.as_raw_fd(), libc::POLLIN));
+        fds.push(crate::sys::watch(files.as_raw_fd(), libc::POLLIN));
         for workspace in workspaces.values() {
             fds.push(crate::sys::watch(workspace.budget.fd(), libc::POLLIN));
             if let Some(started) = workspace.agent.starting {
@@ -1513,7 +1491,7 @@ fn server_loop(listener: UnixListener, history_directory: &Path) -> io::Result<(
 
         let client_count = clients.len();
         if fds[1 + client_count].revents != 0 {
-            crate::sys::consume_notification(files.wake.as_raw_fd())?;
+            crate::sys::consume_notification(files.as_raw_fd())?;
         }
         // Panes, in the order they were polled.
         let mut slot = 2 + client_count;
@@ -1527,6 +1505,7 @@ fn server_loop(listener: UnixListener, history_directory: &Path) -> io::Result<(
                 eprintln!("workspace {name}: history notification: {error}");
             }
             let mut exited = Vec::new();
+            let focused = workspace.focused();
             for (id, pane) in &mut workspace.panes {
                 let (pty, pidfd) = (fds[slot].revents, fds[slot + 1].revents);
                 slot += 2;
@@ -1540,21 +1519,22 @@ fn server_loop(listener: UnixListener, history_directory: &Path) -> io::Result<(
                 {
                     continue;
                 }
-                let (mut changed, mut exit) = match pane.terminal.step(pty, pidfd) {
-                    Ok(step) => (step.changed, step.done),
+                let mut exit = match pane.terminal.step(pty, pidfd, *id == focused) {
+                    Ok(step) => {
+                        pane.dirty |= step.changed || step.process_changed;
+                        workspace.layout_dirty |= step.process_changed;
+                        step.done
+                    }
                     Err(error) => {
                         eprintln!("workspace {name}: terminal step failed: {error}");
-                        (true, true)
+                        true
                     }
                 };
                 for event in pane.terminal.core.take_events() {
                     match event {
                         // Replies were written back while parsing.
                         Event::Write(_) => unreachable!(),
-                        Event::Title(title) => {
-                            pane.title = title.unwrap_or_else(|| "shell".into());
-                            changed = true;
-                        }
+                        Event::Title(_) | Event::Directory => workspace.layout_dirty = true,
                         Event::Exit(_) => exit = true,
                         Event::Error(error) => {
                             eprintln!("workspace {name}: {error}");
@@ -1568,7 +1548,7 @@ fn server_loop(listener: UnixListener, history_directory: &Path) -> io::Result<(
                             {
                                 client.respond(Response::Error(error.to_string()));
                             }
-                            changed = true;
+                            pane.dirty = true;
                         }
                         Event::ClipboardStore { primary, text } => {
                             let Some(controller) = clients
@@ -1596,7 +1576,6 @@ fn server_loop(listener: UnixListener, history_directory: &Path) -> io::Result<(
                 if exit {
                     exited.push(*id);
                 }
-                workspace.dirty |= changed || exit;
             }
             if !exited.is_empty()
                 && let Err(error) = workspace.close_panes(&exited, &mut clients, &mut closing)
@@ -1642,8 +1621,11 @@ fn server_loop(listener: UnixListener, history_directory: &Path) -> io::Result<(
                 if client.action_blocked(&action, &workspaces) {
                     // Applied input changes the input generation, which viewers must see even
                     // while the rest waits for the PTY.
-                    if !was_deferred && let Some(workspace) = client.workspace_of(&mut workspaces) {
-                        workspace.dirty = true;
+                    if !was_deferred
+                        && let Action::Input { pane, .. } = &action
+                        && let Some(workspace) = client.workspace_of(&mut workspaces)
+                    {
+                        workspace.panes.get_mut(pane).unwrap().dirty = true;
                     }
                     client.deferred = Some(action);
                     break;
@@ -1689,7 +1671,7 @@ fn server_loop(listener: UnixListener, history_directory: &Path) -> io::Result<(
         }
 
         // Finishes the terminals that have exited since they were told to close.
-        closing.retain_mut(|terminal| match terminal.step(0, 0) {
+        closing.retain_mut(|terminal| match terminal.step(0, 0, false) {
             Ok(step) => !step.done,
             Err(error) => {
                 eprintln!("terminal close: {error}");
@@ -1724,13 +1706,12 @@ fn server_loop(listener: UnixListener, history_directory: &Path) -> io::Result<(
                 {
                     eprintln!("workspace {name}: resize failed: {error}");
                 }
-                workspace.dirty = true;
+                workspace.layout_dirty = true;
             }
             if let Err(error) = workspace.report_focus() {
                 eprintln!("workspace {name}: focus report failed: {error}");
             }
-            let changed = std::mem::take(&mut workspace.dirty);
-            broadcast(workspace, &mut clients, changed);
+            broadcast(workspace, &mut clients);
         }
         flush_clients(&mut clients);
     }
@@ -1746,17 +1727,19 @@ fn flush_clients(clients: &mut [Connection]) {
 
 /// Answers the requests whose background work has finished and starts each connection's next
 /// file job.
-fn complete_requests(clients: &mut [Connection], files: &FileResults) {
-    while let Ok((id, response)) = files.receiver.try_recv() {
-        if let Some(client) = clients.iter_mut().find(|client| client.id == id) {
-            client.file = None;
-            if !client.ending {
-                client.respond(response);
-            }
-        }
-    }
+fn complete_requests(clients: &mut [Connection], files: &Arc<OwnedFd>) {
     let mut responses = Vec::new();
     for client in clients.iter_mut().filter(|client| !client.failed) {
+        if let Some(job) = &client.file
+            && let Some(result) = worker::result(&job.receiver)
+        {
+            let request = job.source.request;
+            client.file = None;
+            client.respond(Response::AgentFile {
+                request,
+                result: result.map_err(|error| error.to_string()),
+            });
+        }
         if client.file.is_none()
             && let Some(FileJob {
                 source,
@@ -1764,27 +1747,15 @@ fn complete_requests(clients: &mut [Connection], files: &FileResults) {
                 operation,
             }) = client.files.pop_front()
         {
-            let (id, request, cancelled) = (client.id, source.request, source.cancelled.0.clone());
-            let (sender, wake) = (files.sender.clone(), files.wake.clone());
-            client.file = Some(source);
-            let started = crate::sys::task(move || {
-                let result = crate::agent_files::execute(path, operation, &cancelled)
-                    .map_err(|error| error.to_string());
-                if sender
-                    .send((id, Response::AgentFile { request, result }))
-                    .is_ok()
-                {
-                    crate::sys::notify(wake.as_raw_fd());
-                }
+            let cancelled = source.cancelled.0.clone();
+            let (sender, receiver) = mpsc::channel();
+            worker::background(files.clone(), sender, move || {
+                crate::agent_files::execute(path, operation, &cancelled)
             });
-            if let Err(error) = started {
-                client.file = None;
-                let result = Err(error.to_string());
-                client.respond(Response::AgentFile { request, result });
-            }
+            client.file = Some(Pending { source, receiver });
         }
         client.copies.retain(|(primary, receiver)| {
-            let Some(result) = worker_result(receiver, "history copy worker disconnected") else {
+            let Some(result) = worker::result(receiver) else {
                 return true;
             };
             responses.push(match result {
@@ -1800,9 +1771,7 @@ fn complete_requests(clients: &mut [Connection], files: &FileResults) {
         client.reads.retain(|read| {
             let result = if read.source.cancelled.0.load(Ordering::Relaxed) {
                 Err("history source pane no longer exists".into())
-            } else if let Some(result) =
-                worker_result(&read.receiver, "history reader disconnected")
-            {
+            } else if let Some(result) = worker::result(&read.receiver) {
                 result.map_err(|error| error.to_string())
             } else {
                 return true;
@@ -1818,7 +1787,7 @@ fn complete_requests(clients: &mut [Connection], files: &FileResults) {
         }
         if let Some(search) = &mut client.search
             && let SearchState::Pending { receiver, .. } = &search.state
-            && let Some(result) = worker_result(receiver, "pane search worker stopped")
+            && let Some(result) = worker::result(receiver)
         {
             let (pane, request) = (search.pane, search.request);
             let response = |count, truncated| Response::Search {
@@ -1840,17 +1809,6 @@ fn complete_requests(clients: &mut [Connection], files: &FileResults) {
                 }
             }
         }
-    }
-}
-
-fn worker_result<T>(
-    receiver: &mpsc::Receiver<io::Result<T>>,
-    disconnected: &'static str,
-) -> Option<io::Result<T>> {
-    match receiver.try_recv() {
-        Ok(result) => Some(result),
-        Err(mpsc::TryRecvError::Empty) => None,
-        Err(mpsc::TryRecvError::Disconnected) => Some(Err(io::Error::other(disconnected))),
     }
 }
 
@@ -1878,131 +1836,138 @@ fn pane_activity(core: &Core, process: &crate::terminal::ProcessMetadata) -> Tab
     }
 }
 
-/// Sends every viewer with a pending request the panes that changed since its last frame. The
-/// Agent owner sees all tabs; frontends see the active one.
-fn broadcast(workspace: &mut Workspace, clients: &mut [Connection], changed: bool) {
-    let viewing = |client: &Connection| client.viewing(&workspace.name) && !client.failed;
-    if changed {
-        for client in clients
-            .iter_mut()
-            .filter(|client| viewing(client) && !client.screen_dirty)
-        {
+impl Workspace {
+    fn snapshot(&self, client: &Connection) -> Snapshot {
+        let mut panes = Vec::new();
+        let mut tabs = Vec::with_capacity(self.tabs.len());
+        let mut layout = Vec::new();
+        for (index, tab) in self.tabs.iter().enumerate() {
+            layout.clear();
+            tab.root.layout(self.area(), &mut layout);
+            let mut activity = TabActivity::Idle;
+            for &(id, rect) in &layout {
+                let pane = &self.panes[&id];
+                activity = activity.max(pane.activity);
+                if client.agent || index == self.active {
+                    let terminal = &pane.terminal;
+                    panes.push(PaneView {
+                        id,
+                        tab: tab.id,
+                        rect,
+                        title: terminal.core.title().into(),
+                        cwd: terminal.current_directory().map(Path::to_owned),
+                        process: terminal.process_metadata().clone(),
+                    });
+                }
+            }
+            let focused = &self.panes[&tab.focused].terminal;
+            let title = match focused.current_directory() {
+                Some(directory) => directory
+                    .file_name()
+                    .unwrap_or(directory.as_os_str())
+                    .to_string_lossy()
+                    .into_owned(),
+                None => focused.core.title().into(),
+            };
+            tabs.push(TabView {
+                id: tab.id,
+                title,
+                activity,
+            });
+        }
+        Snapshot {
+            name: self.name.clone(),
+            controller: self.controller == Some(client.id),
+            focused: self.focused(),
+            active_tab: self.tabs[self.active].id,
+            tabs,
+            panes,
+        }
+    }
+}
+
+/// Keep damage per viewer until its next pull. Hidden output can change a tab badge, but
+/// only the owner observes its screen.
+fn broadcast(workspace: &mut Workspace, clients: &mut [Connection]) {
+    let mut layout = std::mem::take(&mut workspace.layout_dirty);
+    for pane in workspace.panes.values_mut().filter(|pane| pane.dirty) {
+        let activity = pane_activity(&pane.terminal.core, pane.terminal.process_metadata());
+        layout |= pane.activity != activity;
+        pane.activity = activity;
+    }
+    let mut sent = false;
+    for client in clients
+        .iter_mut()
+        .filter(|c| c.viewing(&workspace.name) && !c.failed)
+    {
+        let request = client.screen_request.filter(|_| client.peer.frame_ready());
+        let forced = matches!(request, Some((_, false)));
+        if layout || forced || client.snapshot.is_none() {
+            let snapshot = workspace.snapshot(client);
+            if client.snapshot.as_ref() != Some(&snapshot) {
+                client.frames.retain(|id, _| snapshot.pane(*id).is_some());
+                client.snapshot = Some(snapshot);
+                client.send_layout = true;
+            }
+        }
+        let snapshot = client.snapshot.as_ref().unwrap();
+        let mut changed = client.send_layout;
+        for pane in &snapshot.panes {
+            if workspace.panes[&pane.id].dirty {
+                changed = true;
+                if let Some(frame) = client.frames.get_mut(&pane.id) {
+                    frame.dirty = true;
+                }
+            }
+        }
+        if changed && !client.screen_dirty {
             client.screen_dirty = true;
-            if client.screen_request.is_none() {
+            if client.agent && client.screen_request.is_none() {
                 client.respond(Response::ScreenDirty);
+                continue;
             }
         }
-    }
-    let due = |client: &Connection| {
-        viewing(client)
-            && client.screen_request.is_some()
-            && client.screen_dirty
-            && client.peer.frame_ready()
-    };
-    if !clients.iter().any(due) {
-        return;
-    }
-    let all_tabs = clients.iter().any(|client| client.agent && due(client));
-    let mut panes = Vec::new();
-    let mut tabs = Vec::new();
-    let mut layout = Vec::new();
-    for (index, tab) in workspace.tabs.iter().enumerate() {
-        layout.clear();
-        tab.root.layout(workspace.area(), &mut layout);
-        let mut activity = TabActivity::Idle;
-        let mut title = String::new();
-        for &(id, rect) in &layout {
-            let pane = &workspace.panes[&id];
-            let core = &pane.terminal.core;
-            let process = pane.terminal.process_metadata();
-            activity = activity.max(pane_activity(core, &process));
-            let cwd = pane.terminal.current_directory();
-            if id == tab.focused {
-                title = match &cwd {
-                    Some(directory) => (directory.file_name())
-                        .unwrap_or(directory.as_os_str())
-                        .to_string_lossy()
-                        .into_owned(),
-                    None => pane.title.clone(),
-                };
-            }
-            if all_tabs || index == workspace.active {
-                panes.push(PaneView {
-                    id,
-                    tab: tab.id,
-                    rect,
-                    title: pane.title.clone(),
-                    cwd,
-                    process,
-                    blocks: core.visible_blocks(),
-                    command_blocks: core.recent_command_blocks(),
-                    input_generation: core.input_generation(),
-                    shell_prompt: core.shell_prompt(),
-                });
-            }
-        }
-        tabs.push(TabView {
-            id: tab.id,
-            title,
-            activity,
-        });
-    }
-    let active_tab = workspace.tabs[workspace.active].id;
-    let mut all = Snapshot {
-        name: workspace.name.clone(),
-        controller: false,
-        focused: workspace.focused(),
-        active_tab,
-        tabs,
-        panes,
-    };
-    let mut active = None;
-    for client in clients.iter_mut().filter(|client| due(client)) {
-        let snapshot = if client.agent || !all_tabs {
-            &mut all
-        } else {
-            active.get_or_insert_with(|| Snapshot {
-                panes: (all.panes.iter())
-                    .filter(|pane| pane.tab == active_tab)
-                    .cloned()
-                    .collect(),
-                tabs: all.tabs.clone(),
-                name: all.name.clone(),
-                ..all
-            })
+        let Some((request, _)) = request else {
+            continue;
         };
-        snapshot.controller = workspace.controller == Some(client.id);
-        client.frames.retain(|id, _| snapshot.pane(*id).is_some());
-        let mut updates = Vec::with_capacity(snapshot.panes.len());
+        if !forced && !client.screen_dirty {
+            continue;
+        }
+        let mut updates = Vec::new();
         for pane in &snapshot.panes {
             let core = &workspace.panes[&pane.id].terminal.core;
-            if !client.agent && core.mode().contains(Mode::SYNC_UPDATE) {
+            let previous = client.frames.get(&pane.id);
+            if !client.agent && core.mode().contains(Mode::SYNC_UPDATE)
+                || !forced && previous.is_some_and(|frame| !frame.dirty)
+            {
                 continue;
             }
             let update = if client.agent && core.display_offset() != 0 {
                 Update::capture_live(core)
             } else {
-                Update::capture_since(core, client.frames.get(&pane.id))
+                Update::capture_since(core, previous)
             };
             updates.push((pane.id, update));
             client.frames.insert(pane.id, FrameState::new(core));
         }
-        let send = client.last_snapshot.as_ref() != Some(&*snapshot);
-        if send {
-            client.last_snapshot = Some(snapshot.clone());
-        }
-        let request = client.screen_request.take().unwrap();
-        if let Err(error) = client
-            .peer
-            .send_state(send.then_some(&*snapshot), &updates, request)
+        if let Err(error) =
+            client
+                .peer
+                .send_state(client.send_layout.then_some(snapshot), &updates, request)
         {
             client.fail(error);
         }
+        client.screen_request = None;
         client.screen_dirty = false;
+        client.send_layout = false;
+        sent = true;
     }
-    // The owner also reads panes mid-update, so every broadcast starts a new damage revision.
     for pane in workspace.panes.values_mut() {
-        pane.terminal.core.reset_damage();
+        pane.dirty = false;
+        // An owner can read mid-update, including panes frontends haven't seen yet.
+        if sent {
+            pane.terminal.core.reset_damage();
+        }
     }
 }
 
@@ -2020,14 +1985,18 @@ fn apply_action(
     let client_id = clients[index].id;
     match action {
         Action::ScreenRequest { request, wait } => {
-            let client = &mut clients[index];
-            client.screen_request = Some(request);
-            client.screen_dirty |= !wait;
+            clients[index].screen_request = Some((request, wait));
         }
         Action::Cancel { request } => {
             let client = &mut clients[index];
             client.reads.retain(|read| read.source.request != request);
             client.cancel_sources(|source| source.request == request);
+        }
+        Action::AgentAttach { .. } if clients[index].workspace.is_some() => {
+            return Err("an Agent owner requires a dedicated connection".into());
+        }
+        Action::Attach { .. } | Action::Create { .. } if clients[index].agent => {
+            return Err("the Agent owner connection is bound to its workspace".into());
         }
         Action::AgentAttach { name } => {
             let workspace = workspaces.get_mut(&name).ok_or(NO_WORKSPACE)?;
@@ -2038,9 +2007,9 @@ fn apply_action(
                 return Err("the workspace already has an Agent owner".into());
             }
             workspace.agent.starting = None;
-            workspace.dirty = true;
             let client = &mut clients[index];
             client.agent = true;
+            client.snapshot = None;
             client.workspace = Some(name);
             if let Some(payload) = &workspace.agent.view {
                 client.respond(Response::Agent(AgentEvent::Draft(payload.clone())));
@@ -2103,7 +2072,7 @@ fn apply_action(
                 controller: Some(client_id),
                 budget,
                 reported_focus: 0,
-                dirty: true,
+                layout_dirty: true,
             };
             workspace.new_tab(Some(directory), options.program)?;
             workspaces.insert(name.clone(), workspace);
@@ -2123,7 +2092,7 @@ fn apply_action(
                 close_search(client, Some(workspace));
             }
             workspace.controller = Some(client_id);
-            workspace.dirty = true;
+            workspace.layout_dirty = true;
             clients[index].workspace = Some(name);
             clients[index].agent_open = false;
         }
@@ -2171,15 +2140,14 @@ fn workspace_action(
             }
         }
         Action::Input { pane, data } if controller => {
-            let terminal = &mut pane_ref(workspace, pane)?.terminal;
-            let focus_report = data == b"\x1b[I" || data == b"\x1b[O";
-            if !focus_report {
-                terminal.core.note_input();
-            }
+            let pane = pane_ref(workspace, pane)?;
+            let terminal = &mut pane.terminal;
+            let focus_report = matches!(&data[..], b"\x1b[I" | b"\x1b[O");
             terminal.try_write(data)?;
             if !focus_report {
                 let core = &mut terminal.core;
-                workspace.dirty |= core.clear_selection() | core.scroll_display(Scroll::Bottom);
+                core.note_input();
+                pane.dirty |= core.clear_selection() | core.scroll_display(Scroll::Bottom);
             }
         }
         Action::AgentInput {
@@ -2192,14 +2160,20 @@ fn workspace_action(
             let result = agent_input(workspace, pane, generation, prompt, data)
                 .map_err(|error| error.to_string());
             clients[index].respond(Response::AgentInput { request, result });
-            workspace.dirty = true;
         }
         Action::AgentFile {
             pane,
             request,
             path,
             operation,
-        } if agent => {
+        } => {
+            if !clients[index].agent {
+                clients[index].respond(Response::AgentFile {
+                    request,
+                    result: Err("File access requires the workspace Agent owner".into()),
+                });
+                return Ok(());
+            }
             let path = pane_ref(workspace, pane).and_then(|pane| {
                 if path.is_absolute() {
                     return Ok(path);
@@ -2226,10 +2200,9 @@ fn workspace_action(
         Action::AgentNewTab { pane, request } if agent => {
             let result = pane_ref(workspace, pane)
                 .map_err(Failure::from)
-                .map(|pane| pane.terminal.current_directory())
+                .map(|pane| pane.terminal.current_directory().map(Path::to_owned))
                 .and_then(|directory| Ok(workspace.new_tab(directory, None)?))
                 .map_err(|error| error.to_string());
-            workspace.dirty |= result.is_ok();
             clients[index].respond(Response::AgentNewTab { request, result });
         }
         Action::ResizeSplit {
@@ -2253,7 +2226,10 @@ fn workspace_action(
             } {
                 return Err("pane is too small to split".into());
             }
-            let directory = workspace.panes[&previous].terminal.current_directory();
+            let directory = workspace.panes[&previous]
+                .terminal
+                .current_directory()
+                .map(Path::to_owned);
             let new = workspace.new_pane(directory, None)?;
             let tab = &mut workspace.tabs[workspace.active];
             tab.root.split(previous, new, axis);
@@ -2261,7 +2237,10 @@ fn workspace_action(
             workspace.resize(workspace.size)?;
         }
         Action::NewTab { pane } if controller => {
-            let directory = pane_ref(workspace, pane)?.terminal.current_directory();
+            let directory = pane_ref(workspace, pane)?
+                .terminal
+                .current_directory()
+                .map(Path::to_owned);
             workspace.new_tab(directory, None)?;
             workspace.active = workspace.tabs.len() - 1;
         }
@@ -2291,8 +2270,8 @@ fn workspace_action(
             workspace.close_panes(&panes, clients, closing)?;
         }
         Action::Scroll { pane, scroll } if controller => {
-            let core = &mut pane_ref(workspace, pane)?.terminal.core;
-            workspace.dirty |= core.scroll_display(scroll);
+            let pane = pane_ref(workspace, pane)?;
+            pane.dirty |= pane.terminal.core.scroll_display(scroll);
         }
         Action::SelectionStart {
             pane,
@@ -2305,20 +2284,20 @@ fn workspace_action(
                 let core = &mut other.terminal.core;
                 if *id == pane {
                     core.selection_start(point, side, kind);
+                    other.dirty = true;
                 } else {
-                    core.clear_selection();
+                    other.dirty |= core.clear_selection();
                 }
             }
-            workspace.dirty = true;
         }
         Action::SelectionUpdate { pane, point, side } if controller => {
-            let core = &mut pane_ref(workspace, pane)?.terminal.core;
-            validate_point(core, point)?;
-            workspace.dirty |= core.selection_update(point, side);
+            let pane = pane_ref(workspace, pane)?;
+            validate_point(&pane.terminal.core, point)?;
+            pane.dirty |= pane.terminal.core.selection_update(point, side);
         }
         Action::PromptJump { pane, previous } if controller => {
-            let core = &mut pane_ref(workspace, pane)?.terminal.core;
-            workspace.dirty |= core.prompt_jump(previous);
+            let pane = pane_ref(workspace, pane)?;
+            pane.dirty |= pane.terminal.core.prompt_jump(previous);
         }
         Action::CopySelection { pane, primary } => {
             let receiver = pane_ref(workspace, pane)?.terminal.core.copy_selection();
@@ -2338,7 +2317,7 @@ fn workspace_action(
             Ok(source) => {
                 let core = &mut source.terminal.core;
                 let (receiver, cancelled) = core.read_history(block, cursor, query.as_deref());
-                clients[index].reads.push(PendingRead {
+                clients[index].reads.push(Pending {
                     source: RequestSource {
                         request,
                         pane,
@@ -2358,7 +2337,8 @@ fn workspace_action(
             query,
         } => {
             clients[index].search.take_if(|search| search.pane != pane);
-            let core = &mut pane_ref(workspace, pane)?.terminal.core;
+            let target = pane_ref(workspace, pane)?;
+            let core = &mut target.terminal.core;
             let search = clients[index].search.get_or_insert_with(|| PaneSearch {
                 pane,
                 request,
@@ -2386,7 +2366,7 @@ fn workspace_action(
                     _cancel: cancel,
                 };
             }
-            workspace.dirty = true;
+            target.dirty = true;
         }
         Action::SearchSelect {
             pane,
@@ -2397,10 +2377,10 @@ fn workspace_action(
                 && (search.pane, search.request) == (pane, request)
                 && let SearchState::Ready(result) = &search.state
             {
-                let core = &mut pane_ref(workspace, pane)?.terminal.core;
-                core.search_select(result, found as usize)?;
+                let pane = pane_ref(workspace, pane)?;
+                pane.terminal.core.search_select(result, found as usize)?;
+                pane.dirty = true;
             }
-            workspace.dirty = true;
         }
         Action::SearchCancel { pane, request } => {
             if (clients[index].search.as_ref())
@@ -2408,7 +2388,6 @@ fn workspace_action(
             {
                 close_search(&mut clients[index], Some(workspace));
             }
-            workspace.dirty = true;
         }
         Action::AgentOpen => {
             let client = &mut clients[index];
@@ -2417,7 +2396,11 @@ fn workspace_action(
                 client.respond(Response::Agent(AgentEvent::Draft(payload.clone())));
             }
             for model in workspace.agent.models.values() {
-                client.respond(Response::Agent(AgentEvent::Model(model.clone())));
+                let mut model = model.clone();
+                for tool in model.messages.iter_mut().filter_map(|m| m.tool.as_mut()) {
+                    tool.sample();
+                }
+                client.respond(Response::Agent(AgentEvent::Model(model)));
             }
             client.respond(Response::Agent(AgentEvent::Ready));
         }
@@ -2501,7 +2484,8 @@ fn agent_input(
     prompt: Option<u64>,
     data: Vec<u8>,
 ) -> Result<Option<u64>, Failure> {
-    let terminal = &mut pane_ref(workspace, pane)?.terminal;
+    let pane = pane_ref(workspace, pane)?;
+    let terminal = &mut pane.terminal;
     let core = &mut terminal.core;
     if core.input_generation() != generation {
         return Err("Terminal input changed; observe it again before sending input".into());
@@ -2512,8 +2496,9 @@ fn agent_input(
     if prompt.is_some_and(|prompt| core.shell_prompt() != Some(prompt)) {
         return Err("The shell is not at an untouched prompt".into());
     }
-    core.note_input();
     terminal.try_write(data)?;
+    terminal.core.note_input();
+    pane.dirty = true;
     Ok(prompt)
 }
 
@@ -2524,6 +2509,7 @@ fn close_search(client: &mut Connection, workspace: Option<&mut Workspace>) {
         && let Some(pane) = workspace.and_then(|workspace| workspace.panes.get_mut(&search.pane))
     {
         pane.terminal.core.restore_search(origin);
+        pane.dirty = true;
     }
 }
 

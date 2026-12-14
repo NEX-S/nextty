@@ -25,14 +25,24 @@ use std::time::{Duration, Instant};
 pub(crate) const WHEEL_LINES: i32 = 3;
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
-pub(crate) const READ_ONLY: &str = "READ ONLY — attach again to take control; Alt+q detach";
+pub(crate) const READ_ONLY: &str = "Attach again to take control · Alt+q detach";
 
-fn tab_color(tab: &TabView) -> u32 {
-    match tab.activity {
-        TabActivity::Running => WARNING,
-        TabActivity::Finished | TabActivity::Idle | TabActivity::Unknown => ACCENT,
-        TabActivity::Failed => FAILED,
+/// A single cell in an existing split gutter, pointing into the input pane.
+pub(crate) fn focus_mark(snapshot: &Snapshot) -> Option<(u16, u16, &'static str)> {
+    if !snapshot.controller || snapshot.panes.len() < 2 {
+        return None;
     }
+    let r = snapshot.focused_pane()?.rect;
+    let (x, y) = (r.x + r.cols / 2, r.y + r.rows / 2);
+    Some(if r.x > 0 {
+        (r.x - 1, y, "▸")
+    } else if r.y > 1 {
+        (x, r.y - 1, "▾")
+    } else if snapshot.panes.iter().any(|p| p.rect.x > r.cols) {
+        (r.cols, y, "◂")
+    } else {
+        (x, r.y + r.rows, "▴")
+    })
 }
 
 /// The tab row's background, a little darker than the terminal's.
@@ -164,19 +174,15 @@ fn open_object(client: &Client, pane: PaneId, text: &str) -> io::Result<()> {
 
 /// What Alt+c copies: the selection, else the latest command output.
 fn copy_action(client: &Client, pane: PaneId) -> Option<Action> {
-    if client
-        .screens()
-        .get(&pane)
-        .is_some_and(|screen| screen.selection_range().is_some())
-    {
+    let screen = client.screens().get(&pane)?;
+    if screen.selection_range().is_some() {
         return Some(Action::CopySelection {
             pane,
             primary: false,
         });
     }
-    client
-        .snapshot()?
-        .pane(pane)?
+    screen
+        .shell
         .blocks
         .iter()
         .rfind(|block| block.output.is_some())
@@ -222,28 +228,28 @@ pub(crate) struct TabBar {
 
 type TabLayout = Vec<(usize, u16, u16)>;
 
-/// The tabs that fit beside `label`, as (index, column, width), always including the active tab.
-fn tab_layout(snapshot: &Snapshot, columns: u16, label: &str) -> TabLayout {
-    let tab_width = |title: &str| text_width(title).min(22) as u16 + 8;
+/// The tabs that fit beside the overflow counts, always including the active tab.
+fn tab_layout(snapshot: &Snapshot, columns: u16, counts: u16) -> TabLayout {
+    let tab_width = |tab: &TabView| {
+        let number = if snapshot.tabs.len() > 1 {
+            tab.id.ilog10() as u16 + 2
+        } else {
+            0
+        };
+        (text_width(&tab.title).min(22) as u16 + number).min(22) + 8
+    };
     let active = snapshot
         .tabs
         .iter()
         .position(|tab| tab.id == snapshot.active_tab)
         .unwrap_or(0);
-    let active_width = snapshot
-        .tabs
-        .get(active)
-        .map_or(9, |tab| tab_width(&tab.title));
-    // A read-only viewer keeps room for its indicator even beside a wide active tab.
-    let minimum = if snapshot.controller { 0 } else { 12 };
-    let reserve = (text_width(label).min(usize::from(columns)) as u16 + 3)
-        .min(columns.saturating_sub(5 + active_width))
-        .max(minimum.min(columns.saturating_sub(5 + 9)));
+    let active_width = snapshot.tabs.get(active).map_or(9, tab_width);
+    let reserve = (counts + 3).min(columns.saturating_sub(5 + active_width));
     let available = columns.saturating_sub(5 + reserve);
     let mut start = active;
     let mut used = active_width.min(available);
     while start > 0 {
-        let width = tab_width(&snapshot.tabs[start - 1].title).min(available) + 1;
+        let width = tab_width(&snapshot.tabs[start - 1]).min(available) + 1;
         if used + width > available {
             break;
         }
@@ -253,7 +259,7 @@ fn tab_layout(snapshot: &Snapshot, columns: u16, label: &str) -> TabLayout {
     let mut x = 3;
     let mut layout = Vec::new();
     for (index, tab) in snapshot.tabs.iter().enumerate().skip(start) {
-        let width = tab_width(&tab.title).min((3 + available).saturating_sub(x));
+        let width = tab_width(tab).min((3 + available).saturating_sub(x));
         if width < 9 {
             break;
         }
@@ -263,7 +269,7 @@ fn tab_layout(snapshot: &Snapshot, columns: u16, label: &str) -> TabLayout {
     layout
 }
 
-fn tab_bar(snapshot: &Snapshot, columns: u16, status: &str) -> TabBar {
+fn tab_bar(snapshot: &Snapshot, columns: u16) -> TabBar {
     // How many tabs the layout leaves off before and after the shown ones.
     let hidden = |tabs: &TabLayout| {
         let (first, last) = (tabs.first(), tabs.last());
@@ -273,15 +279,14 @@ fn tab_bar(snapshot: &Snapshot, columns: u16, status: &str) -> TabBar {
     let label = |(before, after): (usize, usize)| {
         let before = (before > 0).then(|| format!("‹{before}"));
         let after = (after > 0).then(|| format!("{after}›"));
-        let status = (!status.is_empty()).then(|| status.to_owned());
-        let parts: Vec<_> = [before, after, status].into_iter().flatten().collect();
+        let parts: Vec<_> = [before, after].into_iter().flatten().collect();
         parts.join(" ")
     };
-    let mut tabs = tab_layout(snapshot, columns, status);
+    let mut tabs = tab_layout(snapshot, columns, 0);
     let mut counts = hidden(&tabs);
     // The counts take columns from the tabs, which can change what is hidden.
     if counts != (0, 0) {
-        tabs = tab_layout(snapshot, columns, &label(counts));
+        tabs = tab_layout(snapshot, columns, text_width(&label(counts)) as u16);
         counts = hidden(&tabs);
     }
     let end = tabs.last().map_or(3, |&(_, x, width)| x + width + 1);
@@ -332,29 +337,15 @@ impl TabBar {
 pub(crate) fn block_at(client: &Client, pane: PaneId, point: Point) -> Option<(PaneId, u64)> {
     let screen = client.screens().get(&pane)?;
     let row = (point.line + screen.display_offset() as i32) as usize;
-    screen
-        .row_output(client.snapshot()?.pane(pane)?, row)
-        .map(|block| (pane, block.id))
+    screen.row_output(row).map(|block| (pane, block.id))
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct PanelLayout {
     pub terminal_columns: u16,
     pub file_width: u16,
-}
-
-impl PanelLayout {
-    pub fn new(terminal_columns: u16, sidebar_columns: u16, files_open: bool) -> Self {
-        let file_width = if files_open {
-            crate::file_panel::sidebar_width(sidebar_columns)
-        } else {
-            0
-        };
-        Self {
-            terminal_columns: terminal_columns.saturating_sub(file_width).max(2),
-            file_width,
-        }
-    }
+    pub agent_width: u16,
+    pub document: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -418,20 +409,67 @@ pub(crate) struct Ui {
 }
 
 impl Ui {
-    pub fn panel_state(&self) -> impl PartialEq + use<> {
-        (
-            self.resources.open,
-            self.files_open,
-            self.file_preview_open(),
-            self.diff.is_some(),
-            self.agent.open,
-        )
-    }
-
-    pub fn expand_diff(&self, columns: u16) -> bool {
-        self.diff
+    /// Collapse views, not sessions. A full-width Agent overlays the existing terminal.
+    pub fn panels(&self, columns: u16, preferred: Option<u16>) -> PanelLayout {
+        const CENTER: u16 = 40;
+        const MIN_AGENT: u16 = 32;
+        let focus = if self.focus == Focus::Monitor {
+            self.monitor_return
+        } else {
+            self.focus
+        };
+        let list = focus == Focus::Files
+            && self
+                .files
+                .as_ref()
+                .is_some_and(|f| f.focus() == FileFocus::List);
+        if self.agent.open
+            && columns < CENTER + MIN_AGENT
+            && focus.is_agent()
+            && self.diff.is_none()
+        {
+            return PanelLayout {
+                terminal_columns: columns,
+                file_width: 0,
+                agent_width: if self.search.open { 0 } else { columns },
+                document: false,
+            };
+        }
+        let mut agent = if self.agent.open && columns >= CENTER + MIN_AGENT {
+            preferred
+                .unwrap_or_else(|| columns.saturating_sub(CENTER + MIN_AGENT).clamp(36, 80))
+                .min(columns - CENTER)
+        } else {
+            0
+        };
+        let mut files = 0;
+        if self.files_open {
+            let width =
+                crate::file_panel::sidebar_width(if agent == 0 { columns } else { columns / 2 });
+            if columns - agent >= CENTER + width {
+                files = width;
+            } else if list {
+                agent = 0;
+                files = crate::file_panel::sidebar_width(columns)
+                    .max(columns.saturating_sub(2).min(12));
+            }
+        }
+        let mut terminal = columns - agent - files;
+        if self
+            .diff
             .as_ref()
-            .is_some_and(|diff| diff.text_columns(columns) < 40)
+            .is_some_and(|diff| diff.text_columns(terminal) < CENTER)
+        {
+            files = 0;
+            agent = 0;
+            terminal = columns;
+        }
+        PanelLayout {
+            terminal_columns: terminal.max(2),
+            file_width: files,
+            agent_width: agent,
+            document: self.file_preview_open(),
+        }
     }
 
     pub fn uncover_focus(&mut self, monitor_covers: bool, diff_covers: bool) {
@@ -915,33 +953,34 @@ impl Ui {
             }
             return Ok(KeyResult::Handled);
         }
-        if let Some(result) = self.agent_key_input(client, &key)? {
-            return Ok(result);
-        }
-        if self.search.open {
-            if paste {
-                return Ok(KeyResult::Paste);
+        match self.input_target() {
+            Some(PasteTarget::Agent(..)) => return Ok(self.agent_key_input(client, &key)),
+            Some(PasteTarget::Search) => {
+                if paste {
+                    return Ok(KeyResult::Paste);
+                }
+                self.search.key(client, key.symbol, shift, control)?;
+                if !control && !key.text.is_empty() {
+                    self.search.edit(client, key.text)?;
+                }
+                return Ok(KeyResult::Handled);
             }
-            self.search.key(client, key.symbol, shift, control)?;
-            if !control && !key.text.is_empty() {
-                self.search.edit(client, key.text)?;
+            Some(PasteTarget::Monitor) => {
+                if paste && self.resources.searching {
+                    return Ok(KeyResult::Paste);
+                }
+                let symbol = if key.symbol == keysym::TAB && shift {
+                    keysym::LEFT_TAB
+                } else {
+                    key.symbol
+                };
+                self.resources.key(symbol, key.text, control);
+                if !self.resources.open {
+                    self.focus_monitor();
+                }
+                return Ok(KeyResult::Handled);
             }
-            return Ok(KeyResult::Handled);
-        }
-        if self.resources.open && self.focus == Focus::Monitor {
-            if paste && self.resources.searching {
-                return Ok(KeyResult::Paste);
-            }
-            let symbol = if key.symbol == keysym::TAB && shift {
-                keysym::LEFT_TAB
-            } else {
-                key.symbol
-            };
-            self.resources.key(symbol, key.text, control);
-            if !self.resources.open {
-                self.focus_monitor();
-            }
-            return Ok(KeyResult::Handled);
+            _ => self.cancel_rewind(),
         }
         if self.focus == Focus::Diff
             && let Some(diff) = &mut self.diff
@@ -1063,7 +1102,7 @@ impl Ui {
                         .filter(|s| !s.chars().any(char::is_control))
                     {
                         let data = format!("'{}'", path.replace('\'', "'\\''")).into_bytes();
-                        client.send(Action::Input { pane, data })?;
+                        client.send_input(pane, &data)?;
                         self.focus = Focus::Terminal;
                     } else {
                         self.message("Cannot insert this path into the terminal");
@@ -1151,7 +1190,7 @@ impl Ui {
     }
 
     /// Runs an Alt shortcut shared by both frontends; false when `key` is not one.
-    pub fn alt(&mut self, client: &mut Client, key: char) -> io::Result<bool> {
+    pub fn alt(&mut self, client: &mut Client, key: char, panels: PanelLayout) -> io::Result<bool> {
         let Some(snapshot) = client.snapshot() else {
             return Ok(false);
         };
@@ -1179,12 +1218,14 @@ impl Ui {
             _ => return Ok(false),
         };
         self.search.close(client)?;
-        if matches!(key, 'a' | 'f') && self.diff.take().is_some() {
-            if key == 'a' && self.agent.open {
+        if matches!(key, 'a' | 'f') {
+            let diff = self.diff.take().is_some();
+            if key == 'a' && self.agent.open && (diff || panels.agent_width == 0) {
                 self.focus = Focus::Editor;
                 return Ok(true);
             }
-            if key == 'f' && self.files_open {
+            if key == 'f' && self.files_open && (diff || panels.file_width == 0) {
+                self.files.as_mut().unwrap().focus_list();
                 self.focus = Focus::Files;
                 return Ok(true);
             }
@@ -1248,32 +1289,31 @@ impl Ui {
         config: &Config,
     ) -> (Option<Grid>, Option<Grid>) {
         self.file_rects = (list, preview);
-        let files = self
-            .files
-            .as_mut()
-            .filter(|_| self.files_open && list.cols != 0);
-        let mut document = None;
-        let list = files.map(|files| {
-            if self.diff.is_none() && files.preview_path.is_some() {
+        let focused = self.browsing_files() && !self.modal() && !self.search.open;
+        let mut tree = None;
+        let mut document = self.diff.as_mut().map(|diff| diff.grid(preview, config));
+        if self.files_open
+            && let Some(files) = &mut self.files
+        {
+            if document.is_none() && files.preview_path.is_some() && preview.rows > 0 {
                 document = Some(crate::file_panel::preview(
                     files,
                     preview,
-                    self.focus == Focus::Files && files.focus() == FileFocus::Preview,
+                    focused && files.focus() == FileFocus::Preview,
                     config,
                 ));
             }
-            crate::file_panel::list(
-                files,
-                list,
-                preedit,
-                self.focus == Focus::Files && files.focus() == FileFocus::List,
-                config,
-            )
-        });
-        if let Some(diff) = &mut self.diff {
-            document = Some(diff.grid(preview, config));
+            if list.cols > 0 {
+                tree = Some(crate::file_panel::list(
+                    files,
+                    list,
+                    preedit,
+                    focused && files.focus() == FileFocus::List,
+                    config,
+                ));
+            }
         }
-        (list, document)
+        (tree, document)
     }
 
     fn file_pointer(&mut self, kind: PointerKind, column: u16, row: u16) -> io::Result<()> {
@@ -1476,6 +1516,7 @@ impl Ui {
         [
             self.status.as_ref().map(|(_, until)| *until),
             self.resources.stats.deadline(),
+            self.agent.clock_tick.filter(|_| self.agent.open),
         ]
         .into_iter()
         .flatten()
@@ -1500,7 +1541,12 @@ impl Ui {
             .status
             .take_if(|(_, until)| Instant::now() >= *until)
             .is_some();
-        let mut changed = (agent && self.agent.open) | layout | expired;
+        let tick = self
+            .agent
+            .clock_tick
+            .take_if(|at| Instant::now() >= *at)
+            .is_some();
+        let mut changed = ((agent || tick) && self.agent.open) | layout | expired;
         if let Some(snapshot) = client.snapshot() {
             let directory = if client.is_remote() {
                 Some(Path::new("/"))
@@ -1543,60 +1589,178 @@ impl Ui {
         self.status = Some((message.into(), Instant::now() + Duration::from_secs(4)));
     }
 
+    fn footer_context(&self, client: &Client) -> (String, String, &'static str) {
+        let mut detail = String::new();
+        let mut hint = "";
+        let target = match self.input_target() {
+            _ if self.modal() => "Confirm",
+            Some(PasteTarget::Search) => {
+                hint = "Esc Back";
+                "Search"
+            }
+            Some(PasteTarget::Monitor) if self.resources.searching => "Process filter",
+            Some(PasteTarget::Agent(..)) if self.agent.active().context.preview.is_some() => {
+                hint = "Esc Back";
+                "Snapshot"
+            }
+            Some(PasteTarget::Agent(_, turn)) => {
+                if client.can_agent_input() || self.focus != Focus::Editor {
+                    hint = self.agent_hint();
+                }
+                match self.focus {
+                    Focus::Output => "Agent output",
+                    Focus::Controls => "Agent action",
+                    _ if turn.is_some() => "Agent rewind",
+                    _ => "Agent draft",
+                }
+            }
+            Some(PasteTarget::Files) if self.focus == Focus::Diff => {
+                if let Some(diff) = &self.diff {
+                    detail = diff.path.display().to_string();
+                }
+                hint = "Esc Back";
+                "Diff"
+            }
+            Some(PasteTarget::Files) => {
+                let files = self.files.as_ref().unwrap();
+                let preview = files.focus() == FileFocus::Preview;
+                let path = if preview {
+                    files.preview_path.as_deref()
+                } else {
+                    files.selected().map(|e| e.path.as_path())
+                };
+                if let Some(path) = path {
+                    detail = path
+                        .strip_prefix(files.directory())
+                        .unwrap_or(path)
+                        .display()
+                        .to_string();
+                }
+                if preview && let Some(doc) = &files.preview.doc {
+                    let (line, column) = doc.cursor();
+                    detail.push_str(&format!("  {}:{}", line + 1, column + 1));
+                    if client.controller() {
+                        hint = "Ctrl+S Save";
+                    }
+                    if doc.dirty() { "Edit *" } else { "Edit" }
+                } else if preview {
+                    "Preview"
+                } else if files.is_search() {
+                    "File search"
+                } else {
+                    "Files"
+                }
+            }
+            Some(PasteTarget::Monitor | PasteTarget::Pane { .. }) | None => {
+                let snapshot = client.snapshot();
+                if let Some(directory) = snapshot
+                    .and_then(Snapshot::focused_pane)
+                    .and_then(|p| p.cwd.as_deref())
+                {
+                    detail = if !client.is_remote()
+                        && let Some(relative) = std::env::var_os("HOME")
+                            .as_deref()
+                            .and_then(|home| directory.strip_prefix(home).ok())
+                    {
+                        Path::new("~").join(relative).display().to_string()
+                    } else {
+                        directory.display().to_string()
+                    };
+                    if let Some(branch) = self
+                        .resources
+                        .stats
+                        .branch()
+                        .filter(|_| !client.is_remote())
+                    {
+                        detail.push_str(" 󱐋 ");
+                        detail.push_str(branch);
+                    }
+                }
+                if let Some(s) = snapshot.filter(|s| s.panes.len() > 1 && self.terminal_input()) {
+                    return (format!("Terminal {}", s.focused), detail, hint);
+                }
+                ""
+            }
+        };
+        (target.to_owned(), detail, hint)
+    }
+
+    /// Identity and access survive transient notices and take priority over controls.
     pub fn footer(&mut self, client: &Client, columns: u16, pointer: Option<u16>) -> View {
+        let (target, detail, hint) = self.footer_context(client);
+        let width = columns.saturating_sub(2);
+        // SSH names must leave room for the monitor's local-source label and toggle.
+        let width = if client.is_remote() && self.resources.open {
+            width.saturating_sub(11).max(width.min(10))
+        } else {
+            width
+        };
+        let mut identity = String::new();
         let read_only = !client.controller();
-        let x = if read_only { 5 } else { 1 };
-        let available = columns.saturating_sub(x);
+        if let Some(host) = client.remote_target() {
+            let reserve = if read_only { 10 } else { 6 };
+            let room = width.saturating_sub(reserve);
+            let budget = room
+                .saturating_sub(text_width(&target) as u16)
+                .max(room.min(8));
+            if budget > 0 {
+                identity = format!("SSH {}  ", crate::width::fit_middle(host, budget));
+            }
+        }
+        if read_only {
+            identity.push_str("RO  ");
+        }
+        identity.push_str(&target);
+        let identity = fit_label(identity.trim_end(), width);
+        let used = text_width(&identity) as u16;
+        let x = if used == 0 { 1 } else { used.saturating_add(3) };
+        let notice = self.status.as_ref().map(|(msg, _)| msg.as_str());
+        let detail = notice.unwrap_or(&detail);
+        let room = columns.saturating_sub(x);
+        let available = if self.resources.open {
+            room
+        } else if notice.is_some() {
+            room.min(4)
+        } else {
+            let reserve = text_width(detail).min(16) + text_width(hint) + 2;
+            room.saturating_sub(reserve as u16).max(room.min(4))
+        };
         let mut view = self
             .resources
             .footer(columns, available, client.is_remote(), pointer);
-        let end = view.texts.iter().map(|t| t.x).min().unwrap_or(columns);
-        if read_only {
-            view.text(1, 0, 2, "RO", WARNING);
+        let mut end = view.texts.iter().map(|t| t.x).min().unwrap_or(columns);
+        view.text(
+            1,
+            0,
+            used,
+            identity,
+            if read_only { WARNING } else { ACCENT },
+        );
+        let budget = end
+            .saturating_sub(x)
+            .saturating_sub(2 + text_width(detail).min(16) as u16);
+        let hint = if text_width(hint) > usize::from(budget) {
+            hint.rsplit_once(" · ").map_or(hint, |(_, short)| short)
+        } else {
+            hint
+        };
+        let hint_len = text_width(hint) as u16;
+        if hint_len > 0 && hint_len <= budget && notice.is_none() {
+            end -= hint_len + 1;
+            view.text(end, 0, hint_len, hint, MUTED);
         }
-        let width = end.saturating_sub(x + 1);
-        if width > 0 && self.modal() {
-            view.text(x, 0, width, "Confirm", ACCENT);
-        } else if width > 0 {
-            let label = self.footer_label(client);
-            view.text(x, 0, width, crate::width::fit_middle(&label, width), MUTED);
+        let remaining = end.saturating_sub(x).saturating_sub(1);
+        if remaining > 0 && !detail.is_empty() {
+            let color = if notice.is_some() { INK } else { MUTED };
+            view.text(
+                x,
+                0,
+                remaining,
+                crate::width::fit_middle(detail, remaining),
+                color,
+            );
         }
         view
-    }
-
-    fn footer_label<'a>(&'a self, client: &'a Client) -> Cow<'a, str> {
-        if let Some((message, _)) = &self.status {
-            return Cow::Borrowed(message);
-        }
-        let Some(snapshot) = client.snapshot() else {
-            return Cow::Borrowed("");
-        };
-        let directory = if self.browsing_files() {
-            self.files.as_ref().map(FileNav::directory)
-        } else {
-            snapshot.focused_pane().and_then(|pane| pane.cwd.as_deref())
-        };
-        let Some(directory) = directory else {
-            return Cow::Borrowed("");
-        };
-        let remote = client.is_remote();
-        let path = if !remote
-            && let Some(relative) = std::env::var_os("HOME")
-                .as_deref()
-                .and_then(|home| directory.strip_prefix(home).ok())
-        {
-            if relative.as_os_str().is_empty() {
-                "~".into()
-            } else {
-                Cow::Owned(format!("~/{}", relative.display()))
-            }
-        } else {
-            directory.to_string_lossy()
-        };
-        match self.resources.stats.branch().filter(|_| !remote) {
-            Some(branch) => Cow::Owned([path.as_ref(), " 󱐋 ", branch].concat()),
-            None => path,
-        }
     }
 
     /// Applies a daemon response both frontends handle alike; the others come back.
@@ -1606,10 +1770,7 @@ impl Ui {
         response: Response,
     ) -> io::Result<Option<Response>> {
         match response {
-            Response::ScreenDirty => {
-                self.search.observe(client)?;
-                return Ok(Some(response));
-            }
+            Response::Layout => self.search.observe(client)?,
             Response::Error(error) => self.message(error),
             Response::Search {
                 pane,
@@ -1718,19 +1879,13 @@ impl Ui {
         &mut self,
         snapshot: &Snapshot,
         columns: u16,
-        status: &str,
         pointer: Option<u16>,
         config: &Config,
         mut draw: impl FnMut(TabPart<'_>),
     ) {
-        let bar = tab_bar(snapshot, columns, status);
+        let bar = tab_bar(snapshot, columns);
         let hit = pointer.and_then(|column| bar.at(snapshot, column));
         let row = tab_row_color(config);
-        let (prompt, label) = if snapshot.controller {
-            (MUTED, 0xb8b8b8)
-        } else {
-            (WARNING, WARNING)
-        };
         let text = |x, width, text, color, background| TabPart::Text {
             x,
             width,
@@ -1739,7 +1894,7 @@ impl Ui {
             background,
         };
         let underline = |x, width, color| TabPart::Underline { x, width, color };
-        draw(text(1, 1, "›", prompt, row));
+        draw(text(1, 1, "›", MUTED, row));
         for &(index, x, width) in &bar.tabs {
             let tab = &snapshot.tabs[index];
             let active = tab.id == snapshot.active_tab;
@@ -1755,8 +1910,24 @@ impl Ui {
                 MUTED
             };
             draw(TabPart::Tab { x, width, color });
-            draw(text(x + 2, 1, "•", tab_color(tab), color));
-            draw(text(x + 4, width - 8, &tab.title, title, color));
+            let ink = match tab.activity {
+                TabActivity::Running => WARNING,
+                TabActivity::Failed => FAILED,
+                TabActivity::Finished | TabActivity::Idle | TabActivity::Unknown => ACCENT,
+            };
+            draw(text(x + 2, 1, "•", ink, color));
+            let label = if snapshot.tabs.len() > 1 {
+                Cow::Owned(format!("{} {}", tab.id, tab.title))
+            } else {
+                Cow::Borrowed(tab.title.as_str())
+            };
+            draw(TabPart::Text {
+                x: x + 4,
+                width: width - 8,
+                text: &label,
+                color: title,
+                background: color,
+            });
             let close_color = if close { DANGER } else { MUTED };
             draw(text(x + width - 3, 1, "×", close_color, color));
             if close {
@@ -1768,7 +1939,7 @@ impl Ui {
         }
         if let Some(plus) = bar.plus {
             let hovered = hit == Some(TabHit::New);
-            let color = if hovered { ACCENT } else { 0x606060 };
+            let color = if hovered { ACCENT } else { MUTED };
             draw(text(plus + 1, 1, "+", color, row));
             if hovered {
                 draw(underline(plus + 1, 1, color));
@@ -1780,7 +1951,7 @@ impl Ui {
             draw(underline(x, width, INK));
         }
         let width = text_width(&bar.label) as u16;
-        draw(text(bar.label_x, width, &bar.label, label, row));
+        draw(text(bar.label_x, width, &bar.label, MUTED, row));
         self.tabs = Some(bar);
     }
 }
@@ -2008,9 +2179,6 @@ impl Search {
         if self.truncated {
             status.push('+');
         }
-        if !self.controller {
-            status.push_str(if columns >= 40 { " read-only" } else { " RO" });
-        }
         let status = fit_label(&status, (columns.saturating_sub(5).min(columns / 2)) as u16);
         let status_width = text_width(&status);
         let (field, caret) = self
@@ -2045,10 +2213,6 @@ pub(crate) mod tests {
             title: String::new(),
             cwd: None,
             process: Default::default(),
-            blocks: Vec::new(),
-            command_blocks: Vec::new(),
-            input_generation: 0,
-            shell_prompt: None,
         }
     }
 
@@ -2199,7 +2363,7 @@ pub(crate) mod tests {
             Focus::Controls,
         ] {
             ui.focus = origin;
-            ui.alt(&mut client, 'm').unwrap();
+            ui.alt(&mut client, 'm', ui.panels(120, None)).unwrap();
             ui.monitor_action(crate::monitor::Action::Tab(crate::monitor::Page::Memory));
             ui.key(
                 &mut client,
@@ -2222,8 +2386,8 @@ pub(crate) mod tests {
         let directory = std::env::current_dir().unwrap();
         let (mut client, mut peer) = pair(&[(1, "test", TabActivity::Idle)], Some(directory));
         let mut ui = Ui::new().unwrap();
-        assert!(ui.alt(&mut client, 'f').unwrap());
-        assert!(ui.alt(&mut client, 'a').unwrap());
+        assert!(ui.alt(&mut client, 'f', ui.panels(120, None)).unwrap());
+        assert!(ui.alt(&mut client, 'a', ui.panels(120, None)).unwrap());
         assert!(ui.files_open && ui.agent.open && ui.focus == Focus::Editor);
         ui.paste(
             &mut client,
@@ -2231,10 +2395,10 @@ pub(crate) mod tests {
             "keep draft",
         )
         .unwrap();
-        assert!(ui.alt(&mut client, 'a').unwrap());
+        assert!(ui.alt(&mut client, 'a', ui.panels(120, None)).unwrap());
         assert!(ui.files_open && !ui.agent.open && ui.focus == Focus::Files);
-        assert!(ui.alt(&mut client, 'a').unwrap());
-        assert!(ui.alt(&mut client, 'v').unwrap());
+        assert!(ui.alt(&mut client, 'a', ui.panels(120, None)).unwrap());
+        assert!(ui.alt(&mut client, 'v', ui.panels(120, None)).unwrap());
         assert!(!ui.files_open && ui.focus == Focus::Terminal);
         assert_eq!(ui.agent.active().composer.input, "keep draft");
         assert!(matches!(
@@ -2243,13 +2407,13 @@ pub(crate) mod tests {
                 axis: Axis::LeftRight
             }]
         ));
-        assert!(ui.alt(&mut client, 'm').unwrap());
+        assert!(ui.alt(&mut client, 'm', ui.panels(120, None)).unwrap());
         assert!(ui.resources.open && !ui.files_open);
-        assert!(!ui.alt(&mut client, 'z').unwrap());
+        assert!(!ui.alt(&mut client, 'z', ui.panels(120, None)).unwrap());
     }
 
     #[test]
-    fn tab_bar_keeps_the_active_tab_and_status_visible_and_hits_its_geometry() {
+    fn tab_bar_keeps_the_active_tab_visible_and_hits_its_geometry() {
         let mut snapshot = Snapshot {
             name: "tabs".into(),
             controller: true,
@@ -2266,7 +2430,7 @@ pub(crate) mod tests {
         };
         for active in [1, 6, 12] {
             snapshot.active_tab = active;
-            let bar = tab_bar(&snapshot, 80, "SSH");
+            let bar = tab_bar(&snapshot, 80);
             let &(index, x, width) = (bar.tabs.iter())
                 .find(|tab| snapshot.tabs[tab.0].id == active)
                 .unwrap();
@@ -2286,12 +2450,8 @@ pub(crate) mod tests {
                     assert_eq!(bar.at(&snapshot, column), Some(TabHit::Scroll(direction)));
                 }
             }
-            assert!(bar.label.ends_with("SSH") && bar.plus.unwrap() + 3 <= bar.label_x);
+            assert!(bar.plus.unwrap() + 3 <= bar.label_x);
         }
-        snapshot.tabs.truncate(1);
-        snapshot.controller = false;
-        let bar = tab_bar(&snapshot, 40, "Read-only  CPU 100%  MEM 100%  DSK 100%");
-        assert!(bar.label.starts_with("Read-only"), "{}", bar.label);
     }
 
     #[test]

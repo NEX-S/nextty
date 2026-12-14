@@ -114,20 +114,18 @@ struct GuiLayout {
 }
 
 impl GuiLayout {
-    fn new(
-        width: f32,
-        height: f32,
-        cell: (f32, f32),
-        agent_width: Option<f32>,
-        files_open: bool,
-    ) -> Self {
-        let side_width = agent_width.map_or(0., |width_px| width_px.min(width * 0.62));
-        let side = width - side_width;
-        let panels = crate::ui::PanelLayout::new(
-            (((side - TERMINAL_PADDING * 2.) / cell.0) as u16).max(2),
-            (side / cell.0) as u16,
-            files_open,
-        );
+    fn new(width: f32, height: f32, cell: (f32, f32), ui: &Ui) -> Self {
+        let columns = (((width - TERMINAL_PADDING * 2.) / cell.0) as u16).max(2);
+        let preferred = ui
+            .agent
+            .width
+            .map(|px| (px.min(width * 0.62) / cell.0).round() as u16);
+        let panels = ui.panels(columns, preferred);
+        let side = if panels.agent_width == columns {
+            0.
+        } else {
+            width - f32::from(panels.agent_width) * cell.0
+        };
         Self {
             left: f32::from(panels.file_width) * cell.0,
             top: cell.1,
@@ -161,9 +159,9 @@ impl GuiLayout {
     fn status(self, cell: (f32, f32)) -> f32 {
         self.height - cell.1 - 12.
     }
-    /// Rows available to the monitor, counting the status bar it displaces.
+    /// Rows available between the tabs and status bar before the monitor opens.
     fn monitor_rows(self, cell: (f32, f32)) -> u16 {
-        ((self.height - self.top - 12.) / cell.1) as u16
+        ((self.status(cell) - self.top) / cell.1) as u16
     }
     /// Rows between the tab row and the status bar.
     fn body_rows(self, cell: (f32, f32)) -> u16 {
@@ -179,7 +177,8 @@ impl GuiLayout {
         )
     }
     fn divider_contains(self, point: (f32, f32)) -> bool {
-        self.side < self.width
+        self.side > 0.
+            && self.side < self.width
             && point.0 >= self.side
             && point.0 < self.side + 8.
             && (self.top..self.footer).contains(&point.1)
@@ -367,12 +366,13 @@ impl WorkspaceView {
         let mut events = Vec::new();
         let mut pollfds = Vec::new();
         while self.running {
-            let ready = self.painter.ready()?;
-            let mut timeout = if self.dirty && ready && self.window.ready() {
-                0
-            } else {
-                -1
-            };
+            // Sample local output at the frame deadline. Over SSH, overlap the
+            // round trip with the current frame. Input always requests immediately.
+            let ready = self.painter.ready()? && self.window.ready();
+            if !self.dirty && (ready || self.client.is_remote()) {
+                self.client.request_screen()?;
+            }
+            let mut timeout = if self.dirty && ready { 0 } else { -1 };
             if let Some(until) = self.ui.deadline() {
                 timeout = crate::sys::timeout_until(timeout, until);
             }
@@ -392,10 +392,10 @@ impl WorkspaceView {
                 self.client.flush()?;
             }
             for event in events.drain(..) {
-                let panels = self.ui.panel_state();
+                let size = self.layout().size(self.cell);
                 self.handle(event)?;
                 self.uncover_focus();
-                if panels != self.ui.panel_state() {
+                if size != self.layout().size(self.cell) {
                     self.resize()?;
                 }
             }
@@ -434,7 +434,6 @@ impl WorkspaceView {
             if self.running && self.dirty && self.painter.ready()? && self.window.ready() {
                 self.draw()?;
                 self.dirty = false;
-                self.client.request_screen()?;
             }
         }
 
@@ -462,7 +461,7 @@ impl WorkspaceView {
             self.deferred.push_back(DeferredInput::Bytes(pane, data));
             return Ok(());
         }
-        self.client.send(Action::Input { pane, data })
+        self.client.send_input(pane, &data)
     }
     fn resize(&mut self) -> Result<()> {
         self.ui.search.close(&mut self.client)?;
@@ -590,7 +589,8 @@ impl WorkspaceView {
                 None => return Ok(false),
             },
         };
-        let handled = self.ui.alt(&mut self.client, key)?;
+        let panels = self.layout().panels;
+        let handled = self.ui.alt(&mut self.client, key, panels)?;
         self.dirty |= handled;
         Ok(handled)
     }
@@ -712,10 +712,9 @@ impl WorkspaceView {
             return Ok(());
         };
         match target {
-            PasteTarget::Pane { pane, bracketed } => self.client.send(Action::Input {
-                pane,
-                data: paste_bytes(text, bracketed),
-            })?,
+            PasteTarget::Pane { pane, bracketed } => self
+                .client
+                .send_input(pane, &paste_bytes(text, bracketed))?,
             target => self.ui.paste(&mut self.client, target, &text)?,
         }
         self.dirty = true;
@@ -724,9 +723,7 @@ impl WorkspaceView {
                 DeferredInput::Text(target, text) => {
                     self.ui.paste(&mut self.client, target, &text)?
                 }
-                DeferredInput::Bytes(pane, data) => {
-                    self.client.send(Action::Input { pane, data })?
-                }
+                DeferredInput::Bytes(pane, data) => self.client.send_input(pane, &data)?,
                 DeferredInput::Paste(target, primary) => {
                     self.request_paste(target, primary);
                     break;
@@ -738,31 +735,14 @@ impl WorkspaceView {
     fn layout(&self) -> GuiLayout {
         let (width, height, _) = self.window.size();
 
-        let agent_width = self.ui.agent.open.then(|| {
-            self.ui
-                .agent
-                .width
-                .unwrap_or(self.cell.0 * 36. + PADDING * 2.)
-        });
-        let mut layout = GuiLayout::new(
-            width as f32,
-            height as f32,
-            self.cell,
-            agent_width,
-            self.ui.files_open,
-        );
-        if self.ui.expand_diff(layout.panels.terminal_columns) {
-            layout = GuiLayout::new(layout.width, layout.height, self.cell, None, false);
-        }
+        let mut layout = GuiLayout::new(width as f32, height as f32, self.cell, &self.ui);
         if self.ui.resources.open {
             let total = layout.monitor_rows(self.cell);
             layout.footer -= f32::from(self.ui.resources.rows(total)) * self.cell.1 + 6.;
             layout.footer = layout.footer.max(layout.top);
         }
-        layout.document_rows = crate::file_panel::document_rows(
-            layout.body_rows(self.cell),
-            self.ui.file_preview_open(),
-        );
+        layout.document_rows =
+            crate::file_panel::document_rows(layout.body_rows(self.cell), layout.panels.document);
         layout
     }
     fn cell(&self) -> (u16, u16) {
@@ -825,9 +805,8 @@ impl WorkspaceView {
         let monitor_divider = self.ui.resources.open
             && unobstructed
             && (self.ui.resources.dragging || (self.pointer.1 - layout.footer).abs() <= 5.);
-        let agent_divider = !self.ui.files_open
-            && (self.agent_drag.is_some()
-                || (unobstructed && layout.divider_contains(self.pointer)));
+        let agent_divider =
+            self.agent_drag.is_some() || (unobstructed && layout.divider_contains(self.pointer));
         self.window.resize_cursor(agent_divider, monitor_divider);
 
         let hit = match self.locate(self.pointer) {
@@ -853,7 +832,8 @@ impl WorkspaceView {
                     range.map_or(point.line, |range| range.start.line) + s.display_offset() as i32;
                 let end =
                     range.map_or(point.line, |range| range.end.line) + s.display_offset() as i32;
-                (start..=end).any(|row| s.dirty.get(row as usize).copied().unwrap_or(false))
+                s.scrolled != 0
+                    || (start..=end).any(|row| s.dirty.get(row as usize).copied().unwrap_or(false))
             })
         });
         if hit == self.hover_cell && !changed_row {
@@ -981,9 +961,6 @@ impl WorkspaceView {
                 (layout.width - point.0 + grab).clamp(minimum, (layout.width * 0.62).max(minimum));
             if Some(width) != self.ui.agent.width {
                 self.ui.agent.width = Some(width);
-                if self.layout().size(self.cell) != layout.size(self.cell) {
-                    self.resize()?;
-                }
                 self.dirty = true;
             }
             return Ok(());
@@ -995,9 +972,7 @@ impl WorkspaceView {
             let bottom = layout.status(self.cell);
             let total = layout.monitor_rows(self.cell);
             let rows = ((bottom - point.1) / self.cell.1).round() as u16;
-            if self.ui.resources.resize(rows, total) {
-                self.resize()?;
-            }
+            self.dirty |= self.ui.resources.resize(rows, total);
             return Ok(());
         }
         // Panels light what the pointer is over; the panes do through `refresh_hover`.
@@ -1091,7 +1066,8 @@ impl WorkspaceView {
         self.scrollbars.clear();
         self.chrome(layout);
         let terminal_input = self.ui.terminal_input();
-        if layout.body_rows(self.cell) != 0
+        if layout.side > 0.
+            && layout.body_rows(self.cell) != 0
             && let Some((snapshot, screens)) = self.client.snapshot_and_screens_mut()
         {
             let right = snapshot
@@ -1145,8 +1121,8 @@ impl WorkspaceView {
                         let bar = Scrollbar::new(target, bounds, total, lines, offset);
                         self.scrollbars.extend(bar);
                     }
-                    let hide_cursor = pane.id == snapshot.focused
-                        && (!terminal_input || !self.preedit.is_empty());
+                    let hide_cursor =
+                        !terminal_input || pane.id == snapshot.focused && !self.preedit.is_empty();
                     let background = cache.update(screen, active, hide_cursor);
                     if background >> 8 != self.config.background {
                         self.painter.clear((background & !255) | alpha);
@@ -1157,7 +1133,7 @@ impl WorkspaceView {
                     {
                         for row in 0..screen.screen_lines() {
                             if screen
-                                .row_output(pane, row)
+                                .row_output(row)
                                 .is_some_and(|current| current.id == block)
                             {
                                 self.painter.rect(
@@ -1257,6 +1233,11 @@ impl WorkspaceView {
                     );
                 }
             }
+            if terminal_input && let Some((x, y, mark)) = crate::ui::focus_mark(snapshot) {
+                let x = grid_x + f32::from(x) * self.cell.0;
+                let y = grid_y + f32::from(y) * self.cell.1;
+                self.painter.text(mark, x, y, opaque(crate::panel::ACCENT));
+            }
         }
         self.draw_window_controls(layout);
         self.footer(layout);
@@ -1272,7 +1253,7 @@ impl WorkspaceView {
             let x = (self.file_rect(layout).cols as f32 - 0.5) * self.cell.0;
             self.painter.rect(x, layout.top, 1., height, divider);
         }
-        if layout.side < layout.width && height > 0. {
+        if layout.side > 0. && layout.side < layout.width && height > 0. {
             let x = ((layout.side / self.cell.0).floor() + 0.5) * self.cell.0;
             self.painter.rect(x, layout.top, 1., height, divider);
         }

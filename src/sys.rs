@@ -49,7 +49,7 @@ pub(crate) fn consume_notification(fd: RawFd) -> io::Result<bool> {
     }
 }
 
-/// Runs `run` on its own thread; the caller learns about its result through a channel it supplies.
+/// Long-lived pumps and child waits must not occupy the daemon's I/O pool.
 pub(crate) fn task(run: impl FnOnce() + Send + 'static) -> io::Result<()> {
     std::thread::Builder::new()
         .name("task".into())

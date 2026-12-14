@@ -212,11 +212,17 @@ mod tests {
         assert!(patch.changes.is_none());
         assert!(!mirror.restore_patch(&patch).unwrap());
         assert_eq!(mirror.messages, agent.messages);
+        agent.messages[1].text.push_str("done");
+        agent.messages.push(message("Tool", "checked".into()));
+        let patch = agent.patch();
+        assert_eq!(patch.messages[0].text, "done");
+        mirror.restore_patch(&patch).unwrap();
+        assert_eq!(mirror.messages, agent.messages);
         agent.messages[1].role = "shell · done".into();
-        agent.revision += 1;
+        agent.published = None;
         assert!(mirror.restore_patch(&agent.patch()).unwrap());
         agent.messages.remove(0);
-        agent.revision += 1;
+        agent.published = None;
         let patch = agent.patch();
         assert_eq!((patch.start, patch.prefix_bytes), (0, 0));
         mirror.restore_patch(&patch).unwrap();
@@ -234,10 +240,9 @@ mod tests {
             removed: 1,
             ..AgentChange::default()
         });
-        agent.revision += 1;
         assert!(mirror.restore_patch(&agent.patch()).unwrap());
         assert_eq!(mirror.changes, agent.changes);
-        agent.revision += 1;
+        agent.published = None;
         assert!(agent.patch().changes.is_none());
         agent.changes_omitted = 1;
         assert!(mirror.restore_patch(&agent.patch()).unwrap());

@@ -1,7 +1,7 @@
 //! Length-prefixed messages on an owned Unix socket.
 use crate::agent_files::FileResult;
 use crate::core::{Cell, Extra, Flags, Mode, Point, Row, SelectionRange};
-use crate::screen::Update;
+use crate::screen::{ShellState, Update};
 use crate::vt::{Color, CursorShape, Rgb};
 use crate::workspace::{Action, AgentEvent, HistoryPage, Snapshot, WorkspaceInfo};
 use serde::{Deserialize, Serialize};
@@ -14,7 +14,7 @@ use std::os::unix::net::UnixStream;
 const MAX_FRAME: usize = 32 * 1024 * 1024;
 /// Input and copies travel in frames of at most this many bytes.
 const CHUNK: usize = 65536;
-pub(crate) const VERSION: u8 = 32;
+pub(crate) const VERSION: u8 = 33;
 /// The remote bridge's first bytes: a frame whose payload is `VERSION`, independent of `Response`.
 pub(crate) const HELLO: [u8; 5] = [1, 0, 0, 0, VERSION];
 
@@ -56,13 +56,15 @@ pub enum Response<S = Option<Snapshot>, U = Vec<(u64, Update)>> {
     ClipboardChunk(#[serde(with = "bytes")] Vec<u8>),
     ClipboardEnd,
     /// A finished copy; it travels as `ClipboardBegin`, chunks and `ClipboardEnd`.
-    /// Last, because serde numbers the variants after a skipped one differently when decoding.
+    /// Keep local events last: serde numbers variants after a skipped one differently on decode.
     #[serde(skip)]
     Clipboard {
         primary: bool,
         file: File,
         incomplete: bool,
     },
+    #[serde(skip)]
+    Layout,
 }
 
 /// Byte fields as one block; serde would encode a `Vec<u8>` byte by byte.
@@ -73,10 +75,10 @@ pub(crate) mod bytes {
         serializer.serialize_bytes(value)
     }
 
-    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>, T: From<&'de [u8]>>(
         deserializer: D,
-    ) -> Result<Vec<u8>, D::Error> {
-        <&[u8]>::deserialize(deserializer).map(<[u8]>::to_vec)
+    ) -> Result<T, D::Error> {
+        <&[u8]>::deserialize(deserializer).map(T::from)
     }
 }
 
@@ -125,6 +127,7 @@ pub(crate) struct Peer {
     consumed: usize,
     output: VecDeque<Packet>,
     output_offset: usize,
+    spare: Vec<u8>,
 }
 struct IncomingCopy {
     primary: bool,
@@ -141,6 +144,7 @@ impl Peer {
             consumed: 0,
             output: VecDeque::new(),
             output_offset: 0,
+            spare: Vec::new(),
         })
     }
     pub fn fd(&self) -> RawFd {
@@ -167,8 +171,7 @@ impl Peer {
     }
     /// A frontend queues all it sends; the daemon reads it as fast as the PTY takes input.
     pub fn send_action(&mut self, action: &Action) -> io::Result<()> {
-        self.queue(encode(action)?, false);
-        Ok(())
+        self.queue(action, false)
     }
     pub fn send_state(
         &mut self,
@@ -176,7 +179,7 @@ impl Peer {
         updates: &[(u64, Update<&Row>)],
         request: u64,
     ) -> io::Result<()> {
-        self.queue(encode(&Response::State(snapshot, updates, request))?, true);
+        self.queue(&Response::State(snapshot, updates, request), true)?;
         self.check_backlog()
     }
     pub fn send_response(&mut self, response: Response) -> io::Result<()> {
@@ -190,7 +193,7 @@ impl Peer {
                 primary,
                 incomplete,
             };
-            self.queue(encode(&begin)?, false);
+            self.queue(&begin, false)?;
             self.output.push_back(Packet {
                 bytes: Vec::new(),
                 copy: Some(file),
@@ -198,26 +201,28 @@ impl Peer {
             });
         } else {
             let state = matches!(response, Response::State(..));
-            self.queue(encode(&response)?, state);
+            self.queue(&response, state)?;
         }
         self.check_backlog()
     }
-    fn queue(&mut self, bytes: Vec<u8>, state: bool) {
+    fn queue(&mut self, value: &impl Serialize, state: bool) -> io::Result<()> {
         // A screen request and the input that follows it can share a socket write.
         if !state
             && let Some(last) = self.output.back_mut()
             && !last.state
             && last.copy.is_none()
-            && last.bytes.len() + bytes.len() <= CHUNK
+            && last.bytes.len() < CHUNK
         {
-            last.bytes.extend_from_slice(&bytes);
-            return;
+            return encode(value, &mut last.bytes);
         }
+        let mut bytes = std::mem::take(&mut self.spare);
+        encode(value, &mut bytes)?;
         self.output.push_back(Packet {
             bytes,
             copy: None,
             state,
         });
+        Ok(())
     }
     /// A client that stops reading must not make the daemon hold its output without bound.
     fn check_backlog(&self) -> io::Result<()> {
@@ -239,8 +244,7 @@ impl Peer {
         } else {
             Response::ClipboardChunk(chunk)
         };
-        packet.bytes = encode(&response)?;
-        Ok(())
+        encode(&response, &mut packet.bytes)
     }
     pub fn flush(&mut self) -> io::Result<()> {
         let mut budget = 4 * CHUNK;
@@ -274,7 +278,10 @@ impl Peer {
                 self.output_offset = 0;
                 packet.bytes.clear();
                 if packet.copy.is_none() {
-                    self.output.pop_front();
+                    let bytes = self.output.pop_front().unwrap().bytes;
+                    if bytes.capacity() <= 4 * CHUNK {
+                        self.spare = bytes;
+                    }
                 }
             }
         }
@@ -389,12 +396,17 @@ fn packet(input: &[u8]) -> io::Result<Option<&[u8]>> {
     Ok(input.get(4..4 + length))
 }
 
-fn encode<T: Serialize>(value: &T) -> io::Result<Vec<u8>> {
+fn encode(value: &impl Serialize, bytes: &mut Vec<u8>) -> io::Result<()> {
     // The length goes into the reserved header once the payload size is known.
-    let mut bytes = postcard::to_extend(value, vec![0; 4]).map_err(io::Error::other)?;
-    let length = (bytes.len() - 4) as u32;
-    bytes[..4].copy_from_slice(&length.to_le_bytes());
-    Ok(bytes)
+    let start = bytes.len();
+    bytes.extend_from_slice(&[0; 4]);
+    if let Err(error) = postcard::to_io(value, &mut *bytes) {
+        bytes.truncate(start);
+        return Err(io::Error::other(error));
+    }
+    let length = (bytes.len() - start - 4) as u32;
+    bytes[start..start + 4].copy_from_slice(&length.to_le_bytes());
+    Ok(())
 }
 fn decode<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> io::Result<T> {
     let (value, remaining) = postcard::take_from_bytes(bytes)
@@ -417,7 +429,7 @@ struct WireRow<T> {
     extras: Vec<(u16, T, Option<Color>)>,
 }
 #[derive(Serialize, Deserialize)]
-struct WireUpdate<P, R> {
+struct WireUpdate<P, R, S> {
     size: (u16, u16),
     scroll: u16,
     cursor: (Point, CursorShape),
@@ -425,6 +437,7 @@ struct WireUpdate<P, R> {
     offset: u64,
     history: u64,
     selection: Option<SelectionRange>,
+    shell: S,
     palette: Option<P>,
     rows: R,
 }
@@ -465,6 +478,7 @@ impl<R: Serialize> Serialize for Update<R> {
             offset: self.offset as u64,
             history: self.history as u64,
             selection: self.selection,
+            shell: &self.shell,
             palette: self.palette.as_ref().map(|palette| palette.as_slice()),
             rows: &self.rows,
         }
@@ -473,7 +487,9 @@ impl<R: Serialize> Serialize for Update<R> {
 }
 impl<'de> Deserialize<'de> for Update {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let wire = WireUpdate::<Vec<Rgb>, Vec<(u16, WireRow<&str>)>>::deserialize(deserializer)?;
+        let wire = WireUpdate::<Vec<Rgb>, Vec<(u16, WireRow<&str>)>, ShellState>::deserialize(
+            deserializer,
+        )?;
         let columns = usize::from(wire.size.0);
         let palette = wire.palette.map(|palette| {
             let size = |_| serde::de::Error::custom("wrong workspace palette size");
@@ -515,6 +531,7 @@ impl<'de> Deserialize<'de> for Update {
             mode: Mode::from_bits(wire.mode),
             palette: palette.transpose()?,
             selection: wire.selection,
+            shell: wire.shell,
             offset: wire.offset as usize,
             history: wire.history as usize,
         })
@@ -540,7 +557,7 @@ mod tests {
         let actions = [
             Action::Input {
                 pane: 42,
-                data: "中e\u{301}\x1b[A".as_bytes().to_vec(),
+                data: "中e\u{301}\x1b[A".as_bytes().into(),
             },
             Action::AgentFile {
                 pane: 1,
@@ -566,10 +583,14 @@ mod tests {
     fn coalesced_and_fragmented_frames_arrive_in_order_before_eof() {
         let (mut left, right) = UnixStream::pair().unwrap();
         let mut receiver = Peer::new(right).unwrap();
-        let frame = encode(&Action::Input {
-            pane: 3,
-            data: b"fragment".to_vec(),
-        })
+        let mut frame = Vec::new();
+        encode(
+            &Action::Input {
+                pane: 3,
+                data: b"fragment".as_slice().into(),
+            },
+            &mut frame,
+        )
         .unwrap();
         left.write_all(&frame.repeat(256)).unwrap();
         left.write_all(&frame[..2]).unwrap();
@@ -586,7 +607,7 @@ mod tests {
         drop(left);
         assert!(matches!(
             receiver.next_action().unwrap(),
-            Some(Action::Input { pane: 3, data }) if data == b"fragment"
+            Some(Action::Input { pane: 3, data }) if &data[..] == b"fragment"
         ));
         // A child process forked by another test can hold the closed end open for a moment.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -624,7 +645,8 @@ mod tests {
             );
         }
         let original = Update::capture(&core, true);
-        let bytes = encode(&original).unwrap();
+        let mut bytes = Vec::new();
+        encode(&original, &mut bytes).unwrap();
         let decoded: Update = decode(&bytes[4..]).unwrap();
         assert_eq!(decoded.rows.len(), original.rows.len());
         for ((_, left), (_, right)) in original.rows.iter().zip(&decoded.rows) {

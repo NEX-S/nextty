@@ -84,8 +84,7 @@ fn search(client: &mut Client, pane: PaneId, request: u64, query: &str) -> u32 {
     count.unwrap()
 }
 fn input(client: &mut Client, pane: PaneId, data: impl Into<Vec<u8>>) {
-    let data = data.into();
-    client.send(Action::Input { pane, data }).unwrap();
+    client.send_input(pane, &data.into()).unwrap();
 }
 fn select(client: &mut Client, pane: PaneId, from: Point, to_column: usize) {
     for action in [
@@ -247,7 +246,7 @@ fn clients_search_independently_and_read_only_viewers_cannot_select() {
 }
 
 #[test]
-fn cursor_metadata_repaints_frontend_rows_without_transferring_cell_data() {
+fn cursor_and_mode_changes_do_not_damage_cell_data() {
     let size = WindowSize {
         num_cols: 8,
         num_lines: 3,
@@ -258,17 +257,17 @@ fn cursor_metadata_repaints_frontend_rows_without_transferring_cell_data() {
     parser.advance(&mut core, b"abcd");
     let mut screen = Screen::default();
     screen.apply(Update::capture(&core, true));
-    for (input, dirty) in [
-        ("\x1b[3;2H", vec![0, 2]),
-        ("\x1b[?25l", vec![2]),
-        ("\x1b[5 q", vec![]),
-        ("\x1b[?25h", vec![2]),
-        ("\x1b7\x1b[2;1H", vec![1, 2]),
-        ("\x1b8", vec![1, 2]),
-        ("\x1b[1;1H", vec![0, 2]),
-        ("\n", vec![0, 1]),
-        ("\r", vec![]),
-        ("\x1b[?1000h", vec![]),
+    for input in [
+        "\x1b[3;2H",
+        "\x1b[?25l",
+        "\x1b[5 q",
+        "\x1b[?25h",
+        "\x1b7\x1b[2;1H",
+        "\x1b8",
+        "\x1b[1;1H",
+        "\n",
+        "\r",
+        "\x1b[?1000h",
     ] {
         core.reset_damage();
         screen.reset_damage();
@@ -278,7 +277,7 @@ fn cursor_metadata_repaints_frontend_rows_without_transferring_cell_data() {
         screen.apply(update);
         assert_eq!(screen.cursor(), core.cursor());
         assert_eq!(screen.mode(), core.mode());
-        assert_eq!(screen.dirty_rows().collect::<Vec<_>>(), dirty);
+        assert_eq!(screen.dirty_rows().count(), 0);
         assert_eq!(screen.row(0).cells[0].c, 'a');
     }
 }
@@ -305,7 +304,7 @@ fn cancelling_pending_wrap_updates_hover_output_without_moving_cursor() {
         let screen = client.screens().get(&pane.id)?;
         Some((
             screen.cursor().0,
-            screen.row_output(pane, 0).is_some(),
+            screen.row_output(0).is_some(),
             screen.row(0).cells[6].c,
         ))
     };
@@ -400,7 +399,7 @@ impl TestServer {
         let home = directory.join("home");
         fs::create_dir(&home).unwrap();
         let log = File::create(directory.join("server.log")).unwrap();
-        let mut command = Command::new(std::env::current_exe().unwrap());
+        let mut command = Command::new("/proc/self/exe");
         command
             .args(["--exact", "workspace::tests::server_child", "--nocapture"])
             .env("NEXTTY_TEST_SERVER_DIR", &directory)
@@ -588,13 +587,65 @@ fn agent_write(
     client.send(write).unwrap();
 }
 fn agent_input(owner: &mut Client, pane: PaneId, request: u64, data: &[u8]) {
-    let generation = owner
-        .snapshot()
-        .unwrap()
-        .pane(pane)
-        .unwrap()
-        .input_generation;
+    let generation = owner.screens()[&pane].shell.input_generation;
     agent_write(owner, pane, request, generation, None, data);
+}
+
+#[test]
+fn opening_the_agent_panel_includes_time_spent_running_while_detached() {
+    let server = TestServer::start();
+    let mut frontend = start(&server, "clock", program("/bin/sh", &["-i"]));
+    let mut owner = attach_agent_owner(&server, &mut frontend, "clock");
+    let running = AgentTool {
+        name: "run".into(),
+        label: "sleep".into(),
+        status: ToolStatus::Running,
+        elapsed_ms: Some(1200),
+        exit_code: None,
+        sampled_at: Instant::now(),
+    };
+    owner
+        .send(Action::AgentUpdate(AgentModelPatch {
+            messages: vec![AgentMessage {
+                turn: 1,
+                role: "Tool".into(),
+                text: String::new(),
+                id: Some("clock".into()),
+                tool: Some(running),
+            }],
+            ..AgentModelPatch::default()
+        }))
+        .unwrap();
+    owner.flush().unwrap();
+    wait(&mut frontend, |client, _| {
+        client
+            .agent_events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Model(_)))
+    });
+    drop(frontend);
+    std::thread::sleep(Duration::from_millis(100));
+    let mut viewer = attach(&server, "clock");
+    viewer.send(Action::AgentOpen).unwrap();
+    wait(&mut viewer, |client, _| {
+        client.agent_events.contains(&AgentEvent::Ready)
+    });
+    let snapshot = drain_agent(&mut viewer)
+        .into_iter()
+        .find_map(|event| match event {
+            AgentEvent::Model(model) => Some(model),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        snapshot.messages[0]
+            .tool
+            .as_ref()
+            .unwrap()
+            .elapsed_ms
+            .unwrap()
+            >= 1300
+    );
 }
 
 #[test]
@@ -643,6 +694,19 @@ fn agent_owner_restores_state_and_keeps_background_pty_without_control() {
     // The owner may only use the Agent actions.
     owner.send(Action::NewTab { pane }).unwrap();
     wait_error(&mut owner);
+    owner
+        .send(Action::Attach {
+            name: "persist".into(),
+        })
+        .unwrap();
+    wait_error_containing(&mut owner, "bound to its workspace");
+    frontend
+        .peer
+        .send_action(&Action::AgentAttach {
+            name: "persist".into(),
+        })
+        .unwrap();
+    wait_error_containing(&mut frontend, "dedicated connection");
     frontend
         .send(Action::AgentView(edited_view.clone()))
         .unwrap();
@@ -751,7 +815,7 @@ fn agent_owner_restores_state_and_keeps_background_pty_without_control() {
         Action::AgentRequest(AgentRequest::Abort { session: 0 }),
         Action::Input {
             pane,
-            data: b"bad".to_vec(),
+            data: b"bad".as_slice().into(),
         },
     ] {
         frontend.send(action).unwrap();
@@ -1254,15 +1318,16 @@ fn command_copy_streams_full_output_across_cold_history() {
     let script = "printf '\\033]133;A\\aprompt \\033]133;B\\acommand\\r\\n\\033]133;C\\a'; i=0; while [ \"$i\" -lt 700 ]; do printf 'line-%04d 中\\n' \"$i\"; i=$((i+1)); done; printf '\\033]133;D;0\\a\\033]133;A\\aprompt \\033]133;B\\a'; exec /bin/sh";
     let mut client = start(&server, "persist", program("/bin/sh", &["-c", script]));
     wait(&mut client, |client, _| grid_contains(client, "line-0699"));
-    wait_snapshot(&mut client, |snapshot| {
-        snapshot.panes.iter().any(|pane| {
-            pane.command_blocks
-                .iter()
-                .any(|block| block.status == Some(0))
-        })
+    let pane = client.snapshot().unwrap().focused;
+    wait(&mut client, |client, _| {
+        client.screens()[&pane]
+            .shell
+            .commands
+            .iter()
+            .any(|block| block.status == Some(0))
     });
-    let pane = &client.snapshot().unwrap().panes[0];
-    let block = pane
+    let shell = &client.screens()[&pane].shell;
+    let block = shell
         .blocks
         .iter()
         .filter(|block| block.output.is_some())
@@ -1270,11 +1335,11 @@ fn command_copy_streams_full_output_across_cold_history() {
         .unwrap()
         .id;
     assert!(
-        pane.command_blocks
+        shell
+            .commands
             .iter()
             .any(|command| command.id == block && command.complete && command.has_output)
     );
-    let pane = pane.id;
     // A resize queued ahead of the copy must not change what is copied.
     for action in [
         Action::Resize(WindowSize {
@@ -1412,19 +1477,20 @@ fn a_complete_control_request_is_processed_even_if_its_socket_closes() {
     assert!(!client.peer.pending());
 }
 
-/// A client of a real workspace, whose daemon side the test then plays itself.
-fn fake_daemon(server: &TestServer) -> (Client, Peer) {
-    let mut client = start(server, "fake", program("/bin/sleep", &["30"]));
+fn fake_daemon() -> (Client, Peer) {
     let (left, right) = UnixStream::pair().unwrap();
-    client.peer = Peer::new(left).unwrap();
+    let client = Client::new(
+        Peer::new(left).unwrap(),
+        None,
+        ClientEndpoint::Local(PathBuf::new()),
+    );
     (client, Peer::new(right).unwrap())
 }
 
 #[test]
 fn queued_frames_all_apply_and_merge_into_one_notification() {
-    let server = TestServer::start();
-    let (mut client, mut daemon) = fake_daemon(&server);
-    let pane = client.snapshot().unwrap().focused;
+    let (mut client, mut daemon) = fake_daemon();
+    let pane = 1;
     let size = WindowSize {
         num_cols: 2,
         num_lines: 2,
@@ -1453,10 +1519,54 @@ fn queued_frames_all_apply_and_merge_into_one_notification() {
 }
 
 #[test]
-fn forced_screen_read_waits_for_its_own_reply() {
+fn forced_read_observes_input_without_echo_or_cell_damage() {
     let server = TestServer::start();
-    let (mut client, mut daemon) = fake_daemon(&server);
-    let snapshot = client.snapshot().unwrap().clone();
+    let mut client = start(
+        &server,
+        "quiet",
+        python("import os,tty; tty.setraw(0); os.write(1,b'READY'); os.read(0,1); os.read(0,1)"),
+    );
+    wait(&mut client, |c, _| grid_contains(c, "READY"));
+    let pane = client.focused().unwrap();
+    let before = client.screens()[&pane].shell.input_generation;
+    input(&mut client, pane, "x");
+    client.refresh_screen().unwrap();
+    wait(&mut client, |c, _| !c.screen_stale());
+    assert_eq!(client.screens()[&pane].shell.input_generation, before + 1);
+}
+
+#[test]
+fn rejecting_agent_input_leaves_the_observed_shell_prompt_untouched() {
+    let server = TestServer::start();
+    let mut frontend = start(&server, "rejected-input", CreateOptions::default());
+    let pane = frontend.focused().unwrap();
+    let mut owner = attach_agent_owner(&server, &mut frontend, "rejected-input");
+    wait(&mut owner, |client, _| {
+        client.screens()[&pane].shell.prompt.is_some()
+    });
+    let shell = &owner.screens()[&pane].shell;
+    let (generation, prompt) = (shell.input_generation, shell.prompt);
+    agent_write(
+        &mut owner,
+        pane,
+        1,
+        generation,
+        prompt,
+        &vec![b'x'; INPUT_CAPACITY + 1],
+    );
+    wait_response(
+        &mut owner,
+        |event| matches!(event, Response::AgentInput { request: 1, result: Err(error) } if error.contains("exceeds")),
+    );
+    owner.refresh_screen().unwrap();
+    wait(&mut owner, |client, _| !client.screen_stale());
+    let shell = &owner.screens()[&pane].shell;
+    assert_eq!((shell.input_generation, shell.prompt), (generation, prompt));
+}
+
+#[test]
+fn forced_screen_read_waits_for_its_own_reply() {
+    let (mut client, mut daemon) = fake_daemon();
     let mut next_request = |client: &mut Client, force: bool| {
         if force {
             client.refresh_screen().unwrap();
@@ -1475,7 +1585,7 @@ fn forced_screen_read_waits_for_its_own_reply() {
     let newest = next_request(&mut client, true);
     // Only the answer to the newest request settles a forced read.
     let mut answer = |client: &mut Client, request| {
-        let state = Response::State(Some(snapshot.clone()), Vec::new(), request);
+        let state = Response::State(None, Vec::new(), request);
         daemon.send_response(state).unwrap();
         daemon.flush().unwrap();
         client.poll().unwrap();
@@ -1487,6 +1597,29 @@ fn forced_screen_read_waits_for_its_own_reply() {
 }
 
 #[test]
+fn closed_socket_delivers_a_received_ack_before_failing_a_pending_write() {
+    let (mut client, mut daemon) = fake_daemon();
+    client.request_screen().unwrap();
+    daemon
+        .send_response(Response::AgentInput {
+            request: 17,
+            result: Ok(Some(5)),
+        })
+        .unwrap();
+    daemon.flush().unwrap();
+    // Shut down the socket even if a concurrently forked child has a copy of its descriptor.
+    assert_eq!(unsafe { libc::shutdown(daemon.fd(), libc::SHUT_RDWR) }, 0);
+    assert!(matches!(
+        client.poll().unwrap().as_slice(),
+        [Response::AgentInput {
+            request: 17,
+            result: Ok(Some(5))
+        }]
+    ));
+    assert!(client.poll().is_err());
+}
+
+#[test]
 fn agent_input_keeps_shell_state_rejects_conflicts_and_pairs_queued_history_results() {
     let server = TestServer::start();
     let home = server.home();
@@ -1494,42 +1627,39 @@ fn agent_input_keeps_shell_state_rejects_conflicts_and_pairs_queued_history_resu
     fs::write(home.join(".bashrc"), "").unwrap();
     fs::create_dir(home.join("project")).unwrap();
     let mut client = start(&server, "agent-shell", CreateOptions::default());
-    wait_snapshot(&mut client, |snapshot| {
-        snapshot.panes[0].shell_prompt.is_some()
+    let pane = client.snapshot().unwrap().focused;
+    wait(&mut client, |client, _| {
+        client.screens()[&pane].shell.prompt.is_some()
     });
-    let view = |client: &Client| client.snapshot().unwrap().panes[0].clone();
-    let pane = view(&client);
-    let block = pane.shell_prompt.unwrap();
+    let shell = &client.screens()[&pane].shell;
+    let block = shell.prompt.unwrap();
+    let initial = shell.input_generation;
     let command = b"cd project; export NEXTTY_AGENT_VALUE=same-shell; printf '%s\\n' \"$NEXTTY_AGENT_VALUE\"\n";
-    agent_write(
-        &mut client,
-        pane.id,
-        1,
-        pane.input_generation,
-        Some(block),
-        command,
-    );
+    agent_write(&mut client, pane, 1, initial, Some(block), command);
     let mut accepted = false;
     wait(&mut client, |client, events| {
         accepted |= events.iter().any(|event| {
             matches!(event, Response::AgentInput { request: 1, result: Ok(Some(id)) } if *id == block)
         });
-        let pane = view(client);
+        let shell = &client.screens()[&pane].shell;
         accepted
-            && pane.shell_prompt.is_some()
-            && pane
-                .command_blocks
+            && shell.prompt.is_some()
+            && shell
+                .commands
                 .iter()
                 .any(|command| command.id == block && command.status == Some(0))
     });
-    assert_eq!(view(&client).cwd, Some(home.join("project")));
+    assert_eq!(
+        client.snapshot().unwrap().panes[0].cwd,
+        Some(home.join("project"))
+    );
     assert!(grid_contains(&client, "same-shell"));
     // The prompt the Agent observed is gone.
     agent_write(
         &mut client,
-        pane.id,
+        pane,
         2,
-        pane.input_generation,
+        initial,
         Some(block),
         b"printf wrong\n",
     );
@@ -1542,20 +1672,13 @@ fn agent_input_keeps_shell_state_rejects_conflicts_and_pairs_queued_history_resu
             }
         )
     });
-    input(&mut client, pane.id, "printf user-draft");
-    wait_snapshot(&mut client, |snapshot| {
-        snapshot.panes[0].input_generation > pane.input_generation + 1
+    input(&mut client, pane, "printf user-draft");
+    wait(&mut client, |client, _| {
+        client.screens()[&pane].shell.input_generation > initial + 1
     });
-    let generation = view(&client).input_generation;
-    assert!(view(&client).shell_prompt.is_none());
-    agent_write(
-        &mut client,
-        pane.id,
-        3,
-        generation,
-        None,
-        b"; printf wrong\n",
-    );
+    let generation = client.screens()[&pane].shell.input_generation;
+    assert!(client.screens()[&pane].shell.prompt.is_none());
+    agent_write(&mut client, pane, 3, generation, None, b"; printf wrong\n");
     wait_response(&mut client, |event| {
         matches!(
             event,
@@ -1565,36 +1688,38 @@ fn agent_input_keeps_shell_state_rejects_conflicts_and_pairs_queued_history_resu
             }
         )
     });
-    input(&mut client, pane.id, b"\x15\n");
-    wait_snapshot(&mut client, |snapshot| {
-        snapshot.panes[0].shell_prompt.is_some()
+    input(&mut client, pane, b"\x15\n");
+    wait(&mut client, |client, _| {
+        client.screens()[&pane].shell.prompt.is_some()
     });
     for _ in 0..5 {
-        let previous = view(&client).shell_prompt;
-        input(&mut client, pane.id, ":\n");
-        wait_snapshot(&mut client, |snapshot| {
-            snapshot.panes[0]
-                .shell_prompt
+        let previous = client.screens()[&pane].shell.prompt;
+        input(&mut client, pane, ":\n");
+        wait(&mut client, |client, _| {
+            client.screens()[&pane]
+                .shell
+                .prompt
                 .is_some_and(|id| Some(id) != previous)
         });
     }
     assert!(
-        view(&client)
-            .command_blocks
+        client.screens()[&pane]
+            .shell
+            .commands
             .iter()
             .all(|command| command.id != block)
     );
 
     // Replies pair with their requests, and a missing block fails only its own.
     let read = |request, block| Action::ReadHistory {
-        pane: pane.id,
+        pane,
         request,
         block: Some(block),
         cursor: None,
         query: None,
     };
     let missing = Action::CopyBlock {
-        pane: pane.id,
+        pane,
         block: u64::MAX,
     };
     for action in [read(12, u64::MAX), read(13, block), missing] {
@@ -1753,7 +1878,7 @@ fn actions_for_a_closed_pane_report_an_error_and_the_daemon_keeps_serving() {
     for action in [
         Action::Input {
             pane,
-            data: b"x".to_vec(),
+            data: b"x".as_slice().into(),
         },
         Action::Search {
             pane,
@@ -1765,6 +1890,42 @@ fn actions_for_a_closed_pane_report_an_error_and_the_daemon_keeps_serving() {
         wait_error_containing(&mut client, "pane does not exist");
     }
     assert_eq!(client.snapshot().unwrap().panes.len(), 1);
+}
+
+#[test]
+fn hidden_output_wakes_the_owner_but_keeps_the_frontend_request_pending() {
+    let server = TestServer::start();
+    let script = "import os,tty; tty.setraw(0); os.write(1,b'READY'); os.read(0,1); \
+        os.write(1,b'HIDDEN'); os.read(0,1); os.write(1,b'\\x1b]7;file:///tmp/background\\x07'); os.read(0,1)";
+    let mut client = start(&server, "hidden", python(script));
+    wait(&mut client, |client, _| grid_contains(client, "READY"));
+    let hidden = client.focused().unwrap();
+    let active = new_tab(&mut client, hidden);
+    let mut owner = attach_agent_owner(&server, &mut client, "hidden");
+    wait(&mut client, |client, _| {
+        client.screens()[&active].shell.prompt.is_some()
+            && client.snapshot().unwrap().panes[0]
+                .process
+                .sampled_at_ms
+                .is_some()
+    });
+    input(&mut client, hidden, "a");
+    client.flush().unwrap();
+    wait(&mut owner, |owner, _| grid_contains(owner, "HIDDEN"));
+    // A round trip after the owner has seen the output fences any earlier frontend frame.
+    client.send(Action::List).unwrap();
+    wait(&mut client, |_, events| {
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Response::Layout | Response::ScreenDirty))
+        );
+        events.iter().any(|e| matches!(e, Response::List(_)))
+    });
+    input(&mut client, hidden, "b");
+    wait_snapshot(&mut client, |s| s.tabs[0].title == "background");
+    client.send(Action::Tab(-1)).unwrap();
+    wait(&mut client, |client, _| grid_contains(client, "HIDDEN"));
 }
 
 #[test]
@@ -1859,6 +2020,19 @@ fn agent_workspace_files_and_new_tab_use_selected_pane_without_changing_user_vie
         path,
         operation,
     };
+    frontend.send(read.clone()).unwrap();
+    wait(&mut frontend, |_, events| {
+        events.iter().any(|event| match event {
+            Response::AgentFile {
+                request: 41,
+                result,
+            } => {
+                assert!(result.as_ref().unwrap_err().contains("owner"));
+                true
+            }
+            _ => false,
+        })
+    });
     owner.send(read).unwrap();
     wait_response(&mut owner, |event| {
         matches!(event, Response::AgentFile { request: 41, result: Ok(FileResult::Read { path, text, .. }) }

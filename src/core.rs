@@ -591,6 +591,15 @@ impl Row {
         }
     }
 
+    pub(crate) fn resize_width(&mut self, columns: usize) {
+        if self.cells.len() != columns {
+            self.cells.resize(columns, Cell::default());
+            self.used = self.used.min(columns);
+            self.extras.retain(|(column, _)| *column < columns);
+            self.repair_wide(0, Cell::default());
+        }
+    }
+
     fn repair_wide(&mut self, start: usize, blank: Cell) {
         self.plain_ascii = false;
         let end = self.non_default_len();
@@ -745,6 +754,7 @@ pub enum Event {
     /// A reply the program asked for, which the terminal writes back.
     Write(Vec<u8>),
     Title(Option<String>),
+    Directory,
     ClipboardStore {
         primary: bool,
         text: String,
@@ -861,18 +871,7 @@ impl Screen {
 
     fn resize_alternate(&mut self, columns: usize, lines: usize) {
         for row in &mut self.rows {
-            if row.cells.len() != columns {
-                row.cells.resize(columns, Cell::default());
-                row.used = row.used.min(columns);
-                if row
-                    .extras()
-                    .last()
-                    .is_some_and(|(column, _)| *column >= columns)
-                {
-                    row.extras.retain(|(column, _)| *column < columns);
-                }
-                row.repair_wide(0, Cell::default());
-            }
+            row.resize_width(columns);
             row.wrapped = false;
         }
         self.rows.truncate(lines);
@@ -2170,7 +2169,9 @@ impl Core {
             }
             (0, 0, b'b') => {
                 if let Some(c) = self.last_char {
-                    self.repeat(c, count);
+                    for _ in 0..count {
+                        self.input(c);
+                    }
                 }
             }
             (0, 0, b'g') => match p.value(0) {
@@ -2259,12 +2260,6 @@ impl Core {
             }
             _ => (),
         }
-    }
-
-    // Rare sequences stay out of the shared CSI dispatch path.
-    #[inline(never)]
-    fn repeat(&mut self, c: char, count: usize) {
-        self.input_text(&c.to_string().repeat(count));
     }
 
     fn sgr(&mut self, p: &Csi) {
@@ -2545,6 +2540,7 @@ impl Core {
         if self.mode.contains(Mode::ALT_SCREEN) {
             return;
         }
+        let columns = self.columns();
         let lines = self.screen_lines() as u64;
         let hot_start = self.hot_start();
         let top = self.view_top();
@@ -2573,7 +2569,7 @@ impl Core {
         history.epoch += 1;
         history
             .io
-            .page(history.epoch, start, (end - start) as usize);
+            .page(history.epoch, start, (end - start) as usize, columns);
         history.requested = Some(start..end);
     }
     pub(crate) fn poll_history(&mut self) -> bool {
@@ -2696,6 +2692,9 @@ impl Core {
     pub fn current_directory(&self) -> Option<&Path> {
         self.directory.as_deref()
     }
+    pub(crate) fn title(&self) -> &str {
+        self.title.as_deref().unwrap_or("shell")
+    }
     pub(crate) fn set_directory_uri(&mut self, uri: &[u8]) {
         use std::os::unix::ffi::OsStringExt;
         let Some(uri) = uri.strip_prefix(b"file://") else {
@@ -2728,7 +2727,11 @@ impl Core {
             }
             decoded.push(byte);
         }
-        self.directory = Some(PathBuf::from(std::ffi::OsString::from_vec(decoded)));
+        let directory = PathBuf::from(std::ffi::OsString::from_vec(decoded));
+        if self.directory.as_ref() != Some(&directory) {
+            self.directory = Some(directory);
+            self.events.push(Event::Directory);
+        }
     }
     pub(crate) fn shell_marker(&mut self, marker: &[u8], status: Option<&[u8]>) {
         if self.mode.contains(Mode::ALT_SCREEN) {
@@ -2872,10 +2875,13 @@ impl Core {
             .collect()
     }
     pub fn visible_blocks(&self) -> Vec<BlockMarker> {
+        self.blocks_at_offset(self.display_offset())
+    }
+    pub(crate) fn blocks_at_offset(&self, offset: usize) -> Vec<BlockMarker> {
         if self.mode.contains(Mode::ALT_SCREEN) {
             return Vec::new();
         }
-        let top = self.view_top();
+        let top = self.block_origin.saturating_sub(offset as u64);
         let bottom = top + self.screen_lines() as u64;
         let begin = self
             .blocks

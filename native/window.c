@@ -977,8 +977,7 @@ int nt_window_frame_ready(NtWindow *w) {
     int64_t deadline = w->last_frame_ns + w->frame_interval_ns;
     if (!w->last_frame_ns || !w->frame_interval_ns || now_ns() >= deadline)
         return 1;
-    /* Only a caller with dirty content requests a deadline. An absolute timer
-       stays fixed across repeated readiness checks, including driver dispatch. */
+    /* The absolute deadline covers both sampling and drawing, even across driver dispatch. */
     schedule_frame(w, deadline);
     return 0;
 }

@@ -116,6 +116,7 @@ fn replay(f: &mut Frontend, peer: &mut Peer, stage: usize) -> io::Result<()> {
             label: label.into(),
             status,
             elapsed_ms,
+            sampled_at: Instant::now(),
             exit_code: match (name, status) {
                 ("shell", ToolStatus::Failed) => Some(101),
                 ("shell" | "terminal_read", ToolStatus::Success) => Some(0),
@@ -285,10 +286,6 @@ fn fixture(
             rect: rect(0, 1, u16::MAX, u16::MAX),
             cwd: Some("workspace".into()),
             process: Default::default(),
-            blocks: vec![],
-            command_blocks: vec![],
-            input_generation: 0,
-            shell_prompt: None,
         }],
     };
     let (client, socket) = Client::preview(snapshot)?;
@@ -325,6 +322,7 @@ fn fixture(
     f.ui.files = Some(nav);
     f.ui.files_open = true;
     f.ui.agent.open = true;
+    f.ui.agent.offline_preview = true;
     f.ui.focus = Focus::Editor;
     Ok((f, socket))
 }
@@ -412,7 +410,7 @@ pub fn run(root: &Path) -> io::Result<()> {
             replay(&mut f, &mut peer, stage)?;
             redraw = true;
         }
-        let mut events = Vec::new();
+        let mut events = smallvec::SmallVec::new();
         if fds[0].revents & libc::POLLIN != 0 {
             let mut buf = [0u8; 4096];
             let n = io::stdin().read(&mut buf)?;

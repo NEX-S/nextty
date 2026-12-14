@@ -229,7 +229,7 @@ fn file_paste_edits_only_the_query_and_only_shift_enter_inserts_the_path() {
         panic!("Shift+Enter should insert the selected path once");
     };
     assert_eq!(
-        data,
+        data.as_slice(),
         format!("'{}'", file.display().to_string().replace('\'', "'\\''")).as_bytes()
     );
     drop(frontend);
@@ -261,7 +261,7 @@ fn file_click_resizes_the_existing_pane_and_drag_only_edits_the_agent_draft() {
     assert!(
         matches!(actions(&mut frontend.client, &mut peer)[..], [Action::Resize(s)] if s == layout.view)
     );
-    let (area, _, row) = frontend.locate(layout.left + 1, layout.preview.rows + 1);
+    let (area, _, row) = frontend.locate(layout.files.cols + 1, layout.preview.rows + 1);
     assert!(area == Area::Terminal && row == 1);
     frontend.panel_bytes("中".as_bytes()).unwrap();
     frontend.input(Input::Alt(b'q')).unwrap();
@@ -276,7 +276,7 @@ fn file_click_resizes_the_existing_pane_and_drag_only_edits_the_agent_draft() {
     mouse(
         &mut frontend,
         PointerKind::Motion,
-        layout.left + 1,
+        layout.files.cols + 1,
         full - 1,
     );
     mouse(&mut frontend, PointerKind::Motion, layout.agent.x + 2, 2);
@@ -387,6 +387,43 @@ fn frontend_with_text(host: WindowSize, rows: u16) -> (Frontend, crate::wire::Pe
 }
 
 #[test]
+fn busy_draft_feedback_fits_a_narrow_footer() {
+    let (client, _peer) = pair(&[(1, "shell", TabActivity::Idle)], None);
+    let mut frontend = Frontend::new(client, size(40, 18), Config::default()).unwrap();
+    frontend.input(Input::Alt(b'a')).unwrap();
+    frontend.ui.agent.active_mut().model.busy = true;
+    frontend.panel_bytes("中文草稿\r".as_bytes()).unwrap();
+    let bar = frontend.ui.footer(&frontend.client, 40, None);
+    assert!(bar.texts.iter().any(|t| t.text.contains("draft not sent")));
+}
+
+#[test]
+fn search_reveals_terminal_under_compact_agent_without_losing_the_draft() {
+    let host = size(60, 18);
+    let (mut frontend, mut server, _) = frontend_with_text(host, 16);
+    let mut screen = Core::new(host, 0xcccccc, 0x202020);
+    let mut parser = Parser::new();
+    frontend.input(Input::Alt(b'a')).unwrap();
+    frontend.panel_bytes("保留草稿".as_bytes()).unwrap();
+    parser.advance(&mut screen, &draw(&mut frontend));
+    assert_ne!(screen.row(1).cells[0].c, 'r');
+    frontend.input(Input::Alt(b'/')).unwrap();
+    parser.advance(&mut screen, &draw(&mut frontend));
+    assert_eq!(screen.row(1).cells[0].c, 'r');
+    frontend.input(Input::Bytes(b"\x03"[..].into())).unwrap();
+    frontend.input(Input::Bytes(b"\x1b"[..].into())).unwrap();
+    parser.advance(&mut screen, &draw(&mut frontend));
+    assert_ne!(screen.row(1).cells[0].c, 'r');
+    assert!(frontend.ui.focus == Focus::Editor);
+    assert_eq!(frontend.ui.agent.active().composer.input, "保留草稿");
+    assert!(
+        actions(&mut frontend.client, &mut server)
+            .iter()
+            .all(|a| !matches!(a, Action::Resize(_)))
+    );
+}
+
+#[test]
 fn terminal_motion_restores_link_and_tab_hover() {
     let host = size(80, 24);
     let (mut frontend, mut server, mut terminal) = frontend_with_text(host, 22);
@@ -415,6 +452,32 @@ fn terminal_motion_restores_link_and_tab_hover() {
     let plus = baseline.0.iter().position(|cell| cell.c == '+').unwrap();
     assert_ne!(motion(plus as u16, 0).0, baseline.0);
     assert_eq!(motion(41, 1), baseline);
+}
+
+#[test]
+fn nested_focus_changes_in_the_gutter_without_erasing_the_divider() {
+    let (client, mut server) = pair(&[(1, "shell", TabActivity::Idle)], None);
+    let host = size(80, 24);
+    let mut snapshot = client.snapshot().unwrap().clone();
+    snapshot.panes = vec![
+        pane(1, 1, rect(0, 1, 39, 10)),
+        pane(2, 1, rect(40, 1, 40, 10)),
+        pane(3, 1, rect(0, 12, 80, 11)),
+    ];
+    let mut frontend = Frontend::new(client, host, Config::default()).unwrap();
+    let mut screen = Core::new(host, 0xcccccc, 0x202020);
+    let mut parser = Parser::new();
+    for (id, mark, x, y) in [(1, '◂', 39, 6), (2, '▸', 39, 6), (3, '▾', 40, 11)] {
+        snapshot.focused = id;
+        server
+            .send_response(Response::State(Some(snapshot.clone()), Vec::new(), 0))
+            .unwrap();
+        server.flush().unwrap();
+        frontend.poll().unwrap();
+        parser.advance(&mut screen, &draw(&mut frontend));
+        assert_eq!(screen.row(y).cells[x].c, mark);
+        assert_eq!(screen.row(11).cells[79].c, '─');
+    }
 }
 
 #[test]
@@ -453,6 +516,49 @@ fn modal_overlays_restore_terminal_and_agent_rows_without_clearing_the_screen() 
     paint(&mut frontend);
     frontend.input(escape()).unwrap();
     assert_eq!(paint(&mut frontend), baseline);
+}
+
+#[test]
+fn scrolling_matches_a_full_draw_with_and_without_the_agent_sidebar() {
+    for agent in [false, true] {
+        let host = size(if agent { 160 } else { 80 }, 24);
+        let (mut frontend, mut server, mut terminal) = frontend_with_text(host, 22);
+        if agent {
+            frontend.ui.toggle_agent();
+        }
+        let mut screen = Core::new(host, 0xcccccc, 0x202020);
+        let mut parser = Parser::new();
+        for _ in 0..2 {
+            parser.advance(&mut screen, &draw(&mut frontend));
+        }
+        frontend.dirty = false;
+        for text in ["\r\n中e\u{301}\r\n", "\x1b[21;1H文\x1b[22;1Hnew", "\r\n"] {
+            let previous = crate::screen::FrameState::new(&terminal);
+            terminal.reset_damage();
+            Parser::new().advance(&mut terminal, text.as_bytes());
+            let update = Update::capture_since(&terminal, Some(&previous));
+            server
+                .send_response(Response::State(None, vec![(1, update)], 0))
+                .unwrap();
+            server.flush().unwrap();
+            frontend.poll().unwrap();
+            let bytes = draw(&mut frontend);
+            assert!(!bytes.windows(9).any(|part| part == b"unchanged"));
+            parser.advance(&mut screen, &bytes);
+        }
+        frontend.frame = None;
+        let mut fresh = Core::new(host, 0xcccccc, 0x202020);
+        Parser::new().advance(&mut fresh, &draw(&mut frontend));
+        assert_eq!(screen.cursor(), fresh.cursor());
+        for y in 0..screen.screen_lines() {
+            assert_eq!(
+                screen.row(y).cells,
+                fresh.row(y).cells,
+                "row {y}, agent {agent}"
+            );
+            assert_eq!(screen.row(y).extras(), fresh.row(y).extras());
+        }
+    }
 }
 
 #[test]

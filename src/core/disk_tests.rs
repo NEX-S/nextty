@@ -132,6 +132,35 @@ fn styled_history_pages_from_disk_and_cross_boundary_copy_is_exact() {
         .join("\n");
     assert_eq!(text(copy), expected);
 }
+
+#[test]
+fn resized_cold_rows_fit_the_view_but_keep_the_original_archived_text() {
+    let mut core = disk_core(6, 3, 8 * MIB);
+    let mut parser = Parser::new();
+    let line = "abc中\u{301}x";
+    feed(
+        &mut core,
+        &mut parser,
+        format!("{line}\r\n{}", "z\r\n".repeat(700)).as_bytes(),
+    );
+    core.scroll_display(Scroll::Top);
+    for columns in [12, 4, 6] {
+        resize(&mut core, columns, 3);
+        settle(&mut core);
+        let top = -(core.display_offset() as i32);
+        select(&mut core, (top, 0), (top, usize::from(columns - 1)));
+        assert!(core.selection_range().is_some());
+        let row = core.row(0);
+        assert_eq!(row.cells.len(), usize::from(columns));
+        if columns == 4 {
+            assert_eq!(row.cells[3], Cell::default());
+            assert!(row.extras().is_empty());
+        } else {
+            assert_eq!(text(core.copy_selection().recv().unwrap().unwrap()), line);
+        }
+        assert!(read(&mut core, None, None, None).text.starts_with(line));
+    }
+}
 #[test]
 fn alternate_expanded_copy_does_not_read_normal_history() {
     let mut core = disk_core(20, 4, 8 * MIB);

@@ -1,5 +1,4 @@
 use super::*;
-use serde_json::json;
 use std::time::{Duration, Instant};
 
 fn terminal_client() -> (crate::workspace::Client, crate::wire::Peer) {
@@ -65,10 +64,6 @@ fn terminal_frame(
         title: "shell".into(),
         cwd: None,
         process: Arc::default(),
-        blocks: Vec::new(),
-        command_blocks: Vec::new(),
-        input_generation: 4,
-        shell_prompt: prompt,
     };
     let snapshot = Snapshot {
         name: "test".into(),
@@ -78,7 +73,10 @@ fn terminal_frame(
         tabs: Vec::new(),
         panes: vec![pane],
     };
-    let screens = vec![(7, crate::screen::Update::capture_live(&core))];
+    let mut update = crate::screen::Update::capture_live(&core);
+    update.shell.input_generation = 4;
+    update.shell.prompt = prompt;
+    let screens = vec![(7, update)];
     let state = crate::wire::Response::State(Some(snapshot), screens, request.unwrap());
     peer.send_response(state).unwrap();
     peer.flush().unwrap();
@@ -295,6 +293,86 @@ fn stopping_a_shell_observation_keeps_the_accepted_command() {
 }
 
 #[test]
+fn canceled_shell_acknowledgement_does_not_return_a_stale_screen() {
+    use crate::agent::{Agent, Operation, Stage};
+    use crate::workspace::Response;
+    let (mut client, mut peer) = terminal_client();
+    terminal_frame(&mut client, &mut peer, Some(9));
+    let mut agent = Agent::default();
+    let (request, receiver) = tool_request(Tool::Shell, 7, json!({"command":"make"}));
+    request.canceled.store(true, Ordering::Release);
+    agent.operation = Some(Operation {
+        request,
+        stage: Stage::Input {
+            id: 42,
+            generation: 4,
+            before: 0,
+        },
+    });
+    agent.handle_event(
+        &mut Response::AgentInput {
+            request: 42,
+            result: Ok(Some(37)),
+        },
+        &mut client,
+    );
+    let value = result(receiver);
+    assert_eq!(
+        value,
+        json!({"input_queued":true,"command":37,"observation_error":"Stopped by user"})
+    );
+}
+
+#[test]
+fn oversized_observations_keep_only_acknowledged_actions() {
+    use crate::agent::{Operation, Stage};
+    let until = Instant::now();
+    for (tool, stage, facts) in [
+        (
+            Tool::OpenTerminal,
+            Stage::NewTerminalOutput { until },
+            Some(json!({"created":true,"pane":7})),
+        ),
+        (
+            Tool::Input,
+            Stage::InputOutput { before: 0, until },
+            Some(json!({"input_queued":true})),
+        ),
+        (
+            Tool::Shell,
+            Stage::Read {
+                id: 1,
+                command: Some(37),
+                before: 0,
+                outcome: "timeout",
+            },
+            Some(json!({"input_queued":true,"command":37})),
+        ),
+        (Tool::Read, Stage::Command { command: 37, until }, None),
+    ] {
+        let (request, receiver) = tool_request(tool, 7, json!({}));
+        let observation = json!({"screen":{"rows":[[0, "终".repeat(TOOL_OUTPUT_LIMIT / 3)]]}});
+        Operation { request, stage }.respond(Ok(observation));
+        let result = receiver.blocking_recv().unwrap();
+        if let Some(facts) = facts {
+            let mut value = result.unwrap();
+            let error = value
+                .as_object_mut()
+                .unwrap()
+                .remove("observation_error")
+                .unwrap();
+            assert!(error.as_str().unwrap().contains("64 KiB"));
+            assert_eq!(value, facts);
+        } else {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "Terminal result exceeds 64 KiB"
+            );
+        }
+    }
+}
+
+#[test]
 fn waiting_without_an_activity_baseline_does_not_report_a_change() {
     let (mut client, mut peer) = terminal_client();
     terminal_frame(&mut client, &mut peer, Some(9));
@@ -310,6 +388,45 @@ fn waiting_without_an_activity_baseline_does_not_report_a_change() {
 }
 
 #[test]
+fn non_utf8_search_paths_do_not_alias_printable_names_or_drop_matches() {
+    use crate::agent::{Agent, Operation, Stage};
+    use crate::agent_files::{FileMatch, FileResult};
+    use crate::workspace::Response;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let (mut client, _peer) = terminal_client();
+    let (request, receiver) = tool_request(Tool::SearchFiles, 7, json!({}));
+    let mut agent = Agent {
+        operation: Some(Operation {
+            request,
+            stage: Stage::File { id: 42 },
+        }),
+        ..Agent::default()
+    };
+    let matches = [OsStr::from_bytes(b"a\xff"), OsStr::new("a�")].map(|path| FileMatch {
+        path: path.into(),
+        line: 1,
+        text: "needle".into(),
+    });
+    let mut event = Response::AgentFile {
+        request: 42,
+        result: Ok(FileResult::Search {
+            path: ".".into(),
+            matches: matches.into(),
+            truncated: false,
+        }),
+    };
+    agent.handle_event(&mut event, &mut client);
+    assert_eq!(
+        result(receiver)["matches"],
+        json!([
+            {"path":null,"line":1,"text":"needle"}, {"path":"a�","line":1,"text":"needle"}
+        ])
+    );
+}
+
+#[test]
 fn committed_file_diff_keeps_its_tool_identity_without_expanding_model_result() {
     use crate::agent::{Agent, Operation, Stage};
     use crate::workspace::{AgentChange, FileResult, Response};
@@ -318,6 +435,8 @@ fn committed_file_diff_keeps_its_tool_identity_without_expanding_model_result() 
         turn: 5,
         ..Agent::default()
     };
+    agent.message("You", "edit the file".into());
+    agent.patch();
     let edit = json!({"pane":7,"path":"a.rs","old_text":"old","new_text":"new"});
     let (request, receiver) = tool_request(Tool::EditFile, 7, edit);
     let stage = Stage::File { id: 42 };
@@ -334,6 +453,10 @@ fn committed_file_diff_keeps_its_tool_identity_without_expanding_model_result() 
         result: Ok(FileResult::Edited { change }),
     };
     agent.handle_event(edited, &mut client);
+    assert!(agent.dirty);
+    let patch = agent.patch();
+    assert!(patch.messages.is_empty());
+    assert!(patch.changes.is_some());
     assert_eq!(
         (agent.changes[0].tool_id.as_str(), agent.changes[0].turn),
         ("test-edit", 5)

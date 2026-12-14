@@ -263,15 +263,26 @@ impl Parser {
         )
     }
 
-    fn text(&mut self, core: &mut Core, bytes: &[u8]) {
-        let joined;
-        let mut bytes = if self.utf8_len == 0 {
-            bytes
-        } else {
-            joined = [&self.utf8[..self.utf8_len], bytes].concat();
-            self.utf8_len = 0;
-            &joined
-        };
+    fn text(&mut self, core: &mut Core, mut bytes: &[u8]) {
+        // Consume just the continuation bytes of a split scalar.
+        while self.utf8_len != 0
+            && let Some((&byte, rest)) = bytes.split_first()
+        {
+            self.utf8[self.utf8_len] = byte;
+            match std::str::from_utf8(&self.utf8[..=self.utf8_len]) {
+                Ok(text) => {
+                    core.input_text(text);
+                    self.utf8_len = 0;
+                }
+                Err(error) if error.error_len().is_none() => self.utf8_len += 1,
+                Err(_) => {
+                    core.input_text("\u{fffd}");
+                    self.utf8_len = 0;
+                    break;
+                }
+            }
+            bytes = rest;
+        }
         while !bytes.is_empty() {
             match std::str::from_utf8(bytes) {
                 Ok(text) => {

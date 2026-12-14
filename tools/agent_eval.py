@@ -40,6 +40,8 @@ def serve(lab, config, records, results, evidence=None, truncate=lambda record: 
                 return
             body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             body['model'] = config['agent_model']
+            # This evaluator records complete JSON replies; the native stream has separate checks.
+            body['stream'] = False
             for item in body['input']:
                 if item.get('type') == 'function_call_output':
                     output = item['output']

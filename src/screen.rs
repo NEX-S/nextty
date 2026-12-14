@@ -1,8 +1,17 @@
 //! Visible grid snapshots shared by desktop and workspace frontends.
 
-use crate::core::{BlockMarker, Flags};
-use crate::core::{Core, Mode, Point, Row, SelectionRange};
+use crate::core::{BlockMarker, CommandBlock, Core, Flags, Mode, Point, Row, SelectionRange};
 use crate::vt::{Color, CursorShape, PALETTE_SIZE, Rgb};
+use serde::{Deserialize, Serialize};
+
+/// Input and command facts advance with the screen, not with the workspace layout.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ShellState {
+    pub input_generation: u64,
+    pub prompt: Option<u64>,
+    pub commands: Vec<CommandBlock>,
+    pub blocks: Vec<BlockMarker>,
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct Screen {
@@ -15,8 +24,8 @@ pub struct Screen {
     pub(crate) selection: Option<SelectionRange>,
     pub(crate) offset: usize,
     pub(crate) history: usize,
-    /// Lines that scrolled up through this screen since its last frame was drawn; the
-    /// desktop's shaped-line cache shifts with them.
+    pub shell: ShellState,
+    /// Rows that moved up since the last draw. Dirty indices refer to the shifted grid.
     pub(crate) scrolled: usize,
 
     pub(crate) activity: u64,
@@ -37,12 +46,14 @@ pub struct Update<R = Row> {
     pub selection: Option<SelectionRange>,
     pub offset: usize,
     pub history: usize,
+    pub shell: ShellState,
 }
 
 /// What one connection last received of a pane. Row revisions only grow, and the reactor calls
 /// `Core::reset_damage` after each frame, so the rows damaged since `revision` are exactly
 /// those the connection lacks. A full redraw, which carries the palette again, bumps `full`.
 pub(crate) struct FrameState {
+    pub dirty: bool,
     full: u64,
     revision: u64,
     scrolls: u64,
@@ -51,6 +62,7 @@ pub(crate) struct FrameState {
 impl FrameState {
     pub fn new(core: &Core) -> Self {
         Self {
+            dirty: false,
             full: core.full_revision(),
             revision: core.revision(),
             scrolls: core.scrolls(),
@@ -65,11 +77,15 @@ impl<'a, R: From<&'a Row>> Update<R> {
         let scrolled = previous.map_or(0, |known| core.scrolls().saturating_sub(known.scrolls));
         let full = scrolled >= core.screen_lines() as u64
             || previous.is_none_or(|known| known.full != core.full_revision());
-        let rows = (0..core.screen_lines())
-            .map(|index| (index, core.row(index)))
-            .filter(|(_, row)| full || row.revision > previous.unwrap().revision)
-            .map(|(index, row)| (index, row.into()))
-            .collect();
+        let rows = if !full && previous.is_some_and(|known| known.revision == core.revision()) {
+            Vec::new()
+        } else {
+            (0..core.screen_lines())
+                .map(|index| (index, core.row(index)))
+                .filter(|(_, row)| full || row.revision > previous.unwrap().revision)
+                .map(|(index, row)| (index, row.into()))
+                .collect()
+        };
         let mut update = Self::from_rows(core, rows, core.display_offset(), full);
         update.scroll = if full { 0 } else { scrolled as u16 };
         update
@@ -95,14 +111,21 @@ impl<'a, R: From<&'a Row>> Update<R> {
             selection: core.selection_range(),
             offset,
             history: core.history_size(),
+            shell: ShellState {
+                input_generation: core.input_generation(),
+                prompt: core.shell_prompt(),
+                commands: core.recent_command_blocks(),
+                blocks: core.blocks_at_offset(offset),
+            },
         }
     }
 }
 
 impl Screen {
-    pub(crate) fn changes_activity(&self, update: &Update) -> bool {
+    fn changes_activity(&self, update: &Update) -> bool {
         self.columns != update.columns
             || self.rows.len() != update.lines
+            || update.scroll != 0
             || self.cursor.0 != update.cursor.0
             || (self.cursor.1 == CursorShape::Hidden) != (update.cursor.1 == CursorShape::Hidden)
             || self.mode.contains(Mode::ALT_SCREEN) != update.mode.contains(Mode::ALT_SCREEN)
@@ -117,23 +140,39 @@ impl Screen {
             })
     }
 
+    pub(crate) fn observe(&mut self, update: &Update) {
+        let output = self.changes_activity(update);
+        self.output_activity += u64::from(output);
+        // Sampling a running command's clock isn't terminal activity.
+        let state = |cmd: &CommandBlock| (cmd.id, cmd.complete, cmd.status, cmd.has_output);
+        if output
+            || self.shell.input_generation != update.shell.input_generation
+            || self.shell.prompt != update.shell.prompt
+            || self
+                .shell
+                .commands
+                .iter()
+                .map(state)
+                .ne(update.shell.commands.iter().map(state))
+        {
+            self.activity += 1;
+        }
+    }
+
     pub(crate) fn apply(&mut self, update: Update) {
+        let scroll = usize::from(update.scroll);
         if self.columns != update.columns || self.rows.len() != update.lines {
             self.rows = update.rows.into_iter().map(|(_, row)| row).collect();
             self.dirty.clear();
             self.dirty.resize(update.lines, true);
             self.columns = update.columns;
         } else {
-            let scroll = usize::from(update.scroll);
             self.rows.rotate_left(scroll);
             self.dirty.rotate_left(scroll);
             self.scrolled += scroll;
             for (index, row) in update.rows {
                 self.rows[index] = row;
                 self.dirty[index] = true;
-            }
-            if scroll != 0 {
-                self.dirty.fill(true);
             }
         }
         if update
@@ -143,86 +182,54 @@ impl Screen {
             || self.mode.contains(Mode::ALT_SCREEN) != update.mode.contains(Mode::ALT_SCREEN)
         {
             self.dirty.fill(true);
-        } else if self.selection != update.selection {
-            let span = |selection: Option<SelectionRange>, line| {
-                selection.and_then(|selection| {
-                    let start = selection.start.max(Point { line, column: 0 });
-                    let end = selection.end.min(Point {
-                        line,
-                        column: self.columns - 1,
-                    });
-                    (start <= end).then_some((start, end))
-                })
-            };
-            let (first, last) = [self.selection, update.selection]
-                .into_iter()
-                .flatten()
-                .fold((i32::MAX, i32::MIN), |(first, last), selection| {
-                    (
-                        first.min(selection.start.line),
-                        last.max(selection.end.line),
-                    )
-                });
-            let visible =
-                |line: i64| (line + self.offset as i64).clamp(0, self.dirty.len() as i64) as usize;
-            let first = visible(i64::from(first));
-            let last = visible(i64::from(last) + 1);
-            for (row, dirty) in self.dirty.iter_mut().enumerate().take(last).skip(first) {
-                let line = row as i32 - self.offset as i32;
-                *dirty = *dirty || span(self.selection, line) != span(update.selection, line);
+        } else {
+            // Cached highlights moved with the rows; each frame uses its own live origin.
+            let old_top = scroll as i32 - self.offset as i32;
+            let new_top = -(update.offset as i32);
+            let selection = self.selection != update.selection
+                || old_top != new_top && self.selection.is_some();
+            let blocks = self.shell.blocks != update.shell.blocks
+                || old_top != new_top && !self.shell.blocks.is_empty();
+            if selection || blocks {
+                for (i, dirty) in self.dirty.iter_mut().enumerate().filter(|(_, d)| !**d) {
+                    let old = i as i32 + old_top;
+                    let new = i as i32 + new_top;
+                    let selected = |range: Option<SelectionRange>, line| {
+                        let range = range?;
+                        let start = range.start.max(Point { line, column: 0 });
+                        let end = range.end.min(Point {
+                            line,
+                            column: self.columns - 1,
+                        });
+                        (start <= end).then_some((start.column, end.column))
+                    };
+                    let output = |blocks: &[BlockMarker], line| {
+                        output_block(blocks, line, &self.rows[i]).map(|b| (b.id, b.status))
+                    };
+                    *dirty = selection
+                        && selected(self.selection, old) != selected(update.selection, new)
+                        || blocks
+                            && output(&self.shell.blocks, old) != output(&update.shell.blocks, new);
+                }
             }
         }
-        if self.cursor != update.cursor {
-            self.damage_cursor();
-            self.cursor = update.cursor;
-            self.damage_cursor();
-        }
+        self.cursor = update.cursor;
         self.mode = update.mode;
         if let Some(palette) = update.palette {
-            self.palette = palette.to_vec();
+            self.palette = Vec::from(palette as Box<[_]>);
         }
         self.selection = update.selection;
         self.offset = update.offset;
         self.history = update.history;
+        self.shell = update.shell;
     }
 
-    /// The screen line and used cells of a row that may show command output: `None` off the
-    /// main screen or when styled prompt padding covers any of its cells.
-    fn output_row(&self, row: usize) -> Option<(i32, usize)> {
-        if self.mode.contains(Mode::ALT_SCREEN) || row >= self.rows.len() {
-            return None;
-        }
-        let cells = &self.rows[row];
-        (!cells
-            .cells
-            .iter()
-            .any(|cell| cell.flags.contains(Flags::PROMPT)))
-        .then(|| (row as i32 - self.offset as i32, cells.used()))
-    }
-
-    pub fn row_output<'a>(
-        &self,
-        pane: &'a crate::workspace::PaneView,
-        row: usize,
-    ) -> Option<&'a crate::workspace::BlockMarker> {
-        let (line, used) = self.output_row(row)?;
-        output_block(&pane.blocks, line, used)
-    }
-
-    // A cheap damage hint; prompts and partial boundary rows still need row_output's check.
-    pub(crate) fn output_changed(
-        &self,
-        old: &crate::workspace::PaneView,
-        new: &crate::workspace::PaneView,
-        row: usize,
-    ) -> bool {
-        let Some((line, used)) = self.output_row(row) else {
-            return false;
-        };
-        let output = |blocks: &[BlockMarker]| {
-            output_block(blocks, line, used).map(|block| (block.id, block.status))
-        };
-        output(&old.blocks) != output(&new.blocks)
+    pub fn row_output(&self, row: usize) -> Option<&BlockMarker> {
+        output_block(
+            &self.shell.blocks,
+            row as i32 - self.offset as i32,
+            self.rows.get(row)?,
+        )
     }
     pub fn columns(&self) -> usize {
         self.columns
@@ -256,18 +263,7 @@ impl Screen {
     }
     pub fn reset_damage(&mut self) {
         self.dirty.fill(false);
-    }
-    fn damage_cursor(&mut self) {
-        if self.cursor.1 == CursorShape::Hidden {
-            return;
-        }
-        let line = self.cursor.0.line + self.offset as i32;
-        if let Some(dirty) = usize::try_from(line)
-            .ok()
-            .and_then(|line| self.dirty.get_mut(line))
-        {
-            *dirty = true;
-        }
+        self.scrolled = 0;
     }
     pub fn color(&self, color: Color) -> Rgb {
         match color {
@@ -278,16 +274,24 @@ impl Screen {
     }
 }
 
-fn output_block(blocks: &[BlockMarker], line: i32, used: usize) -> Option<&BlockMarker> {
-    blocks.iter().find(|block| {
-        let Some((start, end)) = block.output else {
-            return false;
-        };
-        start < end
-            && line >= start.line
-            && (line > start.line || start.column == 0)
-            && (line < end.line || (line == end.line && end.column > 0 && used <= end.column))
-    })
+fn output_block<'a>(blocks: &'a [BlockMarker], line: i32, row: &Row) -> Option<&'a BlockMarker> {
+    blocks
+        .iter()
+        .find(|block| {
+            let Some((start, end)) = block.output else {
+                return false;
+            };
+            start < end
+                && line >= start.line
+                && (line > start.line || start.column == 0)
+                && (line < end.line
+                    || (line == end.line && end.column > 0 && row.used() <= end.column))
+        })
+        .filter(|_| {
+            !row.cells
+                .iter()
+                .any(|cell| cell.flags.contains(Flags::PROMPT))
+        })
 }
 
 #[cfg(test)]
@@ -296,8 +300,6 @@ mod tests {
     use crate::core::Scroll;
     use crate::core::WindowSize;
     use crate::core::tests::terminal;
-    use crate::panel::rect;
-    use crate::workspace::PaneView;
 
     type Update = super::Update<Row>;
 
@@ -341,6 +343,24 @@ mod tests {
         screen.rows[0].cells[2].flags.insert(Flags::HIDDEN);
         update.rows[0].1.cells[2].flags.insert(Flags::HIDDEN);
         assert!(!screen.changes_activity(&update));
+    }
+
+    #[test]
+    fn observation_distinguishes_clock_input_and_output() {
+        let (mut core, mut parser) = terminal(12, 2);
+        parser.advance(&mut core, b"\x1b]133;A\x07\x1b]133;B\x07\x1b]133;C\x07");
+        let mut screen = Screen::default();
+        let mut update = Update::capture_live(&core);
+        screen.apply(update.clone());
+        update.shell.commands[0].elapsed_ms = Some(1000);
+        screen.observe(&update);
+        assert_eq!(screen.activity, 0);
+        update.shell.input_generation += 1;
+        screen.observe(&update);
+        assert_eq!((screen.activity, screen.output_activity), (1, 0));
+        update.scroll = 1;
+        screen.observe(&update);
+        assert_eq!(screen.output_activity, 1);
     }
 
     #[test]
@@ -402,24 +422,12 @@ mod tests {
         }
     }
 
-    fn state(source: &[u8]) -> (Screen, PaneView) {
+    fn state(source: &[u8]) -> Screen {
         let (mut core, mut parser) = terminal(21, 6);
         parser.advance(&mut core, source);
-        let pane = PaneView {
-            process: Default::default(),
-            id: 1,
-            tab: 1,
-            rect: rect(0, 1, 21, 6),
-            title: String::new(),
-            cwd: None,
-            blocks: core.visible_blocks(),
-            command_blocks: core.recent_command_blocks(),
-            input_generation: 0,
-            shell_prompt: None,
-        };
         let mut screen = Screen::default();
         screen.apply(Update::capture(&core, true));
-        (screen, pane)
+        screen
     }
     #[test]
     fn capture_since_uses_only_rows_changed_for_that_client() {
@@ -487,7 +495,7 @@ mod tests {
         screen.apply(update);
         assert_eq!(lines(&screen), ["two", "three", "four", "five", "six"]);
         assert_eq!(screen.scrolled, 1);
-        assert_eq!(screen.dirty, [true; 5]);
+        assert_eq!(screen.dirty, [false, false, false, false, true]);
 
         // Scrolled back one line, output under the view moves nothing that is shown.
         core.scroll_display(Scroll::Delta(1));
@@ -515,56 +523,102 @@ mod tests {
         assert_eq!(update.scroll, 1);
         screen.apply(update);
         assert_eq!(lines(&screen), ["four", "five", "six", "seven", "nine"]);
-        assert_eq!(screen.scrolled, 2);
-        assert_eq!(screen.dirty, [true; 5]);
+        assert_eq!(screen.scrolled, 1);
+        assert_eq!(screen.dirty, [false, false, false, false, true]);
+    }
+
+    #[test]
+    fn live_capture_uses_blocks_for_the_live_rows_while_the_user_reads_history() {
+        let mut core = crate::core::tests::disk_core(12, 3, 1 << 20);
+        let mut parser = crate::vt::Parser::new();
+        for _ in 0..5 {
+            parser.advance(
+                &mut core,
+                b"\x1b]133;A\x07p\x1b]133;B\x07cmd\r\n\x1b]133;C\x07out\x1b]133;D;0\x07\r\n",
+            );
+        }
+        let live = Update::capture_live(&core).shell.blocks;
+        core.scroll_display(Scroll::Top);
+        assert_ne!(Update::capture_since(&core, None).shell.blocks, live);
+        assert_eq!(Update::capture_live(&core).shell.blocks, live);
+    }
+
+    #[test]
+    fn scrolling_compares_output_markers_to_the_row_that_moved() {
+        let (mut core, mut parser) = terminal(8, 4);
+        parser.advance(
+            &mut core,
+            b"\x1b]133;A\x07p\x1b]133;B\x07cmd\r\n\x1b]133;C\x07one\r\ntwo\r\nthree",
+        );
+        let mut screen = Screen::default();
+        screen.apply(Update::capture_since(&core, None));
+        assert!(screen.row_output(0).is_none());
+        assert!(screen.row_output(1).is_some());
+        screen.reset_damage();
+        let known = FrameState::new(&core);
+        core.reset_damage();
+        parser.advance(&mut core, b"\r\n\x1b[H");
+        screen.apply(Update::capture_since(&core, Some(&known)));
+        assert_eq!(screen.scrolled, 1);
+        assert!(screen.row_output(0).is_none());
+        assert!(
+            screen.dirty[0],
+            "the old output highlight moved from row 1 to row 0"
+        );
     }
 
     #[test]
     fn hover_covers_only_pure_output_and_half_open_rows() {
-        let (screen, pane) = state(b"\x1b]133;A\x07 > \x1b]133;B\x07echo\r\n\x1b]133;C\x07output\r\n\x1b]133;D;0\x07\x1b]133;A\x07 > \x1b]133;B\x07");
+        let screen = state(b"\x1b]133;A\x07 > \x1b]133;B\x07echo\r\n\x1b]133;C\x07output\r\n\x1b]133;D;0\x07\x1b]133;A\x07 > \x1b]133;B\x07");
         assert_eq!(
-            pane.blocks[0].output,
+            screen.shell.blocks[0].output,
             Some((Point { line: 1, column: 0 }, Point { line: 2, column: 0 }))
         );
-        assert!(screen.row_output(&pane, 0).is_none());
-        assert!(screen.row_output(&pane, 1).is_some());
-        assert!(screen.row_output(&pane, 2).is_none());
-        let (screen, pane) = state(b"\x1b]133;A\x07 > \x1b]133;B\x07echo\r\n\x1b]133;C\x07output\x1b]133;D;0\x07\x1b]133;A\x07 > \x1b]133;B\x07");
+        assert!(screen.row_output(0).is_none());
+        assert!(screen.row_output(1).is_some());
+        assert!(screen.row_output(2).is_none());
+        let screen = state(b"\x1b]133;A\x07 > \x1b]133;B\x07echo\r\n\x1b]133;C\x07output\x1b]133;D;0\x07\x1b]133;A\x07 > \x1b]133;B\x07");
         assert!(
-            screen.row_output(&pane, 1).is_none(),
+            screen.row_output(1).is_none(),
             "same-line prompt must stay attached to output"
         );
-        let (screen, pane) =
+        let screen =
             state(b"\x1b]133;A\x07 > \x1b]133;B\x07cmd\x1b]133;C\x07output\x1b]133;D;0\x07");
         assert!(
-            screen.row_output(&pane, 0).is_none(),
+            screen.row_output(0).is_none(),
             "output starting after command is mixed"
         );
     }
     #[test]
     fn output_damage_ignores_prompt_padding_and_unrelated_metadata() {
-        let (mut screen, old) = state(
-            b"\x1b]133;A\x07 > \x1b]133;B\x07cmd\r\n\x1b]133;C\x07output\r\n\x1b]133;D;0\x07",
-        );
-        let mut new = old.clone();
-        new.blocks[0].status = Some(1);
-        assert!(screen.output_changed(&old, &new, 1));
-        for column in [0, screen.columns() - 1] {
-            screen.rows[1].cells[column].flags.insert(Flags::PROMPT);
-            assert!(!screen.output_changed(&old, &new, 1));
-            screen.rows[1].cells[column].flags.remove(Flags::PROMPT);
+        let source =
+            b"\x1b]133;A\x07 > \x1b]133;B\x07cmd\r\n\x1b]133;C\x07output\r\n\x1b]133;D;0\x07";
+        let (mut core, mut parser) = terminal(21, 6);
+        parser.advance(&mut core, source);
+        let known = FrameState::new(&core);
+        for prompt_column in [None, Some(0), Some(core.columns() - 1)] {
+            let mut screen = state(source);
+            if let Some(column) = prompt_column {
+                screen.rows[1].cells[column].flags.insert(Flags::PROMPT);
+            }
+            screen.reset_damage();
+            let mut update = Update::capture_since(&core, Some(&known));
+            update.shell.commands[0].elapsed_ms = Some(1000);
+            screen.apply(update.clone());
+            assert_eq!(screen.dirty_rows().count(), 0);
+            update.shell.blocks[0].status = Some(1);
+            screen.apply(update);
+            assert_eq!(screen.dirty[1], prompt_column.is_none());
         }
-        new.blocks[0].status = old.blocks[0].status;
-        assert!(!screen.output_changed(&old, &new, 1));
     }
     #[test]
     fn running_output_is_hoverable_and_alternate_screen_is_not() {
-        let (screen, pane) = state(b"\x1b]133;A\x07 > \x1b]133;B\x07echo\r\n\x1b]133;C\x07running");
-        assert!(screen.row_output(&pane, 1).is_some());
-        let (screen, pane) =
+        let screen = state(b"\x1b]133;A\x07 > \x1b]133;B\x07echo\r\n\x1b]133;C\x07running");
+        assert!(screen.row_output(1).is_some());
+        let screen =
             state(b"\x1b]133;A\x07 > \x1b]133;B\x07echo\r\n\x1b]133;C\x07out\x1b[?1049hALT");
         assert!(screen.mode().contains(Mode::ALT_SCREEN));
-        assert!(screen.row_output(&pane, 0).is_none());
+        assert!(screen.row_output(0).is_none());
     }
     #[test]
     fn every_palette_change_reaches_the_screen() {

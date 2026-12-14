@@ -183,6 +183,9 @@ fn chinese_combining_csi_osc_and_replies_survive_every_split() {
 
 #[test]
 fn malformed_utf8_replaces_invalid_subparts_and_reprocesses_escape() {
+    assert_all_splits(b"A\xf0\x9fB\xe4\xe4\xb8\xadC", |terminal| {
+        assert_line(terminal, 0, "A\u{fffd}B\u{fffd}中 C");
+    });
     assert_all_splits(b"A\xe4\xb8\x1b[31mB\xc0\xafC\xf0\x9f\x1b[0mD", |terminal| {
         assert_line(terminal, 0, "A\u{fffd}B\u{fffd}\u{fffd}C\u{fffd}D");
         let row = terminal.core.row(0);

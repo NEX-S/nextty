@@ -20,6 +20,7 @@ use std::io;
 use std::ops::Range;
 use std::os::fd::RawFd;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const INPUT_LIMIT: usize = 64 * 1024;
 const REWIND_LABEL: &str = " ← ";
@@ -35,6 +36,16 @@ pub(crate) struct AgentView {
 }
 
 impl AgentView {
+    fn edits(&self, message: &AgentMessage) -> impl Iterator<Item = usize> {
+        self.changes
+            .iter()
+            .enumerate()
+            .filter_map(move |(index, edit)| {
+                (edit.turn == message.turn && Some(&edit.tool_id) == message.id.as_ref())
+                    .then_some(index)
+            })
+    }
+
     /// Applies an owner patch; returns false when it only extends the streamed reply, which
     /// is redrawn once its Markdown is ready.
     pub fn restore_patch(&mut self, patch: &AgentModelPatch) -> io::Result<bool> {
@@ -269,6 +280,7 @@ pub(crate) fn draw(
     if composing.is_some() {
         session.columns = 0;
     }
+    painter.ui.agent.clock_tick = None;
     let result = painter.draw_agent(editor, editor_layout);
     if let Some(original) = composing {
         let session = painter.ui.agent.active_mut();
@@ -342,10 +354,12 @@ impl AgentPainter<'_> {
         if self.ui.agent.active().context.preview.is_some() {
             self.draw_preview();
         } else {
-            for row in &mut self.frame.grid.rows[1..] {
-                row.cells[0].c = '│';
-                row.cells[0].fg = rgb(p.user_bg);
-                row.used = 1;
+            if side.x > 0 {
+                for row in &mut self.frame.grid.rows[1..] {
+                    row.cells[0].c = '│';
+                    row.cells[0].fg = rgb(p.user_bg);
+                    row.used = 1;
+                }
             }
             self.frame.hits.push((side, AgentAction::Output));
             self.draw_agent_tabs(editor);
@@ -374,7 +388,9 @@ impl AgentPainter<'_> {
                 bg: rgb(p.bg),
                 flags: Flags::default(),
             });
-            row.cells[0].c = '├';
+            if side.x > 0 {
+                row.cells[0].c = '├';
+            }
             row.used = row.cells.len();
             self.draw_editor(editor, editor_layout);
         }
@@ -397,6 +413,11 @@ impl AgentPainter<'_> {
                 }
                 AgentAction::CloseSession(_) => recolor_text(grid, rect, FAILED),
                 _ => grid.recolor(rect, p.user_bg),
+            }
+            if focused == Some(action)
+                && matches!(action, AgentAction::Tool(_) | AgentAction::EditDiff(_))
+            {
+                grid.text(rect.x, rect.y, 1, "▎", ACCENT, p.user_bg);
             }
         }
         Ok(())
@@ -484,6 +505,7 @@ impl AgentPainter<'_> {
         let first = total.saturating_sub(rows + session.model.scroll);
         let session = self.ui.agent.active();
         self.frame.chat = rect(editor.x, top, editor.cols, rows as u16);
+        let mut ticking = false;
         for (index, line) in session.lines.iter().enumerate().skip(first).take(rows) {
             let y = top + (index - first) as u16;
             let indent = line.indent(&session.model.messages);
@@ -509,35 +531,20 @@ impl AgentPainter<'_> {
                 AgentLine::Role(message) => {
                     let record = &session.model.messages[message];
                     let (green, red) = crate::panel::diff_colors(p.foreground);
-                    let color = match record.tool.as_ref().map(|t| t.status) {
-                        Some(ToolStatus::Success) => green,
-                        Some(ToolStatus::Failed) => red,
-                        Some(ToolStatus::Running) => 0xe8c66c,
-                        Some(ToolStatus::Interrupted | ToolStatus::TimedOut) | None => p.muted,
+                    let (dot, color) = match record.tool.as_ref().map(|t| t.status) {
+                        Some(ToolStatus::Success) => ("●", green),
+                        Some(ToolStatus::Failed) => ("●", red),
+                        Some(ToolStatus::Running) => ("○", 0xe8c66c),
+                        Some(ToolStatus::Interrupted | ToolStatus::TimedOut) | None => {
+                            ("●", p.muted)
+                        }
                     };
-                    let x = editor.x + 1;
-                    let dot = if record
-                        .tool
-                        .as_ref()
-                        .is_some_and(|t| t.status == ToolStatus::Running)
-                    {
-                        "○"
-                    } else {
-                        "●"
-                    };
-                    self.frame.text(x, y, 1, dot, color);
-                    let x = x + 2;
+                    self.frame.text(editor.x + 1, y, 1, dot, color);
+                    let x = editor.x + 3;
                     let width = editor.cols.saturating_sub(3);
                     let name = tool_label(record);
-                    let change = record.id.as_ref().and_then(|id| {
-                        session
-                            .model
-                            .changes
-                            .iter()
-                            .enumerate()
-                            .find(|(_, c)| c.turn == record.turn && &c.tool_id == id)
-                    });
-                    if let Some((i, edit)) = change {
+                    if let Some(i) = session.model.edits(record).next() {
+                        let edit = &session.model.changes[i];
                         self.frame.text(x, y, width, name, p.foreground);
                         let mut at = text_width(name) as u16;
                         for (s, ink) in [
@@ -578,9 +585,13 @@ impl AgentPainter<'_> {
                                 }
                                 _ => (),
                             }
-                            if let Some(ms) = t.elapsed_ms {
+                            if let Some(ms) = t.elapsed() {
+                                ticking |= t.status == ToolStatus::Running;
                                 if !suffix.is_empty() {
                                     suffix.push(' ');
+                                }
+                                if t.name == "terminal_read" && t.status != ToolStatus::TimedOut {
+                                    suffix.push_str("wait ");
                                 }
                                 suffix.push_str(&format!("{:.1}s", ms as f64 / 1000.));
                             }
@@ -694,6 +705,9 @@ impl AgentPainter<'_> {
                 let grid = &mut self.frame.grid;
                 grid.text(x, y, width, selected, p.foreground, p.selection_bg);
             }
+        }
+        if ticking {
+            self.ui.agent.clock_tick = Some(Instant::now() + Duration::from_millis(100));
         }
         Ok(())
     }
@@ -1059,6 +1073,9 @@ enum RemoteState {
 
 pub(crate) struct AgentPanel {
     pub open: bool,
+    #[cfg(feature = "ui-preview")]
+    pub offline_preview: bool,
+    pub clock_tick: Option<Instant>,
     #[cfg(feature = "gui")]
     pub width: Option<f32>,
     pub sessions: Vec<AgentSession>,
@@ -1088,6 +1105,9 @@ impl Default for AgentPanel {
     fn default() -> Self {
         Self {
             open: false,
+            #[cfg(feature = "ui-preview")]
+            offline_preview: false,
+            clock_tick: None,
             #[cfg(feature = "gui")]
             width: None,
             sessions: vec![AgentSession::default()],
@@ -1117,6 +1137,7 @@ impl AgentPanel {
         };
         let stamp = session.selection_stamp();
         let redraw = session.model.restore_patch(&patch)?;
+        session.send_blocked &= session.model.busy;
         if session.rewind.is_some() && session.rewind_index().is_none() {
             session.finish_rewind();
         }
@@ -1449,20 +1470,16 @@ impl AgentPanel {
             if message.role == "You" && !session.model.busy {
                 actions.push(AgentAction::Rewind(index));
             }
-            let Some(id) = &message.id else {
+            if message.id.is_none() {
                 actions.push(AgentAction::Copy(index));
-                continue;
-            };
-            actions.push(AgentAction::Tool(index));
-            actions.extend(
-                session
-                    .model
-                    .changes
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, change)| change.turn == message.turn && &change.tool_id == id)
-                    .map(|(index, _)| AgentAction::EditDiff(index)),
-            );
+            } else {
+                let mut edits = session.model.edits(message).peekable();
+                if edits.peek().is_some() {
+                    actions.extend(edits.map(AgentAction::EditDiff));
+                } else {
+                    actions.push(AgentAction::Tool(index));
+                }
+            }
         }
         actions.push(AgentAction::NewSession);
         actions.extend((0..self.sessions.len()).map(AgentAction::Session));
@@ -1637,6 +1654,7 @@ pub(crate) struct AgentSession {
     pub editor_scroll: Option<usize>,
     rewind: Option<(u64, Prompt)>,
     edited: bool,
+    send_blocked: bool,
     escape_pending: bool,
     prompt_index: Option<usize>,
     prompt_draft: String,
@@ -2041,12 +2059,16 @@ impl AgentSession {
     fn send(&mut self, client: &Client) -> io::Result<()> {
         let setting =
             self.rewind.is_none() && super::settings_command(&self.composer.input).is_some();
-        if setting && self.model.busy {
+        if self.prompt().input.trim().is_empty() {
+            return Ok(());
+        }
+        if self.model.busy && setting {
             return Err(io::Error::other(
                 "Wait for the current turn to finish or stop it first",
             ));
         }
-        if self.model.busy || self.prompt().input.trim().is_empty() {
+        if self.model.busy {
+            self.send_blocked = true;
             return Ok(());
         }
         let pane = client
@@ -2174,41 +2196,37 @@ impl AgentSession {
         let label = text_width(REWIND_LABEL);
         for (index, message) in self.model.messages.iter().enumerate().skip(first) {
             let tool = message.id.as_ref();
-            if tool.is_some() {
-                lines.push(AgentLine::Role(index));
-            }
-            if tool.is_none_or(|id| self.expanded_tools.contains(id)) {
-                let reserved = match (message.role == "You", tool.is_some()) {
-                    (true, _) if columns >= label + 5 => 1 + label,
-                    (true, _) | (_, true) => 2,
-                    _ => 0,
-                };
-                let text = &self.message_text(index)[offset..];
-                let rows = if message.role == "You" && self.rewind_turn() == Some(message.turn) {
-                    editor_lines(
-                        text,
-                        self.prompt().cursor,
-                        columns.saturating_sub(2),
-                        1,
-                        None,
-                    )
-                    .lines
-                } else {
-                    wrap(text, columns.saturating_sub(reserved))
-                };
-                lines.extend(rows.into_iter().map(|range| AgentLine::Text {
-                    message: index,
-                    range: offset + range.start..offset + range.end,
-                }));
-            }
             if let Some(id) = tool {
-                let edits = self.model.changes.iter().enumerate();
-                lines.extend(
-                    edits
-                        .filter(|(_, change)| change.turn == message.turn && &change.tool_id == id)
-                        .map(|(change, _)| AgentLine::Edit(change)),
-                );
+                lines.push(AgentLine::Role(index));
+                let mut edits = self.model.edits(message).peekable();
+                if edits.peek().is_some() || !self.expanded_tools.contains(id) {
+                    lines.extend(edits.map(AgentLine::Edit));
+                    lines.push(AgentLine::Blank);
+                    continue;
+                }
             }
+            let reserved = match (message.role == "You", tool.is_some()) {
+                (true, _) if columns >= label + 5 => 1 + label,
+                (true, _) | (_, true) => 2,
+                _ => 0,
+            };
+            let text = &self.message_text(index)[offset..];
+            let rows = if message.role == "You" && self.rewind_turn() == Some(message.turn) {
+                editor_lines(
+                    text,
+                    self.prompt().cursor,
+                    columns.saturating_sub(2),
+                    1,
+                    None,
+                )
+                .lines
+            } else {
+                wrap(text, columns.saturating_sub(reserved))
+            };
+            lines.extend(rows.into_iter().map(|range| AgentLine::Text {
+                message: index,
+                range: offset + range.start..offset + range.end,
+            }));
             lines.push(AgentLine::Blank);
         }
         self.lines = lines;
@@ -2246,13 +2264,17 @@ fn context_source(client: &Client, pane: PaneId) -> String {
 }
 
 impl Ui {
-    fn agent_tab(&mut self, reverse: bool) {
-        let actions = self.agent.controls();
-        let current = match self.focus {
+    fn agent_focus(&self) -> AgentAction {
+        match self.focus {
             Focus::Editor => AgentAction::Editor,
             Focus::Output => AgentAction::Output,
             _ => self.agent.keyboard,
-        };
+        }
+    }
+
+    fn agent_tab(&mut self, reverse: bool) {
+        let actions = self.agent.controls();
+        let current = self.agent_focus();
         let index = actions.iter().position(|action| *action == current);
         let step = if reverse { actions.len() - 1 } else { 1 };
         let next = actions[(index.unwrap_or(0) + step) % actions.len()];
@@ -2264,11 +2286,14 @@ impl Ui {
         };
         let session = self.agent.active_mut();
         let line = match next {
-            AgentAction::Tool(index) | AgentAction::Copy(index) | AgentAction::Rewind(index) => {
-                session.lines.iter().rposition(|line| match line {
-                    AgentLine::Role(at) | AgentLine::Text { message: at, .. } => *at == index,
-                    AgentLine::Blank | AgentLine::Edit(_) => false,
-                })
+            AgentAction::Tool(index) => session
+                .lines
+                .iter()
+                .position(|line| matches!(line, AgentLine::Role(at) if *at == index)),
+            AgentAction::Copy(index) | AgentAction::Rewind(index) => {
+                session.lines.iter().rposition(
+                    |line| matches!(line, AgentLine::Text { message, .. } if *message == index),
+                )
             }
             AgentAction::EditDiff(index) => session
                 .lines
@@ -2279,28 +2304,47 @@ impl Ui {
         if let Some(line) = line {
             session.reveal(line);
         }
-        self.message(match next {
-            AgentAction::Editor => "Agent input · Enter sends · Shift+Enter newline",
-            AgentAction::Output => "Agent output · Ctrl+C clears input / stops",
-            AgentAction::Stop => "Stop generation · Enter",
-            AgentAction::ContextMenu => "Attach terminal context · Enter",
-            AgentAction::Selection => "Attach visible selection · Enter",
-            AgentAction::Screen => "Attach visible screen · Enter",
-            AgentAction::Inspect(_) => "Inspect attachment · Enter",
-            AgentAction::Remove(_) => "Remove attachment · Enter or Delete",
-            AgentAction::Tool(_) => "Expand/collapse tool · Enter",
-            AgentAction::Copy(_) => "Copy message · Enter",
-            AgentAction::CopyPreview => "Copy snapshot · Enter",
-            AgentAction::ClosePreview => "Close snapshot · Enter or Esc",
-            AgentAction::NewSession => "New conversation · Enter",
-            AgentAction::Session(_) => "Switch conversation · Enter",
-            AgentAction::CloseSession(_) => "Close conversation · Enter",
-            AgentAction::ClosePanel => "Collapse Agent panel · Enter",
-            AgentAction::ChangedFile(_) => "Open recorded file diff · Enter",
-            AgentAction::EditDiff(_) => "Open this edit diff · Enter",
-            AgentAction::ToggleChanges => "Expand/collapse changed files · Enter",
-            AgentAction::Rewind(_) => "Edit this message",
-        });
+    }
+
+    pub(crate) fn agent_hint(&self) -> &'static str {
+        let session = self.agent.active();
+        match self.agent_focus() {
+            AgentAction::Editor if session.send_blocked => "Running · draft not sent",
+            #[cfg(feature = "ui-preview")]
+            AgentAction::Editor | AgentAction::Output
+                if self.agent.offline_preview && session.model.busy =>
+            {
+                "Ctrl+C Quit preview"
+            }
+            AgentAction::Editor | AgentAction::Output if session.model.busy => {
+                if session.prompt().input.is_empty() {
+                    "Ctrl+C Stop generation"
+                } else {
+                    "Ctrl+C Clear draft"
+                }
+            }
+            AgentAction::Editor if session.rewind.is_some() => "Enter Resend · Esc Cancel",
+            AgentAction::Editor if session.prompt().input.is_empty() => "Tab Actions",
+            AgentAction::Editor => "Enter Send",
+            AgentAction::Output => "↑↓ Scroll",
+            AgentAction::Stop => "Enter Stop generation",
+            AgentAction::ContextMenu => "Enter Attach context",
+            AgentAction::Selection => "Enter Attach selection",
+            AgentAction::Screen => "Enter Attach screen",
+            AgentAction::Inspect(_) => "Enter Inspect attachment",
+            AgentAction::Remove(_) => "Enter Remove attachment",
+            AgentAction::Tool(_) => "Enter Toggle details",
+            AgentAction::Copy(_) => "Enter Copy message",
+            AgentAction::CopyPreview => "Enter Copy snapshot",
+            AgentAction::ClosePreview => "Esc Close snapshot",
+            AgentAction::NewSession => "Enter New conversation",
+            AgentAction::Session(_) => "Enter Switch conversation",
+            AgentAction::CloseSession(_) => "Enter Close conversation",
+            AgentAction::ClosePanel => "Enter Close panel",
+            AgentAction::ChangedFile(_) | AgentAction::EditDiff(_) => "Enter View diff",
+            AgentAction::ToggleChanges => "Enter Toggle files",
+            AgentAction::Rewind(_) => "Enter Edit message",
+        }
     }
 
     /// The action a key in the Agent controls triggers; Tab and arrows move between them.
@@ -2662,10 +2706,20 @@ impl Ui {
         }
         // The transcript's places on screen are unknown until it is drawn again.
         if messages {
+            let session = &agent.sessions[agent.current];
+            if let AgentAction::Tool(index) = agent.keyboard
+                && let Some(record) = session.model.messages.get(index)
+                && let Some(edit) = session.model.edits(record).next()
+            {
+                agent.keyboard = AgentAction::EditDiff(edit);
+            }
             let transcript = |action: &AgentAction| {
                 matches!(
                     action,
-                    AgentAction::Copy(_) | AgentAction::Tool(_) | AgentAction::Rewind(_)
+                    AgentAction::Copy(_)
+                        | AgentAction::Tool(_)
+                        | AgentAction::Rewind(_)
+                        | AgentAction::EditDiff(_)
                 )
             };
             agent.hits.retain(|(_, action)| !transcript(action));
@@ -2733,12 +2787,8 @@ impl Ui {
     }
 
     fn agent_rewind_key(&mut self, symbol: u32, writable: bool) -> bool {
-        if !self.focus.is_agent() {
-            self.cancel_rewind();
-            return false;
-        }
         let session = self.agent.active();
-        if !self.agent.open || session.context.menu || session.context.preview.is_some() {
+        if session.context.menu {
             return false;
         }
         if session.rewind.is_some() {
@@ -2765,14 +2815,16 @@ impl Ui {
         symbol == keysym::ESCAPE
     }
 
-    /// Handles a key aimed at the Agent panel; `None` passes it to the next region.
     pub(crate) fn agent_key_input(
         &mut self,
-        client: &mut Client,
+        client: &Client,
         key: &crate::input::Key<'_>,
-    ) -> io::Result<Option<crate::input::KeyResult>> {
+    ) -> crate::input::KeyResult {
         use crate::input::KeyResult;
         let (control, shift, letter) = (key.control(), key.shift(), key.letter());
+        if self.focus == Focus::Editor {
+            self.agent.active_mut().send_blocked = false;
+        }
         let step = match key.symbol {
             keysym::PAGE_UP | keysym::PAGE_DOWN => 10,
             _ => 1,
@@ -2787,20 +2839,18 @@ impl Ui {
             } else if session.model.busy {
                 self.activate_agent(AgentAction::Stop, client);
             }
-            return Ok(Some(KeyResult::Handled));
+            return KeyResult::Handled;
         }
-        let activate = |ui: &mut Self, client: &mut Client| {
-            let Some(action) = ui.agent_key(key.symbol, shift, control) else {
-                return Ok(Some(KeyResult::Handled));
-            };
-            let copy = ui.activate_agent(action, client);
-            Ok(Some(copy.map_or(KeyResult::Handled, KeyResult::Copy)))
+        let activate = |ui: &mut Self| {
+            ui.agent_key(key.symbol, shift, control)
+                .and_then(|action| ui.activate_agent(action, client))
+                .map_or(KeyResult::Handled, KeyResult::Copy)
         };
         let tab = matches!(key.symbol, keysym::TAB | keysym::LEFT_TAB);
         if let Some(preview) = &mut self.agent.active_mut().context.preview {
             let enter = matches!(key.symbol, keysym::RETURN | keysym::KP_ENTER | 32);
             if tab || self.focus == Focus::Controls && enter {
-                return activate(self, client);
+                return activate(self);
             }
             if key.symbol == keysym::ESCAPE {
                 self.agent.active_mut().context.preview = None;
@@ -2809,20 +2859,14 @@ impl Ui {
             } else if down {
                 preview.scroll = preview.scroll.saturating_add(step);
             }
-            return Ok(Some(KeyResult::Handled));
-        }
-        if self.search.open || self.resources.open && self.focus == Focus::Monitor {
-            return Ok(None);
+            return KeyResult::Handled;
         }
         if self.agent_rewind_key(key.symbol, client.can_agent_input()) {
-            return Ok(Some(KeyResult::Handled));
-        }
-        if !(self.agent.open && self.focus.is_agent()) {
-            return Ok(None);
+            return KeyResult::Handled;
         }
         if tab || control && key.symbol == 32 || self.focus == Focus::Controls {
             self.cancel_rewind();
-            return activate(self, client);
+            return activate(self);
         }
         let editor = self.agent.editor;
         let session = self.agent.active_mut();
@@ -2834,13 +2878,13 @@ impl Ui {
             } else if down {
                 session.model.scroll = session.model.scroll.saturating_sub(step);
             }
-            return Ok(Some(KeyResult::Handled));
+            return KeyResult::Handled;
         }
         if !(control && matches!(letter, Some('h' | 'j' | 'k' | 'l'))) {
             session.prompt_index = None;
         }
         if key.paste() {
-            return Ok(Some(KeyResult::Paste));
+            return KeyResult::Paste;
         }
         match (control, letter, key.symbol) {
             (true, Some('a'), _) => session.prompt_mut().select_all(),
@@ -2848,7 +2892,7 @@ impl Ui {
                 if let Some(range) = session.prompt().selection() {
                     let text = session.prompt().input[range].to_owned();
                     self.insert_active("");
-                    return Ok(Some(KeyResult::Copy(text)));
+                    return KeyResult::Copy(text);
                 }
             }
             (true, Some('u'), _) => self.agent.clear_input(),
@@ -2890,7 +2934,7 @@ impl Ui {
             }
         }
         self.agent.active_mut().editor_scroll = None;
-        Ok(Some(KeyResult::Handled))
+        KeyResult::Handled
     }
 
     fn insert_active(&mut self, text: &str) {
@@ -3002,7 +3046,7 @@ mod tests {
                 modifiers,
                 text: "",
             };
-            ui.agent_key_input(&mut client, &key).unwrap();
+            ui.key(&mut client, key).unwrap();
         };
         press(&mut ui, 'h' as u32, crate::input::CONTROL);
         assert_eq!(ui.agent.active().composer.cursor, 4);
@@ -3015,8 +3059,15 @@ mod tests {
         press(&mut ui, keysym::RETURN, crate::input::SHIFT);
         assert_eq!(ui.agent.active().composer.input, "draft\n");
         ui.agent.active_mut().model.busy = true;
+        press(&mut ui, keysym::RETURN, 0);
+        assert!(ui.agent_hint().contains("draft not sent"));
+        assert_eq!(ui.agent.active().composer.input, "draft\n");
+        assert!(ui.agent.active().model.pending.is_empty());
+        press(&mut ui, keysym::LEFT, 0);
+        assert_eq!(ui.agent_hint(), "Ctrl+C Clear draft");
         press(&mut ui, 'c' as u32, crate::input::CONTROL);
         assert!(ui.agent.active().composer.input.is_empty());
+        assert_eq!(ui.agent_hint(), "Ctrl+C Stop generation");
         assert!(ui.agent.active().model.busy);
         assert!(ui.agent.active().model.pending.is_empty());
         press(&mut ui, 'c' as u32, crate::input::CONTROL);
@@ -3296,7 +3347,19 @@ mod tests {
         assert!(!controls.contains(&AgentAction::ChangedFile(0)));
         assert!(controls.contains(&AgentAction::EditDiff(0)));
         assert!(controls.contains(&AgentAction::EditDiff(1)));
-        ui.activate_agent(AgentAction::EditDiff(0), &client);
+        assert!(!controls.contains(&AgentAction::Tool(0)));
+        ui.agent.active_mut().toggle_tool(0);
+        let area = rect(0, 1, 48, 20);
+        draw(&mut ui, &Config::default(), area, area, None, "").unwrap();
+        assert!(ui.agent.active().line_of(0).is_none());
+        ui.focus = Focus::Controls;
+        ui.agent.keyboard = AgentAction::EditDiff(1);
+        ui.agent_tab(false);
+        let action = ui.agent_key(keysym::RETURN, false, false).unwrap();
+        assert!(action == AgentAction::EditDiff(0));
+        assert!(ui.agent.hits.iter().any(|(_, hit)| *hit == action));
+        assert!(ui.status.is_none());
+        ui.activate_agent(action, &client);
         let diff = |ui: &mut Ui| {
             let grid = ui
                 .diff

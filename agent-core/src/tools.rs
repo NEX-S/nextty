@@ -35,7 +35,7 @@ pub fn schema(name: &str) -> Value {
             vec!["path", "base", "text"],
         ),
         "run" => (
-            "Run a local command in the workspace. Set check=true only for the user's acceptance command, not for listing or editing files. Success records a check on the current revision.",
+            "Run a noninteractive argv in a separate local process at the session directory, with no terminal or stdin. Prefer this for self-contained commands. Use a workspace terminal when its shell state, live output, interaction or handoff matters. Set check=true only for the user's acceptance command.",
             json!({"argv":{"type":"array","minItems":1,"items":string},"check":{"type":"boolean"}}),
             vec!["argv"],
         ),

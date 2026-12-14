@@ -15,6 +15,7 @@ use crate::history::HistoryBudget;
 use crate::sys::{check, owned_fd};
 
 pub(crate) const INPUT_CAPACITY: usize = 256 * 1024;
+const PTY_CHUNK: usize = 8192;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Shell {
@@ -57,9 +58,9 @@ pub struct Terminal {
     pidfd: OwnedFd,
     process_metadata: Arc<ProcessMetadata>,
     wake: Arc<OwnedFd>,
-    process_results: Option<mpsc::Receiver<(ProcessMetadata, bool)>>,
+    process_results: Option<mpsc::Receiver<io::Result<(ProcessMetadata, bool)>>>,
     // Bytes read from the PTY; `read_pos..read_len` are not parsed yet.
-    read_buffer: [u8; 8192],
+    read_buffer: [u8; PTY_CHUNK],
     read_pos: usize,
     read_len: usize,
     read_open: bool,
@@ -73,6 +74,7 @@ pub struct Terminal {
 #[derive(Clone, Copy, Default)]
 pub struct Step {
     pub changed: bool,
+    pub process_changed: bool,
     pub done: bool,
 }
 
@@ -145,7 +147,7 @@ impl Terminal {
                 ..ProcessMetadata::default()
             }),
             process_results: None,
-            read_buffer: [0; 8192],
+            read_buffer: [0; PTY_CHUNK],
             read_pos: 0,
             read_len: 0,
             read_open: true,
@@ -176,7 +178,10 @@ impl Terminal {
         self.core
             .sync_deadline()
             .into_iter()
-            .chain(self.process_deadline)
+            .chain(
+                self.process_deadline
+                    .filter(|_| self.process_results.is_none()),
+            )
             .chain(self.closing)
             .chain(
                 (self.child_exited && self.read_open && self.core.history_read_ready())
@@ -190,15 +195,14 @@ impl Terminal {
     pub fn input_pending_bytes(&self) -> usize {
         self.input.len()
     }
-    pub fn process_metadata(&self) -> Arc<ProcessMetadata> {
-        Arc::clone(&self.process_metadata)
+    pub fn process_metadata(&self) -> &Arc<ProcessMetadata> {
+        &self.process_metadata
     }
     /// The directory the shell reported, else the one last sampled from its process.
-    pub fn current_directory(&self) -> Option<PathBuf> {
+    pub fn current_directory(&self) -> Option<&Path> {
         self.core
             .current_directory()
-            .map(Path::to_path_buf)
-            .or_else(|| self.process_metadata.child_cwd.clone())
+            .or(self.process_metadata.child_cwd.as_deref())
     }
     pub fn write(&mut self, data: impl AsRef<[u8]>) -> io::Result<()> {
         let data = data.as_ref();
@@ -214,6 +218,12 @@ impl Terminal {
     }
     pub fn try_write(&mut self, data: impl AsRef<[u8]>) -> io::Result<()> {
         let data = data.as_ref();
+        if !self.input_open {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "PTY input is closed",
+            ));
+        }
         if data.len() > INPUT_CAPACITY {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -226,7 +236,14 @@ impl Terminal {
                 "PTY input queue is full",
             ));
         }
-        self.write(data)
+        self.write(data)?;
+        if !self.input_open {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "PTY closed during input; delivery is uncertain",
+            ));
+        }
+        Ok(())
     }
     fn flush_input(&mut self) -> io::Result<()> {
         let Some(master) = self.master.as_ref().map(AsRawFd::as_raw_fd) else {
@@ -275,16 +292,27 @@ impl Terminal {
         }
     }
 
-    pub fn step(&mut self, pty_revents: i16, pidfd_revents: i16) -> io::Result<Step> {
+    pub fn step(
+        &mut self,
+        pty_revents: i16,
+        pidfd_revents: i16,
+        focused: bool,
+    ) -> io::Result<Step> {
         let mut step = Step::default();
-        if let Some(Ok((metadata, changed))) = self.process_results.as_ref().map(|r| r.try_recv()) {
+        if let Some(result) = self
+            .process_results
+            .as_ref()
+            .and_then(crate::worker::result)
+        {
+            let (metadata, changed) = result?;
             self.process_results = None;
-            step.changed |= changed;
+            step.process_changed = changed;
             self.process_metadata = Arc::new(metadata);
             let sampled = Instant::now();
             self.process_sampled = Some(sampled);
-            self.process_deadline = (self.process_metadata.has_children == Some(true))
-                .then(|| sampled + Duration::from_secs(1));
+            self.process_deadline = (self.process_metadata.has_children == Some(true)
+                || self.process_deadline.is_some())
+            .then(|| sampled + Duration::from_secs(1));
         }
         if pty_revents & libc::POLLOUT != 0 {
             self.flush_input()?;
@@ -297,7 +325,7 @@ impl Terminal {
             && (self.child_exited
                 || pty_revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0)
         {
-            self.read_pty()?;
+            self.read_pty(focused)?;
         }
         if self.read_pos < self.read_len {
             let (taken, parsed) = self.parser.advance(
@@ -337,21 +365,28 @@ impl Terminal {
             }
             return Ok(step);
         }
-        if self
-            .process_deadline
-            .is_some_and(|deadline| deadline <= now)
+        if self.process_results.is_none()
+            && self
+                .process_deadline
+                .is_some_and(|deadline| deadline <= now)
         {
-            self.start_process_sample()?;
+            self.start_process_sample();
         }
         Ok(step)
     }
 
-    fn read_pty(&mut self) -> io::Result<()> {
+    fn read_pty(&mut self, focused: bool) -> io::Result<()> {
+        // Bound background parsing before the reactor can service the next key.
+        let buffer = if focused {
+            &mut self.read_buffer[..]
+        } else {
+            &mut self.read_buffer[..2048]
+        };
         let count = unsafe {
             libc::read(
                 self.master.as_ref().unwrap().as_raw_fd(),
-                self.read_buffer.as_mut_ptr().cast(),
-                self.read_buffer.len(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
             )
         };
         if count > 0 {
@@ -375,6 +410,7 @@ impl Terminal {
     }
 
     fn finish(&mut self) -> io::Result<()> {
+        self.close_input();
         self.master = None;
         let status = self.child.wait()?;
         self.core.events.push(Event::Exit(status));
@@ -392,23 +428,17 @@ impl Terminal {
         }
     }
 
-    fn start_process_sample(&mut self) -> io::Result<()> {
+    fn start_process_sample(&mut self) {
         self.process_deadline = None;
-        let (None, Some(master)) = (&self.process_results, &self.master) else {
-            return Ok(());
-        };
         // The ioctl cannot block; reading another process's /proc files can.
+        let master = self.master.as_ref().unwrap();
         let pgid = check(unsafe { libc::tcgetpgrp(master.as_raw_fd()) }).map(|pgid| pgid as u32);
         let current = self.process_metadata.clone();
-        let wake = self.wake.clone();
         let (sender, receiver) = mpsc::channel();
-        crate::sys::task(move || {
-            if sender.send(sample_process(pgid, &current)).is_ok() {
-                crate::sys::notify(wake.as_raw_fd());
-            }
-        })?;
+        crate::worker::background(self.wake.clone(), sender, move || {
+            Ok(sample_process(pgid, &current))
+        });
         self.process_results = Some(receiver);
-        Ok(())
     }
 }
 
@@ -566,7 +596,7 @@ pub(crate) mod tests {
     pub(crate) fn drive(terminal: &mut Terminal) {
         let mut fds = terminal.pollfds();
         crate::sys::poll(&mut fds, 0).unwrap();
-        terminal.step(fds[0].revents, fds[1].revents).unwrap();
+        terminal.step(fds[0].revents, fds[1].revents, true).unwrap();
     }
 
     pub(crate) fn next_event(terminal: &mut Terminal, timeout: Duration) -> Option<Event> {
@@ -595,8 +625,8 @@ pub(crate) mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let metadata = terminal.process_metadata();
-            if predicate(&metadata) {
-                return metadata;
+            if predicate(metadata) {
+                return metadata.clone();
             }
             assert!(
                 Instant::now() < deadline,
@@ -760,12 +790,9 @@ pub(crate) mod tests {
         terminal.write(b"\x03".as_slice()).unwrap();
         wait_metadata(&mut terminal, &|m| m.foreground_pgid == Some(m.child_pid));
         assert!(terminal.process_deadline.is_none());
-        let idle = terminal.process_metadata();
+        let idle = terminal.process_metadata().sampled_at_ms;
         drive(&mut terminal);
-        assert_eq!(
-            idle.sampled_at_ms,
-            terminal.process_metadata().sampled_at_ms
-        );
+        assert_eq!(idle, terminal.process_metadata().sampled_at_ms);
         terminal.write(b"exec /bin/sh -i -s\n".as_slice()).unwrap();
         let reexecuted = wait_metadata(&mut terminal, &|metadata| {
             metadata
@@ -848,6 +875,18 @@ pub(crate) mod tests {
         }
         assert!(exit_status(&mut terminal).success());
         assert!(content(&terminal).contains("COUNT:262144"));
+    }
+
+    #[test]
+    fn closed_pty_rejects_submissions_but_can_discard_device_replies() {
+        let mut terminal = session("printf '\\033[6n'; exit 7");
+        assert_eq!(exit_status(&mut terminal).code(), Some(7));
+        assert_eq!(
+            terminal.try_write(b"input").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        terminal.write(b"reply").unwrap();
+        assert_eq!(terminal.input_pending_bytes(), 0);
     }
 
     #[test]

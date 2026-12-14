@@ -10,6 +10,7 @@ use tokio::sync::Mutex;
 
 const BUDGET: u64 = 262144;
 const OUTPUT: u64 = 4096;
+const MODEL_IDLE: Duration = Duration::from_secs(180);
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Call {
     pub id: String,
@@ -236,8 +237,7 @@ struct Responses<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning: Option<Value>,
     store: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    stream: Option<bool>,
+    stream: bool,
     tools: &'a [Value],
 }
 
@@ -296,7 +296,9 @@ impl Model {
         ensure!(!key.is_empty(), "llmux API key is empty");
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(180))
+            .connect_timeout(Duration::from_secs(30))
+            .tcp_user_timeout(MODEL_IDLE)
+            .read_timeout(MODEL_IDLE)
             .build()?;
         Ok(Self {
             settings,
@@ -316,10 +318,11 @@ impl Model {
         instructions: &str,
         input: &[Value],
         tools: &[Value],
-        mut delta: Option<impl FnMut(&str) + Send>,
+        mut publish: impl FnMut(&str) + Send,
     ) -> Result<Reply> {
         let effort = self.settings.effort.as_deref().filter(|s| *s != "swarm");
-        let (bytes, request) = if self.messages() {
+        let messages = self.messages();
+        let (bytes, request) = if messages {
             (
                 crate::messages::body(
                     &self.settings.model,
@@ -328,7 +331,6 @@ impl Model {
                     input,
                     tools,
                     OUTPUT,
-                    delta.is_some(),
                 )?,
                 self.client
                     .post(self.url.clone())
@@ -347,7 +349,7 @@ impl Model {
                         .filter(|level| *level != "auto")
                         .map(|level| json!({"effort":level})),
                     store: false,
-                    stream: delta.is_some().then_some(true),
+                    stream: true,
                     tools,
                 })?,
                 self.client.post(self.url.clone()).bearer_auth(&self.key),
@@ -369,22 +371,42 @@ impl Model {
                 .record(task, "Reserve", None, json!(reserved))
                 .await?
         };
-        let response = request.send().await.map_err(reqwest::Error::without_url)?;
+        let response = request.send().await.map_err(|e| {
+            let phase = if e.is_connect() {
+                "could not connect to the model gateway"
+            } else {
+                "did not receive model response headers"
+            };
+            anyhow::Error::new(e.without_url())
+                .context(format!("Model {}: {phase}. Continue in the same session; no tools dispatched from this response", self.settings.model))
+        })?;
         let status = response.status();
-        let mut publish = |s: &str| {
-            if let Some(publish) = &mut delta {
-                publish(s);
-            }
-        };
         let data = if !status.is_success() {
-            let text = response.text().await.map_err(reqwest::Error::without_url)?;
-            Ok(serde_json::from_str(&text).unwrap_or_else(|_| json!({"message":text})))
+            response
+                .text()
+                .await
+                .map_err(|e| anyhow::Error::new(e.without_url()))
+                .map(|text| serde_json::from_str(&text).unwrap_or_else(|_| json!({"message":text})))
         } else {
-            response_json(response, self.messages(), &mut publish).await
+            response_json(response, messages, &mut publish).await
         }
-        .map_err(|e| anyhow::anyhow!("{}", format!("{e:#}").replace(&self.key, "[redacted]")))?;
+        .map_err(|e| {
+            let detail = if e
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(|e| e.is_timeout())
+            {
+                format!("timed out reading model data: {e:#}")
+            } else {
+                format!("{e:#}")
+            };
+            anyhow::anyhow!(
+                "Model {}, HTTP {status}: {}. No tools dispatched from this response.",
+                self.settings.model,
+                detail.replace(&self.key, "[redacted]")
+            )
+        })?;
         let mut usage = data["usage"].clone();
-        if self.messages()
+        if messages
             && let (Some(input), Some(output)) = (
                 usage["input_tokens"].as_u64(),
                 usage["output_tokens"].as_u64(),
@@ -397,7 +419,7 @@ impl Model {
                     + usage["cache_creation_input_tokens"].as_u64().unwrap_or(0)
             );
         }
-        self.store.record(task,"Usage",Some(&seq.to_string()),json!({"reserved":reserved,"requested_model":self.settings.model,"model":data["model"],"usage":usage,"status":if self.messages(){&data["stop_reason"]}else{&data["status"]},"http":status.as_u16()})).await?;
+        self.store.record(task,"Usage",Some(&seq.to_string()),json!({"reserved":reserved,"requested_model":self.settings.model,"model":data["model"],"usage":usage,"status":if messages{&data["stop_reason"]}else{&data["status"]},"http":status.as_u16()})).await?;
         if let Some(total) = usage["total_tokens"].as_u64() {
             let mut used = self.used.lock().await;
             *used = *used - reserved + total;
@@ -416,7 +438,7 @@ impl Model {
                 message.replace(&self.key, "[redacted]")
             );
         }
-        if self.messages() {
+        if messages {
             crate::messages::reply(data)
         } else {
             Reply::parse(data)

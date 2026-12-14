@@ -55,7 +55,6 @@ pub(super) fn body(
     input: &[Value],
     tools: &[Value],
     max: u64,
-    stream: bool,
 ) -> Result<Vec<u8>> {
     let (thinking, output_config) = match effort {
         Some("auto") => (Some(json!({"type":"adaptive"})), None),
@@ -70,7 +69,7 @@ pub(super) fn body(
         messages: vec![],
         model,
         output_config,
-        stream,
+        stream: true,
         system: instructions,
         thinking,
         tools: tools.iter().map(|t| json!({
@@ -326,15 +325,8 @@ mod tests {
             json!({"type":"function_call_output","call_id":"b","output":"second"}),
             json!({"role":"user","content":"Continue."}),
         ]);
-        let next: Value = serde_json::from_slice(&body(
-            "model",
-            Some("auto"),
-            "test",
-            &input,
-            &[],
-            4096,
-            true,
-        )?)?;
+        let next: Value =
+            serde_json::from_slice(&body("model", Some("auto"), "test", &input, &[], 4096)?)?;
         assert_eq!(next["messages"][0]["content"], content);
         assert_eq!(
             next["messages"][1]["content"],
