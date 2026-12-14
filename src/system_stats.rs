@@ -319,16 +319,25 @@ impl SystemStats {
             .collect()
     }
 
-    pub fn network_trends(&self, seconds: u32, network: &Network) -> Vec<ResourceTrend> {
+    pub fn network_trends(&self, seconds: u32, network: Option<&Network>) -> Vec<ResourceTrend> {
+        fn total(mut values: impl Iterator<Item = Option<f32>>) -> Option<f32> {
+            let first = values.next()??;
+            values.try_fold(first, |sum, value| Some(sum + value?))
+        }
         ["RX", "TX"]
             .into_iter()
             .enumerate()
             .map(|(index, name)| ResourceTrend {
                 name,
-                value: network.rates[index],
-                points: self.points(seconds, |point| {
-                    let (_, rates) = point.networks.iter().find(|(n, _)| *n == network.name)?;
-                    rates[index]
+                value: match network {
+                    Some(network) => network.rates[index],
+                    None => total(self.sample.networks.iter().map(|n| n.rates[index])),
+                },
+                points: self.points(seconds, |point| match network {
+                    Some(network) => {
+                        point.networks.iter().find(|(n, _)| *n == network.name)?.1[index]
+                    }
+                    None => total(point.networks.iter().map(|(_, rates)| rates[index])),
                 }),
                 unit: "MiB/s",
             })
@@ -779,7 +788,10 @@ mod tests {
             errors: [0; 2],
             dropped: [0; 2],
         };
-        let network = stats.network_trends(60, &network);
+        let network = stats.network_trends(60, Some(&network));
         assert_eq!(values(&network[0]), [Some(30.), None, Some(10.)]);
+        let all = stats.network_trends(60, None);
+        assert_eq!(values(&all[0]), [Some(1030.), None, Some(1010.)]);
+        assert_eq!(values(&all[1]), [None; 3]);
     }
 }

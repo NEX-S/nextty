@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>nextty · TUI 实拍对照</title>
+  <style>
+    :root { color-scheme: light dark }
+    body { margin: 0; padding: 24px; background: light-dark(#f7f8f6, #181a18); color: light-dark(#222623, #e7eae5); font: 15px/1.5 system-ui, sans-serif }
+    @media (max-width: 620px) { body { padding: 12px } }
+  </style>
+</head>
+<body>
+<main id="nextty-comparison" lang="zh-CN">
+  <style>
+    #nextty-comparison { max-width: 1520px; margin-inline: auto; --rule: color-mix(in srgb, currentColor 24%, transparent); --muted: color-mix(in srgb, currentColor 72%, transparent); font-family: system-ui, sans-serif }
+    #nextty-comparison * { box-sizing: border-box }
+    #nextty-comparison header, #nextty-comparison .heading, #nextty-comparison figcaption { display: flex; align-items: baseline; justify-content: space-between; gap: 8px 16px; flex-wrap: wrap }
+    #nextty-comparison header { align-items: center; border-bottom: 1px solid var(--rule); padding-bottom: 12px }
+    #nextty-comparison h1, #nextty-comparison h2 { margin: 0; font-size: 1.08rem; font-weight: 600 }
+    #nextty-comparison h1 b { font: 600 1.25rem ui-monospace, monospace; margin-right: .6em }
+    #nextty-comparison fieldset { display: flex; border: 1px solid var(--rule); padding: 2px; margin: 0; gap: 2px }
+    #nextty-comparison legend { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden }
+    #nextty-comparison label { position: relative; display: block }
+    #nextty-comparison input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer }
+    #nextty-comparison label span { display: block; padding: 5px 12px; font: 500 .9rem/1.5 ui-monospace, monospace; white-space: nowrap }
+    #nextty-comparison input:checked + span { background: light-dark(#263027, #cbdcc6); color: light-dark(#f7f8f6, #1c241d) }
+    #nextty-comparison input:focus-visible + span { outline: 2px solid currentColor; outline-offset: -3px }
+    #nextty-comparison section { margin-top: 18px }
+    #nextty-comparison .heading { margin-bottom: 6px }
+    #nextty-comparison .pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 20px }
+    #nextty-comparison .single { max-width: calc((100% - 20px) / 2) }
+    #nextty-comparison figure { min-width: 0; margin: 0 }
+    #nextty-comparison small, #nextty-comparison .heading span { color: var(--muted); font-size: .84rem }
+    #nextty-comparison figcaption { padding: 4px 0; font-size: .9rem }
+    #nextty-comparison figure img { display: block; width: 100%; height: auto; background: #202020 }
+    #nextty-comparison details { margin-top: 12px }
+    #nextty-comparison summary { width: fit-content; cursor: pointer; font-size: .9rem }
+    @media (max-width: 960px) {
+      #nextty-comparison .pair { grid-template-columns: 1fr }
+      #nextty-comparison .single { max-width: none }
+    }
+    @media (pointer: coarse) { #nextty-comparison label span { padding-block: 12px } }
+  </style>
+  <header>
+    <h1><b>nextty</b>TUI 实拍对照</h1>
+    <fieldset>
+      <legend>终端尺寸</legend>
+      <label><input type="radio" name="nx-size" value="80" checked><span>80 × 24</span></label>
+      <label><input type="radio" name="nx-size" value="50"><span>50 × 18</span></label>
+    </fieldset>
+  </header>
+  <section aria-labelledby="nx-monitor">
+    <div class="heading"><h2 id="nx-monitor">Monitor · 本机 CPU</h2><span>压缩构建产物时采样 · 底部面板局部</span></div>
+    <div class="pair">
+      <div>
+        <figure>
+          <figcaption>紧凑 · 实拍<small>默认 6 行</small></figcaption>
+          <img src="assets/tui-comparison/monitor-compact-80.webp" data-narrow="assets/tui-comparison/monitor-compact-50.webp" alt="紧凑 CPU 面板：左侧竖线标出 CPU 页，常用读数在趋势图左侧，未显示逐核明细。">
+        </figure>
+        <details>
+          <summary>对照：改前的紧凑面板</summary>
+          <figure>
+            <figcaption>改前 · 上轮实拍<small data-wide="第 6 行已露出逐核读数" data-narrow="第 6 行是系统负载">第 6 行已露出逐核读数</small></figcaption>
+            <img src="assets/tui-comparison/monitor-before-80.webp" data-narrow="assets/tui-comparison/monitor-before-50.webp" alt="旧 CPU 面板：标题和读数分为两行，趋势下方紧接其他系统指标。">
+          </figure>
+        </details>
+      </div>
+      <figure>
+        <figcaption>上拉展开 · 实拍<small data-wide="16 核 · 4 列 × 4 行" data-narrow="16 核 · 2 列 × 8 行">16 核 · 4 列 × 4 行</small></figcaption>
+        <img src="assets/tui-comparison/monitor-expanded-80.webp" data-narrow="assets/tui-comparison/monitor-expanded-50.webp" alt="拖高同一面板后，摘要下方显示各 CPU 核心的使用率和横向进度条。">
+      </figure>
+    </div>
+  </section>
+  <section class="single" aria-labelledby="nx-close">
+    <div class="heading"><h2 id="nx-close">关闭确认 · 保留原样</h2><span>有未保存编辑时离开工作区</span></div>
+    <figure>
+      <figcaption>保留的确认框 · 上轮实拍<small data-wide="67 列 × 6 行" data-narrow="38 列 × 10 行">67 列 × 6 行</small></figcaption>
+      <img src="assets/tui-comparison/close-before-80.webp" data-narrow="assets/tui-comparison/close-before-50.webp" alt="保留的确认框：标题 Unsaved changes，提供继续编辑、保存、丢弃三个选项。">
+    </figure>
+  </section>
+  <script>
+    (() => {
+      const root = document.getElementById('nextty-comparison');
+      const sizes = [...root.querySelectorAll('input[name="nx-size"]')];
+      const images = [...root.querySelectorAll('img')];
+      for (const image of images) image.dataset.wide = image.getAttribute('src');
+      function show(width) {
+        const key = width === '50' ? 'narrow' : 'wide';
+        for (const size of sizes) size.checked = size.value === width;
+        for (const image of images) image.src = image.dataset[key];
+        for (const note of root.querySelectorAll('small[data-wide]')) note.textContent = note.dataset[key];
+      }
+      root.querySelector('fieldset').addEventListener('change', event => show(event.target.value));
+      show(matchMedia('(max-width: 600px)').matches ? '50' : '80');
+    })();
+  </script>
+</main>
+</body>
+</html>

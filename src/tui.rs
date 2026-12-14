@@ -466,13 +466,14 @@ impl Frontend {
             let height = last.saturating_sub(top + 1);
             let view = self.ui.resources.view(columns, height, pointer);
             for plot in view.plots {
+                let visible = body.start + i32::from(plot.clip_top)..body.end;
                 let (width, height) = (usize::from(plot.width), usize::from(plot.height));
                 for series in &plot.series {
                     let color = crate::monitor::series_color(series.name);
                     let graph = braille_trend(&series.points, width, height, seconds, plot.maximum);
                     for (index, &bits) in graph.iter().enumerate().filter(|(_, bits)| **bits != 0) {
                         let y = body.start + plot.y + (index / width) as i32;
-                        if !body.contains(&y) {
+                        if !visible.contains(&y) {
                             continue;
                         }
                         let (x, y) = (plot.x + (index % width) as u16, y as u16);
@@ -891,13 +892,12 @@ impl Frontend {
                 frame.text(0, 0, columns, &label, foreground, crate::panel::CHROME);
                 cursor = Some((caret as u16 + 1, 0));
             }
-            let name = &self.client.snapshot().unwrap().name;
             let (columns, rows) = (self.size.num_cols, self.size.num_lines);
             let pointer = self.pointer;
-            if let Some(grid) = self
-                .ui
-                .close_dialog(columns, rows, name, pointer, &self.config)
-            {
+            if let Some(mut grid) = self.ui.close_dialog(columns, rows, pointer, &self.config) {
+                if grid.rect.rows >= 5 {
+                    grid.border(crate::panel::mix_color(foreground, background, 64));
+                }
                 frame.blit(&grid);
                 cursor = None;
             }

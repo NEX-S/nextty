@@ -1,6 +1,6 @@
 use crate::agent::panel::AgentPanel;
 use crate::config::{Config, TabStyle};
-use crate::core::{Mode, Point, Scroll, SelectionType, Side};
+use crate::core::{Flags, Mode, Point, Scroll, SelectionType, Side};
 use crate::files::{FileFocus, FileNav};
 use crate::input::{
     ALT, Key, KeyResult, LEFT, MIDDLE, PasteTarget, PointerKind, RIGHT, keysym, mouse_bytes,
@@ -8,10 +8,10 @@ use crate::input::{
 };
 use crate::monitor::{Monitor, View};
 use crate::panel::{
-    ACCENT, DANGER, FAILED, Grid, INK, MIX_MUTED, MIX_POPUP, MIX_SOFT, MUTED, WARNING, mix_color,
-    rect,
+    ACCENT, DANGER, FAILED, Grid, INK, MIX_MUTED, MIX_POPUP, MIX_SOFT, MUTED, WARNING, diff_colors,
+    mix_color, rect,
 };
-use crate::width::{fit_label, scalar_width, text_width};
+use crate::width::{fit_label, fit_middle, scalar_width, text_width};
 use crate::workspace::{
     Action, Axis, Client, Direction, PaneId, Rect, Response, Snapshot, SplitDrag, TabActivity,
     TabId, TabView,
@@ -366,44 +366,30 @@ pub(crate) struct ClosePrompt {
 #[derive(Clone, Copy)]
 enum CloseKind {
     Drafts,
-    #[cfg_attr(not(feature = "gui"), expect(dead_code))]
-    Window,
     Tab(TabId),
 }
 
 impl ClosePrompt {
     fn labels(self) -> &'static [&'static str] {
         match self.kind {
-            CloseKind::Drafts => &[" Keep editing ", " Save and close ", " Discard and close "],
-            CloseKind::Window => &[" Close window only ", " End session "],
-            CloseKind::Tab(_) => &[" Cancel ", " Close tab "],
+            CloseKind::Drafts => &["Keep editing", "Save and close", "Discard and close"],
+            CloseKind::Tab(_) => &["Cancel", "Close tab"],
         }
     }
 
-    fn button_width(self) -> u16 {
-        self.labels()
-            .iter()
-            .map(|label| text_width(label) as u16 + 1)
-            .sum::<u16>()
-            + 3
-    }
-
     fn buttons(self, area: Rect) -> impl Iterator<Item = (Rect, &'static str)> {
-        let mut x = area.x + 2;
-        let stacked = area.cols < self.button_width();
         let labels = self.labels();
+        let count = labels.len() as u16;
         labels.iter().enumerate().map(move |(i, &label)| {
-            let width = text_width(label) as u16;
-            let from_bottom = if stacked {
-                (labels.len() - i) as u16
+            let i = i as u16;
+            let button = if area.rows > 1 {
+                let step = area.rows.div_ceil(count);
+                rect(area.x, area.y + i * step, area.cols, 1)
             } else {
-                1
+                let x = (area.cols + 2) * i / count;
+                let end = (area.cols + 2) * (i + 1) / count;
+                rect(area.x + x, area.y, (end - x).saturating_sub(2), 1)
             };
-            let y = area.y + area.rows.saturating_sub(from_bottom);
-            let button = rect(x, y, width.min((area.x + area.cols).saturating_sub(x)), 1);
-            if !stacked {
-                x += width + 1;
-            }
             (button, label)
         })
     }
@@ -428,7 +414,7 @@ pub(crate) struct Ui {
     file_rects: (Rect, Rect),
     file_press: Option<(PathBuf, u16, u16)>,
     pub(crate) file_over_agent: bool,
-    close_rect: Rect,
+    close_buttons: Rect,
 }
 
 impl Ui {
@@ -475,7 +461,7 @@ impl Ui {
             file_rects: Default::default(),
             file_press: None,
             file_over_agent: false,
-            close_rect: Rect::default(),
+            close_buttons: Rect::default(),
         })
     }
 
@@ -502,7 +488,7 @@ impl Ui {
         } = pointer;
         if let Some(prompt) = self.close_prompt {
             let hit = prompt
-                .buttons(self.close_rect)
+                .buttons(self.close_buttons)
                 .position(|(button, _)| button.contains(column, row));
             if kind == PointerKind::Press(LEFT)
                 && let Some(index) = hit
@@ -902,16 +888,25 @@ impl Ui {
 
         if let Some(prompt) = &mut self.close_prompt {
             let count = prompt.labels().len();
+            let (previous, next) = if self.close_buttons.rows > 1 {
+                (keysym::UP, keysym::DOWN)
+            } else {
+                (keysym::LEFT, keysym::RIGHT)
+            };
             match key.symbol {
                 keysym::ESCAPE if matches!(prompt.kind, CloseKind::Drafts) => {
                     return self.choose_close(client, 0);
                 }
                 keysym::ESCAPE => self.close_prompt = None,
-                keysym::LEFT | keysym::LEFT_TAB => {
+                key if key == previous
+                    || key == keysym::LEFT_TAB
+                    || key == keysym::TAB && shift =>
+                {
                     prompt.selected = (prompt.selected + count - 1) % count
                 }
-                keysym::TAB if shift => prompt.selected = (prompt.selected + count - 1) % count,
-                keysym::RIGHT | keysym::TAB => prompt.selected = (prompt.selected + 1) % count,
+                key if key == next || key == keysym::TAB => {
+                    prompt.selected = (prompt.selected + 1) % count
+                }
                 keysym::RETURN | keysym::KP_ENTER => {
                     let index = prompt.selected;
                     return self.choose_close(client, index);
@@ -1091,7 +1086,7 @@ impl Ui {
     fn choose_close(&mut self, client: &mut Client, index: usize) -> io::Result<KeyResult> {
         let prompt = self.close_prompt.take().unwrap();
         match (prompt.kind, index) {
-            (CloseKind::Drafts, 2) | (CloseKind::Window, 0) => return Ok(KeyResult::Quit),
+            (CloseKind::Drafts, 2) => return Ok(KeyResult::Quit),
             (CloseKind::Drafts, _) => {
                 let files = self.files.as_mut().unwrap();
                 let mut notice = None;
@@ -1117,7 +1112,6 @@ impl Ui {
                 }
             }
             (CloseKind::Tab(tab), 1) => self.act(client, Action::CloseTab(tab))?,
-            (CloseKind::Window, 1) => client.send(Action::Terminate)?,
             _ => (),
         }
         Ok(KeyResult::Handled)
@@ -1132,16 +1126,6 @@ impl Ui {
             selected: 0,
         });
         false
-    }
-
-    #[cfg(feature = "gui")]
-    pub fn request_window_close(&mut self) {
-        if self.request_detach() {
-            self.close_prompt = Some(ClosePrompt {
-                kind: CloseKind::Window,
-                selected: 0,
-            });
-        }
     }
 
     /// Sends a navigation action after dismissing what it would leave stale.
@@ -1571,7 +1555,9 @@ impl Ui {
             view.text(1, 0, 2, "RO", WARNING);
         }
         let width = end.saturating_sub(x + 1);
-        if width > 0 {
+        if width > 0 && self.modal() {
+            view.text(x, 0, width, "Confirm", ACCENT);
+        } else if width > 0 {
             let label = self.footer_label(client);
             view.text(x, 0, width, crate::width::fit_middle(&label, width), MUTED);
         }
@@ -1645,12 +1631,11 @@ impl Ui {
         &mut self,
         columns: u16,
         rows: u16,
-        name: &str,
         pointer: Option<(u16, u16)>,
         config: &Config,
     ) -> Option<Grid> {
         let prompt = self.close_prompt?;
-        let title = match prompt.kind {
+        let (title, detail) = match prompt.kind {
             CloseKind::Drafts => {
                 let files = self.files.as_ref().unwrap();
                 let paths = files.unsaved_paths();
@@ -1662,52 +1647,68 @@ impl Ui {
                         .to_string(),
                     many => format!("{} files", many.len()),
                 };
-                format!("Unsaved changes · {which}")
+                ("Unsaved changes", which)
             }
-            CloseKind::Tab(_) => "Close this tab and end its processes?".into(),
-            CloseKind::Window => format!("Close window · {name}"),
+            CloseKind::Tab(_) => ("Close tab?", "Processes will stop.".into()),
         };
-        let buttons = prompt.button_width();
-        let cols = columns
-            .saturating_sub(4)
-            .min(64)
-            .min(buttons.max((text_width(&title) + 4).min(64) as u16));
-        let height = rows.saturating_sub(2).min(if cols < buttons {
-            2 + prompt.labels().len() as u16
+
+        let labels = prompt.labels();
+        let count = labels.len() as u16;
+        let longest = labels.iter().map(|label| text_width(label)).max().unwrap() as u16;
+        // A space on each side of a label and two columns between buttons.
+        let row_width = (longest + 4) * count - 2;
+        let available = columns.saturating_sub(4);
+        let (width, lines) = if available >= row_width + 6 || rows < count {
+            (available.min(row_width.max(40)), 1)
         } else {
-            3
-        });
-        let rect = rect((columns - cols) / 2, (rows - height) / 2, cols, height);
-        self.close_rect = rect;
-        let background = mix_color(config.foreground, config.background, MIX_POPUP);
-        let muted = mix_color(config.foreground, config.background, MIX_MUTED);
-        let mut grid = Grid::new(rect, config.foreground, background);
-        let width = cols.saturating_sub(4);
-        grid.text(
-            rect.x + 2,
-            rect.y,
-            width,
-            &crate::width::fit_middle(&title, width),
-            config.foreground,
-            background,
-        );
-        for (index, (button, label)) in prompt.buttons(rect).enumerate() {
-            if button.cols == 0 {
-                continue;
-            }
-            let lit = prompt.selected == index
-                || pointer.is_some_and(|(column, row)| button.contains(column, row));
-            let color = match (index + 1 == prompt.labels().len(), lit) {
-                (true, true) => DANGER,
-                (false, true) => ACCENT,
-                _ => muted,
-            };
-            let fill = if lit {
-                mix_color(config.foreground, config.background, MIX_SOFT)
+            let spaced = 2 * count - 1;
+            let lines = if rows >= spaced + 5 { spaced } else { count };
+            (available.min(32), lines)
+        };
+        let cols = (width + 6).min(columns);
+        let height = rows.min(lines + 5);
+        let area = rect((columns - cols) / 2, (rows - height) / 2, cols, height);
+        let x = area.x + (cols - width) / 2;
+        let y = area.y + height.saturating_sub(lines + 1);
+        self.close_buttons = rect(x, y, width, lines);
+
+        let foreground = config.foreground;
+        let background = mix_color(foreground, config.background, MIX_POPUP);
+        let muted = mix_color(foreground, background, MIX_MUTED);
+        let (accent, danger) = diff_colors(foreground);
+        let mut grid = Grid::new(area, foreground, background);
+        if area.y + 1 < y {
+            grid.flags = Flags::BOLD;
+            grid.text(x, area.y + 1, width, title, foreground, background);
+            grid.flags = Flags::default();
+        }
+        if area.y + 2 < y {
+            grid.text(
+                x,
+                area.y + 2,
+                width,
+                &fit_middle(&detail, width),
+                muted,
+                background,
+            );
+        }
+        for (index, (button, label)) in prompt.buttons(self.close_buttons).enumerate() {
+            let destructive = index + 1 == labels.len();
+            let hover = pointer.is_some_and(|(x, y)| button.contains(x, y));
+            let (color, fill) = if prompt.selected == index {
+                (config.background, if destructive { danger } else { accent })
             } else {
-                background
+                let weight = if hover { 52 } else { MIX_SOFT };
+                let color = if destructive { danger } else { foreground };
+                (color, mix_color(foreground, background, weight))
             };
-            grid.text(button.x, button.y, button.cols, label, color, fill);
+            let label = if button.cols < longest {
+                label.split(' ').next().unwrap()
+            } else {
+                label
+            };
+            let label = format!("{label:^width$}", width = button.cols as usize);
+            grid.text(button.x, button.y, button.cols, &label, color, fill);
         }
         Some(grid)
     }

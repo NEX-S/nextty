@@ -1,5 +1,53 @@
 # nextty TUI: input focus and narrow layouts
 
+## Current design review · 2026-12-14
+
+**Selected after the review:** keep the working tree's existing close dialog, not the proposal below. The installed build and the worktree showed different dialogs for the same unsaved file. For Monitor, the implemented layout uses a vertical active marker, current readings on the left and trends on the right. Dragging above six rows reveals details, including per-core bars. See the [actual compact and expanded views](../../docs/tui-comparison.html).
+
+The observations here are from the working tree's ANSI frontend in a private tmux session; the Agent example is the offline replay. The sketches are proposals, not screenshots.
+
+### 1. Close: name what will happen
+
+With a dirty `limits.rs`, `Alt+q` showed a 67×6 dialog at 80×24. Three equal-width fills competed with the title. At 50×18 the same dialog used 38×10 cells, with an empty row between each choice. In both sizes the footer still showed CPU, RAM, disk and swap behind the modal. A second session running `sleep` gave a **different** dialog: “Close tab? / Processes will stop.” It did not identify the tab.
+
+Size the dialog to its content. Use a square outline, one left edge for reading, and a literal focus marker. Only the focused action needs a filled background. Keep the file name (or count for several) next to the consequence:
+
+```text
+  Detach from workspace?
+  limits.rs has unsaved edits. Processes keep running.
+
+  > Keep editing    Save & detach    Discard & detach
+```
+
+On a narrow display, wrap the consequence and stack the actions without interleaved blank rows. Keep the existing safe initial selection, Esc and axis-aware arrows. For closing a running or unknown tab, use its actual identity, e.g. “Close tab 2: build?” / “Processes in this tab will stop.” / `> Cancel    Close tab`. Don't offer to terminate the workspace in the detach dialog or add a prompt to clean detach. [Yazi's confirm prompts](https://github.com/sxyazi/yazi/blob/7edd4cc24198dca17c6aae3562c106909e32943a/yazi-config/preset/yazi-default.toml#L223-L247) name the affected objects and distinguish trash from permanent deletion; the [GNOME dialog guidelines](https://developer.gnome.org/hig/patterns/feedback/dialogs.html) explain safe defaults and Esc.
+
+### 2. Monitor: put the reading before the scale
+
+At 80×24 the CPU page put “CPU utilization” and the **100% axis label** on row one, the actual **4.3%** on row two and five time ticks on row three. Load, I/O wait, pressure, thread counts and the first per-core row then filled the rest. At 120×36 more cores fitted, but the reading still came second. The panel already has six rows and a left selector; it does not need new tabs, cards or height.
+
+Keep the selector stationary. Give each metric page a predictable reading position and one compact trend. Put the range selector beside the trend, once. Reserve a few fixed positions for facts; keep per-core and per-device details in the existing scroll area. Keep Processes a sortable, filterable table, not a graph. Example compact CPU view; sampled values, illustrative trend:
+
+```text
+> CPU       Local CPU       4.3%                 [60s]  5m  15m  1h
+  MEM       ▁▂▂▃▂▂▁▁▂▃▂▂▁▁▂▂
+  SWAP      -60s         now
+  DISK      Cores             16
+  NETWORK   Load 1m         2.43
+  PROCESS   I/O wait          0%                         ↓ Details
+```
+
+If width runs out, shorten the range control to its active value, keeping the other ranges keyboard-accessible. Do not fill missing samples with zero; leave gaps and label the waiting state. This borrows the priority of [bottom's basic mode](https://github.com/ClementTsang/bottom/blob/8ebc8521b03a554d04a7360548320f9e71f40d07/docs/content/usage/basic-mode.md), not its fullscreen layout.
+
+### 3. Three smaller changes
+
+- **Tabs:** use the existing flat style instead of angled caps. Idle, unknown and success currently share the same green dot. Reserve a single cell: blank for idle, `?` unknown, `…` running, `✓` finished and `!` failed. The underline marks the active tab, not the outcome. [Helix](https://github.com/helix-editor/helix/blob/ffcec2edeb996a0169ca50e5d3e707cf1a1fb4b4/helix-term/src/ui/statusline.rs#L164-L211) reserves space for changing state so adjacent text stays still.
+- **Footer:** when a modal owns the keyboard, keep host/access if relevant and replace the four resource icons with the one useful hint, e.g. `Esc Back`. In the ordinary workspace prefer readable CPU/MEM labels to unlabeled icon percentages when space allows; drop optional readings first. [Lazygit](https://github.com/jesseduffield/lazygit/blob/dcafa66bef5e35e21c92a984364e50b859038f3d/pkg/gui/options_map.go#L36-L82) derives the bottom actions from the current context.
+- **Agent prose:** at 80×24 the replay wrapped “through” as `thro` / `ugh` and “passed.” as `passe` / `d.`. Prefer word boundaries in natural-language replies, falling back to display-cell wrapping for long tokens and CJK. Do not reflow PTY output, code blocks or diffs.
+
+**Acceptance checks for a redesign:** At 50×18, navigate the whole unsaved dialog without color or a mouse; bare Enter keeps the draft, and the destructive choice is spelled out. At 80×24, read the metric, value and time window from the first monitor row, then reach the last core without increasing panel height. At 120×36, switching pages or going from 9% to 10% should not move the selector or unit columns. These are proposed checks, not claims of implemented behavior.
+
+## December 4 baseline
+
 **Show where the next keystroke goes, then give columns back to the active task.** The existing dark gray background, monospace text, straight dividers and terminal programs' own ANSI colors already suit the interface. The main issues are ambiguous focus after splitting and too many simultaneous regions on a narrow screen.
 
 On 2026-12-04 we inspected the local working tree based on `3061352be8b0`, including uncommitted UI changes. The ANSI frontend and [official offline replay](../../examples/tui_preview.py) ran in isolated tmux and a temporary HOME at 80×24 and 120×40. Agent records came from replay, not a live model. Upstream source and docs were read, not installed or run. This is an interaction walkthrough, not a user study or GUI evaluation.

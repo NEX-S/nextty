@@ -144,13 +144,13 @@ impl WorkspaceView {
         let view = self.ui.resources.view(columns, rows, pointer);
         let focused = self.ui.focus == Focus::Monitor;
         let body_left = PADDING + f32::from(view.body_x) * self.cell.0;
-        self.painter.clip(
-            body_left,
-            top,
-            (layout.width - body_left - PADDING).max(0.),
-            f32::from(rows) * self.cell.1,
-        );
         for plot in view.plots {
+            self.painter.clip(
+                body_left,
+                top + f32::from(plot.clip_top) * self.cell.1,
+                (layout.width - body_left - PADDING).max(0.),
+                f32::from(rows - plot.clip_top) * self.cell.1,
+            );
             let x = PADDING + f32::from(plot.x) * self.cell.0;
             let y = top + plot.y as f32 * self.cell.1;
             let width = f32::from(plot.width.saturating_sub(1)) * self.cell.0;

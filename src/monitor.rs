@@ -34,12 +34,12 @@ pub(crate) enum Page {
 }
 
 const PAGES: [(Page, &str, &str); 6] = [
-    (Page::Cpu, "CPU", "C"),
-    (Page::Memory, "MEM", "M"),
-    (Page::Swap, "SWAP", "S"),
-    (Page::Disk, "DISK", "D"),
-    (Page::Network, "NETWORK", "N"),
-    (Page::Processes, "PROCESS", "P"),
+    (Page::Cpu, "CPU", "CPU"),
+    (Page::Memory, "MEM", "MEM"),
+    (Page::Swap, "SWAP", "SWAP"),
+    (Page::Disk, "DISK", "DISK"),
+    (Page::Network, "NETWORK", "NET"),
+    (Page::Processes, "PROCESS", "PROC"),
 ];
 const MIN_ROWS: u16 = PAGES.len() as u16;
 const PROCESS_HEADER: i32 = 2;
@@ -104,6 +104,8 @@ pub(crate) struct Plot {
     pub y: i32,
     pub width: u16,
     pub height: u16,
+    /// First body row this plot may paint; scrolled detail plots stay below the summary.
+    pub clip_top: u16,
     pub maximum: f32,
     pub series: Vec<ResourceTrend>,
 }
@@ -204,25 +206,54 @@ impl View {
         }
         y
     }
-    fn facts(&mut self, x: u16, mut y: i32, width: u16, facts: &[(&str, String)]) -> i32 {
-        let mut offset = 0;
-        for (key, value) in facts.iter().filter(|(key, _)| !key.is_empty()) {
-            let label = text_width(key) as u16;
-            let cells = label + 1 + text_width(value) as u16;
-            if offset != 0 && offset + cells > width {
-                offset = 0;
-                y += 1;
+    fn reading(&mut self, x: u16, y: i32, width: u16, key: &str, value: &str, color: u32) {
+        let digits = (text_width(value) as u16).min(width);
+        let label = width.saturating_sub(digits + 1);
+        if label > 0 {
+            self.text(x, y, label, key, MUTED);
+        }
+        self.text(x + width - digits, y, digits, value, color);
+    }
+
+    fn core_bars(&mut self, x: u16, y: i32, width: u16, cores: &[(String, Option<f32>)]) -> i32 {
+        if cores.is_empty() {
+            return self.lines(x, y, width, "Waiting for core sample", MUTED);
+        }
+        let names = cores
+            .iter()
+            .map(|(name, _)| name.len() as u16)
+            .max()
+            .unwrap();
+        // A full core label, a space, and at least eight meter cells per column.
+        let gutter = 2;
+        let columns = ((width + gutter) / (names + 1 + 8 + gutter)).clamp(1, 4);
+        let cell = (width - gutter * (columns - 1)) / columns;
+        let label = names.min(cell.saturating_sub(2));
+        let bar = (cell - label - 1).min(20);
+        for (i, (name, value)) in cores.iter().enumerate() {
+            let col = x + (i % usize::from(columns)) as u16 * (cell + gutter);
+            let row = y + (i / usize::from(columns)) as i32;
+            self.text(col, row, label, name, MUTED);
+            let start = col + label + 1;
+            let Some(value) = value else {
+                self.text(start, row, bar, "—", MUTED);
+                continue;
+            };
+            let fill = (value.clamp(0., 100.) * f32::from(bar) / 100.).round() as u16;
+            if fill > 0 {
+                self.text(start, row, fill, "━".repeat(usize::from(fill)), GREEN);
             }
-            if cells > width {
-                y = self.lines(x, y, width, key, MUTED);
-                y = self.lines(x, y, width, value, INK);
-            } else {
-                self.text(x + offset, y, label, *key, MUTED);
-                self.text(x + offset + label + 1, y, cells - label - 1, value, INK);
-                offset += cells + 3;
+            if fill < bar {
+                self.text(
+                    start + fill,
+                    row,
+                    bar - fill,
+                    "─".repeat(usize::from(bar - fill)),
+                    0x46524a,
+                );
             }
         }
-        y + i32::from(offset != 0)
+        y + cores.len().div_ceil(usize::from(columns)) as i32
     }
     fn table<const N: usize>(
         &mut self,
@@ -432,7 +463,14 @@ impl Monitor {
     /// Resizes to `rows` of `total` and returns whether the height changed.
     pub fn resize(&mut self, rows: u16, total: u16) -> bool {
         let old = self.rows(total);
+        let was_expanded = self.height > MIN_ROWS;
         self.height = rows.min(total).max(MIN_ROWS);
+        if was_expanded != (self.height > MIN_ROWS) {
+            self.scroll = 0;
+            if self.tab == Page::Processes {
+                self.sync_stats();
+            }
+        }
         self.rows(total) != old
     }
     pub fn rows(&self, total: u16) -> u16 {
@@ -487,9 +525,9 @@ impl Monitor {
         if visible {
             self.rebuild_processes();
         }
-        let identity = self
-            .selected
-            .filter(|&id| visible && self.processes().any(|p| (p.pid, p.start) == id));
+        let identity = self.selected.filter(|&id| {
+            visible && self.height > MIN_ROWS && self.processes().any(|p| (p.pid, p.start) == id)
+        });
         self.stats.set_sampling(visible, identity);
     }
     /// Filters and sorts the processes of a new sample, query or order.
@@ -649,34 +687,47 @@ impl Monitor {
         y: i32,
         title: &str,
         series: Vec<ResourceTrend>,
-        primary: Option<String>,
+        facts: &[(&str, String)],
     ) -> i32 {
         let (x, width) = body_span(self.width);
-        let split = width >= 46;
-        let reading_width = if split {
-            (width / 4).clamp(18, 28)
-        } else {
-            width
-        };
+        let split = width >= 20;
+        let reading_width = if split { (width / 2).min(20) } else { width };
         let first = &series[0];
-        let mut bottom = view.lines(x, y, reading_width, title, MUTED);
+        let mut bottom = y;
         if series.len() == 1 {
-            let value = primary.unwrap_or_else(|| trend_value(first.value, first.unit));
-            for line in value.lines() {
-                bottom = view.lines(x, bottom, reading_width, line, series_color(first.name));
-            }
+            view.reading(
+                x,
+                bottom,
+                reading_width,
+                title,
+                &trend_value(first.value, first.unit),
+                series_color(first.name),
+            );
+            bottom += 1;
         } else {
+            view.text(x, bottom, reading_width, title, INK);
+            bottom += 1;
             for trend in &series {
-                let value = format!("{:<5} {}", trend.name, trend_value(trend.value, trend.unit));
-                bottom = view.lines(x, bottom, reading_width, &value, series_color(trend.name));
+                view.reading(
+                    x,
+                    bottom,
+                    reading_width,
+                    trend.name,
+                    &trend_value(trend.value, trend.unit),
+                    series_color(trend.name),
+                );
+                bottom += 1;
             }
         }
-        let (x, y, width) = if split {
-            (x + reading_width + 2, y, width - reading_width - 2)
-        } else {
-            (x, bottom, width)
-        };
-        let height = 2;
+        for (key, value) in facts {
+            view.reading(x, bottom, reading_width, key, value, INK);
+            bottom += 1;
+        }
+        if !split {
+            return bottom;
+        }
+        let (x, width) = (x + reading_width + 3, width - reading_width - 3);
+        let height = 4;
         let percent_unit = first.unit == "%";
         let maximum = if percent_unit {
             100.
@@ -695,10 +746,17 @@ impl Monitor {
         } else {
             format!("{maximum:.0}M")
         };
-        let axis = (text_width(&scale) as u16 + 1).min(width - 2);
+        let scale_width = text_width(&scale) as u16;
+        let axis = if width >= scale_width + 1 + 8 {
+            scale_width + 1
+        } else {
+            0
+        };
         let (plot_x, plot_width, axis_y) = (x + axis, width - axis, y + i32::from(height));
-        view.text(x, y, axis - 1, scale, MUTED);
-        view.text(x, axis_y - 1, axis - 1, "0", MUTED);
+        if axis > 0 {
+            view.text(x, y, scale_width, scale, MUTED);
+            view.text(plot_x - 2, axis_y - 1, 1, "0", MUTED);
+        }
         // Choose tick spacing from the actual plot width so labels never collide.
         let target = self
             .range
@@ -728,13 +786,19 @@ impl Monitor {
             .all(|trend| trend.points.iter().all(|(_, value)| value.is_none()))
         {
             let middle = y + i32::from(height / 2);
-            view.text(plot_x, middle, plot_width, "Waiting for samples", MUTED);
+            let waiting = if plot_width >= 19 {
+                "Waiting for samples"
+            } else {
+                "Waiting"
+            };
+            view.text(plot_x, middle, plot_width, waiting, MUTED);
         }
         view.plots.push(Plot {
             x: plot_x,
             y,
             width: plot_width,
             height,
+            clip_top: 0,
             maximum,
             series,
         });
@@ -780,13 +844,16 @@ impl Monitor {
         let first = (active.index() + 1).saturating_sub(visible);
         for (i, &(page, name, short)) in PAGES.iter().skip(first).take(visible).enumerate() {
             let y = i as i32;
-            let label = if name.len() + 2 > usize::from(x - 2) {
+            let room = usize::from(x - 4);
+            let label = if name.len() <= room {
+                name
+            } else if short.len() <= room {
                 short
             } else {
-                name
+                &short[..1]
             };
             let selected = self.tab == page;
-            let marker = if selected { "•" } else { " " };
+            let marker = if selected { "▎" } else { " " };
             let action = Action::Tab(page);
             view.texts.push(Text {
                 x: 0,
@@ -809,117 +876,119 @@ impl Monitor {
             ..View::default()
         };
         let trends = |indices| self.stats.system_trends(self.range, indices);
-        let gap = i32::from(height > 8);
+        let expanded = self.height > MIN_ROWS && height > MIN_ROWS;
+        let details_y = i32::from(MIN_ROWS);
         match self.tab {
             Page::Cpu => {
                 let cores = &sample.cpu_cores;
-                let reading = (!cores.is_empty()).then(|| {
-                    format!(
-                        "{} · {} cores",
-                        trend_value(sample.values[0], "%"),
-                        cores.len()
-                    )
-                });
-                let y = self.graph(&mut body, 0, "CPU utilization", trends(0..1), reading);
-                let per_row = if w >= 96 { 4 } else { 2 };
-                let y = sample
-                    .cpu_details
-                    .chunks(per_row)
-                    .fold(y, |row, facts| body.facts(x, row, w, facts))
-                    + gap;
-                if cores.is_empty() {
-                    body.text(x, y, w, "Waiting for core sample", MUTED);
-                }
-                // Eleven cells fit "cpu123 100%", plus a two-cell gutter.
-                let columns = ((w + 2) / 13).clamp(1, 8);
-                let cell = (w - 2 * (columns - 1)) / columns;
-                let stacked = cell < 11;
-                for (i, (name, value)) in cores.iter().enumerate() {
-                    let col = x + i as u16 % columns * (cell + 2);
-                    let row = y + i as i32 / i32::from(columns) * (1 + i32::from(stacked));
-                    let value = percent(*value);
-                    let digits = text_width(&value) as u16;
-                    body.text(col, row, if stacked { cell } else { cell - 5 }, name, MUTED);
-                    body.text(
-                        col + cell - digits,
-                        row + i32::from(stacked),
-                        digits,
-                        value,
-                        INK,
+                let [load, wait, pressure, threads] = &sample.cpu_details;
+                let facts = [
+                    (
+                        "Cores",
+                        dash((!cores.is_empty()).then_some(cores.len()), |n| {
+                            n.to_string()
+                        }),
+                    ),
+                    (
+                        "Load 1m",
+                        load.1
+                            .split_ascii_whitespace()
+                            .next()
+                            .unwrap_or("—")
+                            .to_owned(),
+                    ),
+                    ("I/O wait", wait.1.clone()),
+                ];
+                self.graph(&mut body, 0, "CPU usage", trends(0..1), &facts);
+                if expanded {
+                    let y = body.core_bars(x, details_y, w, cores);
+                    body.details(
+                        x,
+                        y + 1,
+                        w,
+                        &[load.clone(), pressure.clone(), threads.clone()],
                     );
                 }
             }
             Page::Memory => {
-                let used = dash(sample.memory, |u| gib(u.used));
-                let ratio = trend_value(sample.values[1], "%");
-                let reading = format!("{used} · {ratio}");
-                let y = self.graph(&mut body, 0, "Physical memory", trends(1..2), Some(reading));
-                let [free, cached, buffers] = sample.memory_counters;
-                let facts = [
-                    ("Total", dash(sample.memory, |u| gib(u.total))),
+                let reading = [
+                    ("Used", dash(sample.memory, |u| gib(u.used))),
                     ("Available", dash(sample.memory, |u| gib(u.available))),
-                    ("Free", dash(free, gib)),
-                    ("Cached", dash(cached, gib)),
-                    ("Buffers", dash(buffers, gib)),
-                    ("Pressure 10s", trend_value(sample.memory_pressure, "%")),
+                    ("Total", dash(sample.memory, |u| gib(u.total))),
                 ];
-                if w >= 46 {
-                    let cell = (w - 4) / 2;
-                    for (i, (key, value)) in facts.into_iter().enumerate() {
-                        let col = x + (i as u16 % 2) * (cell + 4);
-                        let row = y + i as i32 / 2;
-                        let digits = text_width(&value) as u16;
-                        body.text(col, row, cell - digits - 1, key, MUTED);
-                        body.text(col + cell - digits, row, digits, value, INK);
-                    }
-                } else {
-                    body.facts(x, y, w, &facts);
+                self.graph(&mut body, 0, "Memory", trends(1..2), &reading);
+                if expanded {
+                    let [free, cached, buffers] = sample.memory_counters;
+                    body.details(
+                        x,
+                        details_y,
+                        w,
+                        &[
+                            ("Free", dash(free, gib)),
+                            ("Cached", dash(cached, gib)),
+                            ("Buffers", dash(buffers, gib)),
+                            ("Pressure 10s", trend_value(sample.memory_pressure, "%")),
+                        ],
+                    );
                 }
             }
             Page::Swap => {
                 if self.stats.swap_disabled() {
                     body.lines(x, 0, w, "Swap is disabled", MUTED);
                 } else {
-                    let title = format!("Swap · {}", dash(sample.swap, |u| gib(u.total)));
-                    let used = dash(sample.swap, |u| gib(u.used));
-                    let free = dash(sample.swap, |u| gib(u.available));
-                    let ratio = trend_value(sample.values[4], "%");
-                    let reading = format!("{used} · {ratio}\nFree {free}");
-                    let y = self.graph(&mut body, 0, &title, trends(4..5), Some(reading));
-                    self.graph(&mut body, y + gap, "Paging traffic", trends(5..7), None);
+                    let reading = [
+                        ("Used", dash(sample.swap, |u| gib(u.used))),
+                        ("Free", dash(sample.swap, |u| gib(u.available))),
+                        ("Total", dash(sample.swap, |u| gib(u.total))),
+                    ];
+                    self.graph(&mut body, 0, "Swap", trends(4..5), &reading);
+                    if expanded {
+                        self.graph(&mut body, details_y, "Paging traffic", trends(5..7), &[]);
+                    }
                 }
             }
             Page::Disk => {
-                let y = self.graph(&mut body, 0, "Disk throughput", trends(2..4), None);
-                let [path, capacity, pressure, available] = self.stats.disk_details();
-                let mut y = body.facts(x, y, w, &[capacity, pressure]) + gap;
-                if sample.disks.is_empty() {
-                    y = body.lines(x, y, w, "No physical disks", MUTED);
-                } else {
-                    let rows: Vec<_> = sample
-                        .disks
-                        .iter()
-                        .map(|d| {
-                            let [read, write] = d.rates.map(|rate| trend_value(rate, "MiB/s"));
-                            [d.name.clone(), read, write, percent(d.utilization)]
-                        })
-                        .collect();
-                    y = body.table(x, y, w, ["Device", "Read", "Write", "Busy"], &rows);
+                self.graph(&mut body, 0, "Disk throughput", trends(2..4), &[]);
+                if expanded {
+                    let [path, capacity, pressure, available] = self.stats.disk_details();
+                    let y = if sample.disks.is_empty() {
+                        body.lines(x, details_y, w, "No physical disks", MUTED)
+                    } else {
+                        let rows: Vec<_> = sample
+                            .disks
+                            .iter()
+                            .map(|d| {
+                                let [read, write] = d.rates.map(|rate| trend_value(rate, "MiB/s"));
+                                [d.name.clone(), read, write, percent(d.utilization)]
+                            })
+                            .collect();
+                        body.table(x, details_y, w, ["Device", "Read", "Write", "Busy"], &rows)
+                    };
+                    body.details(x, y + 1, w, &[path, capacity, pressure, available]);
                 }
-                body.details(x, y + gap, w, &[path, available]);
             }
             Page::Network => {
                 if sample.networks.is_empty() {
                     body.lines(x, 0, w, "No physical network interfaces", MUTED);
-                }
-                let mut y = 0;
-                for network in &sample.networks {
-                    let trends = self.stats.network_trends(self.range, network);
-                    y = self.graph(&mut body, y, &network.name, trends, None);
-                    y = body.table(x, y + gap, w, ["Counter", "RX", "TX"], &network.counters()) + 1;
+                } else {
+                    let all = self.stats.network_trends(self.range, None);
+                    self.graph(&mut body, 0, "Network", all, &[]);
+                    if expanded {
+                        let mut y = details_y;
+                        for network in &sample.networks {
+                            if sample.networks.len() > 1 {
+                                let series = self.stats.network_trends(self.range, Some(network));
+                                y = self.graph(&mut body, y, &network.name, series, &[]);
+                            } else {
+                                y = body.lines(x, y, w, &network.name, INK);
+                            }
+                            y = body.table(x, y, w, ["Counter", "RX", "TX"], &network.counters())
+                                + 1;
+                        }
+                    }
                 }
             }
-            Page::Processes => self.process_view(&mut body, x, w),
+            Page::Processes => self.process_view(&mut body, x, w, expanded),
         }
         let content_height = body
             .texts
@@ -942,16 +1011,19 @@ impl Monitor {
         // Rows above `pinned` stay put; the rest scroll and are clipped below the pinned rows.
         let pinned = if self.tab == Page::Processes {
             PROCESS_HEADER
+        } else if expanded {
+            details_y
         } else {
             0
         };
         if std::mem::take(&mut self.reveal)
             && let Some(hit) = body.hits.iter().find(|hit| hit.action == self.focus)
         {
-            let expanded = self
-                .selected
-                .is_some_and(|selected| hit.action == Action::Process(selected.0));
-            let reveal_rows = if expanded { 4 } else { 1 };
+            let show_details = expanded
+                && self
+                    .selected
+                    .is_some_and(|selected| hit.action == Action::Process(selected.0));
+            let reveal_rows = if show_details { 4 } else { 1 };
             let bottom = hit.y + reveal_rows.min(i32::from(height) - pinned);
             if hit.y >= pinned && hit.y < self.scroll as i32 + pinned {
                 self.scroll = (hit.y - pinned).max(0) as usize;
@@ -976,8 +1048,13 @@ impl Monitor {
             })
         }));
         for mut plot in body.plots {
-            plot.y += offset;
-            if plot.y < i32::from(height) && plot.y + i32::from(plot.height) > 0 {
+            if plot.y >= pinned {
+                plot.y += offset;
+                plot.clip_top = pinned as u16;
+            }
+            if plot.y < i32::from(height)
+                && plot.y + i32::from(plot.height) > i32::from(plot.clip_top)
+            {
                 view.plots.push(plot);
             }
         }
@@ -1022,7 +1099,7 @@ impl Monitor {
         self.hits[0] = std::mem::take(&mut view.hits);
         view
     }
-    fn process_view(&self, body: &mut View, x: u16, width: u16) {
+    fn process_view(&self, body: &mut View, x: u16, width: u16, expanded: bool) {
         let all = &self.stats.sample.processes;
         let filter_width = (width / 4).clamp(14, 26).min(width);
         let summary_width = width - filter_width;
@@ -1109,7 +1186,7 @@ impl Monitor {
                 action: Action::Process(p.pid),
             });
             y += 1;
-            if self.selected != Some((p.pid, p.start)) {
+            if !expanded || self.selected != Some((p.pid, p.start)) {
                 continue;
             }
             let (x, inner) = (x + 1, width - 2);
@@ -1145,7 +1222,11 @@ impl Monitor {
 }
 
 fn body_span(width: u16) -> (u16, u16) {
-    let x = if width < 40 { 6 } else { 12 };
+    let x = match width {
+        ..32 => 6,
+        32..64 => 8,
+        _ => 12,
+    };
     (x, width - x - 2)
 }
 
@@ -1290,7 +1371,11 @@ mod tests {
             let view = monitor.view(width, 6, None);
             for (i, (page, name, short)) in PAGES.into_iter().enumerate() {
                 let y = i as u16;
-                let label = if width == 12 { short } else { name };
+                let label = match width {
+                    12 => &short[..1],
+                    40 => short,
+                    _ => name,
+                };
                 assert!(
                     view.texts
                         .iter()
@@ -1303,41 +1388,87 @@ mod tests {
     }
 
     #[test]
-    fn cpu_grid_starts_below_the_plot_and_scrolls_to_the_last_core() {
+    fn summary_keeps_readings_left_and_core_bars_behind_the_resize() {
         let mut monitor = Monitor::new().unwrap();
+        monitor.toggle();
+        monitor.stats.sample.values[0] = Some(12.5);
         monitor.stats.sample.cpu_cores = (0..256).map(|n| (format!("cpu{n}"), Some(75.))).collect();
-        monitor.stats.sample.cpu_cores[5].1 = Some(100.);
-        let first = monitor.view(80, 18, None);
-        let plot = &first.plots[0];
-        let core = first.texts.iter().find(|t| t.text == "cpu0").unwrap();
-        assert!(core.y > plot.y + i32::from(plot.height));
-        let right = |row, value| {
-            let t = first
+        monitor.stats.sample.cpu_cores[0].1 = Some(0.);
+        monitor.stats.sample.cpu_cores[1].1 = Some(100.);
+        monitor.stats.sample.cpu_cores[2].1 = None;
+        for width in [40, 50, 80, 120] {
+            monitor.scroll = 100;
+            let view = monitor.view(width, 6, None);
+            assert_eq!(monitor.scroll, 0);
+            let plot = &view.plots[0];
+            let reading = view.texts.iter().find(|t| t.text == "12.5%").unwrap();
+            assert!(reading.y == 0 && reading.x + reading.width < plot.x);
+            assert!(view.texts.iter().all(|t| !t.text.starts_with("cpu")));
+            assert!(view.texts.iter().any(|t| t.text == "▎ CPU"));
+        }
+        // Even an automatic full-height cover on a short terminal is not an explicit expansion.
+        assert!(
+            monitor
+                .view(80, 8, None)
                 .texts
                 .iter()
-                .find(|t| t.y == row && t.text == value)
-                .unwrap();
-            t.x + t.width
+                .all(|t| t.text != "cpu0")
+        );
+        monitor.resize(18, 36);
+        let view = monitor.view(80, 18, None);
+        let core_bar = |name: &str| {
+            let core = view.texts.iter().find(|t| t.text == name).unwrap();
+            assert!(core.y >= i32::from(MIN_ROWS));
+            view.texts
+                .iter()
+                .find(|t| t.y == core.y && t.x == core.x + core.width + 1)
+                .unwrap()
         };
-        assert_eq!(right(core.y, "75%"), right(core.y + 1, "100%"));
-        let title = first
-            .texts
-            .iter()
-            .find(|t| t.text == "CPU utilization")
-            .unwrap();
-        assert_eq!(plot.y, title.y);
-        let narrow = monitor.view(42, 18, None);
-        let title = narrow
-            .texts
-            .iter()
-            .find(|t| t.text == "CPU utilization")
-            .unwrap();
-        assert!(narrow.plots[0].y > title.y);
-        for _ in 0..16 {
-            monitor.key(keysym::PAGE_DOWN, "", false);
-        }
+        assert!(core_bar("cpu0").text.chars().all(|c| c == '─'));
+        assert!(core_bar("cpu1").text.chars().all(|c| c == '━'));
+        assert_eq!(core_bar("cpu2").text, "—");
+        let partial = core_bar("cpu3");
+        assert!(partial.text.chars().all(|c| c == '━'));
+        assert!(view.texts.iter().any(|t| t.y == partial.y
+            && t.x == partial.x + partial.width
+            && t.text.starts_with('─')));
+        monitor.scroll = 256;
         let last = monitor.view(80, 18, None);
         assert!(last.texts.iter().any(|t| t.text == "cpu255"));
+        assert!(last.texts.iter().any(|t| t.y == 0 && t.text == "12.5%"));
+        assert_eq!(last.plots[0].y, 0);
+        monitor.resize(6, 36);
+        assert_eq!(monitor.scroll, 0);
+        assert!(
+            monitor
+                .view(80, 6, None)
+                .texts
+                .iter()
+                .all(|t| t.text != "cpu0")
+        );
+    }
+
+    #[test]
+    fn sixteen_cores_fit_in_eight_narrow_rows_or_four_wide_rows() {
+        let mut monitor = Monitor::new().unwrap();
+        monitor.toggle();
+        monitor.stats.sample.cpu_cores = (0..16).map(|n| (format!("cpu{n}"), Some(50.))).collect();
+        for (width, rows) in [(50, 8), (80, 4)] {
+            let height = MIN_ROWS + rows;
+            monitor.resize(height, 36);
+            let view = monitor.view(width, height, None);
+            let cores: Vec<_> = view
+                .texts
+                .iter()
+                .filter(|t| t.text.starts_with("cpu"))
+                .collect();
+            assert_eq!(cores.len(), 16);
+            assert_eq!(cores.last().unwrap().y, i32::from(height - 1));
+            assert_eq!(
+                cores.iter().filter(|t| t.y == i32::from(MIN_ROWS)).count(),
+                usize::from(16 / rows)
+            );
+        }
     }
 
     #[test]
@@ -1363,9 +1494,19 @@ mod tests {
                 .map(|s| s.name)
                 .collect::<Vec<_>>()
         };
+        assert_eq!(series(&monitor.view(80, 6, None)), ["SWAP"]);
+        monitor.resize(18, 36);
         let swap = monitor.view(80, 18, None);
         assert_eq!(series(&swap), ["SWAP", "IN", "OUT"]);
         assert!(swap.texts.iter().any(|t| t.text.contains("1.00 GiB")));
+        monitor.resize(8, 36);
+        monitor.scroll = 2;
+        let scrolled = monitor.view(80, 8, None);
+        assert_eq!((scrolled.plots[0].y, scrolled.plots[0].clip_top), (0, 0));
+        assert_eq!(
+            (scrolled.plots[1].y, scrolled.plots[1].clip_top),
+            (4, MIN_ROWS)
+        );
         monitor.key(keysym::LEFT, "", false);
         assert_eq!(series(&monitor.view(80, 18, None)), ["MEMORY"]);
 

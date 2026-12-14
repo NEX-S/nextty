@@ -135,19 +135,17 @@ impl Grid {
         }
     }
 
-    pub fn popup(rect: Rect, foreground: u32, background: u32, title: &str) -> Self {
-        let background = mix_color(foreground, background, MIX_POPUP);
-        let border = mix_color(foreground, background, 64);
-        let muted = mix_color(foreground, background, MIX_MUTED);
-        let mut grid = Self::new(rect, foreground, background);
+    pub fn border(&mut self, color: u32) {
+        let Some(first) = self.rows.first().and_then(|row| row.cells.first()) else {
+            return;
+        };
         let edge = Cell {
             c: '─',
-            fg: rgb(border),
-            bg: rgb(background),
-            ..Cell::default()
+            fg: rgb(color),
+            ..*first
         };
-        let bottom = grid.rows.len().saturating_sub(1);
-        for (index, row) in grid.rows.iter_mut().enumerate() {
+        let bottom = self.rows.len() - 1;
+        for (index, row) in self.rows.iter_mut().enumerate() {
             if index == 0 || index == bottom {
                 row.cells.fill(edge);
             }
@@ -158,14 +156,20 @@ impl Grid {
             } else {
                 ('│', '│')
             };
-            if let Some((first, rest)) = row.cells.split_first_mut() {
-                *first = Cell { c: left, ..edge };
-                if let Some(last) = rest.last_mut() {
-                    *last = Cell { c: right, ..edge };
-                }
+            let (first, rest) = row.cells.split_first_mut().unwrap();
+            *first = Cell { c: left, ..edge };
+            if let Some(last) = rest.last_mut() {
+                *last = Cell { c: right, ..edge };
             }
             row.used = row.cells.len();
         }
+    }
+
+    pub fn popup(rect: Rect, foreground: u32, background: u32, title: &str) -> Self {
+        let background = mix_color(foreground, background, MIX_POPUP);
+        let muted = mix_color(foreground, background, MIX_MUTED);
+        let mut grid = Self::new(rect, foreground, background);
+        grid.border(mix_color(foreground, background, 64));
         let close = popup_close(rect);
         let columns = close.x.saturating_sub(rect.x + 3);
         grid.text(

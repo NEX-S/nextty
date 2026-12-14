@@ -221,9 +221,9 @@ Drag to select. Double-click a highlighted link, path or IP address to open it v
 
 On desktop, `Ctrl+Shift+C/V` copies/pastes, middle-click pastes the primary selection and right-click pastes when there is nothing to copy. The ANSI frontend uses OSC 52 for copies, subject to the host terminal’s policy. The host handles paste.
 
-Click a resource reading or press `Alt+m`. Choose CPU, memory, swap, disk, network or processes. Use arrows or `j/k` to select controls, `l` to enter and `h` to return. The six-row panel can be resized by dragging its top edge. Scroll for details; `Esc` restores focus. Trend ranges are 60s, 5m, 15m and 1h.
+Click a resource reading or press `Alt+m`. A vertical mark identifies the active page. The six-row panel shows current readings on the left and their trend on the right. Drag the top edge **up** to reveal details, scroll through them, and drag it back down to return to the summary. Use arrows or `j/k` to select controls, `l` to enter and `h` to return. `Esc` restores focus. Trend ranges are 60s, 5m, 15m and 1h.
 
-CPU shows a trend and per-core usage. Swap includes paging rates, disk shows per-device throughput and current filesystem capacity, and network shows per-interface traffic. In the process list, `/` filters, numeric headings sort and selecting a process reveals its directory and command. 100% CPU means one core.
+Expanded CPU shows a horizontal usage bar for each logical core. Bars fit into columns by width; the readings and trend stay visible while you scroll the details. Swap adds paging rates, disk adds per-device throughput and filesystem capacity, and network breaks total traffic down by interface. In the process list, `/` filters and numeric headings sort; the expanded panel shows the selected process's directory and command. For a process, 100% CPU means one core.
 
 </details>
 

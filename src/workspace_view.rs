@@ -532,7 +532,7 @@ impl WorkspaceView {
             }
             native::RESIZE => self.resize()?,
             native::EXPOSE => self.dirty = true,
-            native::CLOSE => self.open_close(),
+            native::CLOSE => self.request_detach(),
             native::FOCUS => {
                 self.focused = event.code != 0;
                 if let Some(pane) = self.client.focused()
@@ -603,8 +603,7 @@ impl WorkspaceView {
             return Ok(());
         };
         if modifiers == ALT && symbol_char(symbol) == Some('q') {
-            self.running = !self.ui.request_detach();
-            self.dirty = true;
+            self.request_detach();
             return Ok(());
         }
         if self.workspace_key(symbol, modifiers)? {
@@ -880,7 +879,7 @@ impl WorkspaceView {
             }
             GuiAction::Minimize => self.window.minimize(),
             GuiAction::Maximize => self.window.maximize(!self.maximized),
-            GuiAction::Close => self.open_close(),
+            GuiAction::Close => self.request_detach(),
         }
         self.control_hits.clear();
         self.dirty = true;
@@ -1287,13 +1286,20 @@ impl WorkspaceView {
         if self.ui.search.open {
             self.draw_search(layout);
         }
-        let name = self.client.snapshot().map_or("", |s| s.name.as_str());
         let (columns, rows) = (layout.width / self.cell.0, layout.height / self.cell.1);
         let (columns, rows, pointer) = (columns as u16, rows as u16, Some(self.cell()));
-        if let Some(grid) = self
-            .ui
-            .close_dialog(columns, rows, name, pointer, &self.config)
-        {
+        if let Some(grid) = self.ui.close_dialog(columns, rows, pointer, &self.config) {
+            self.painter
+                .rect(0., 0., layout.width, layout.height, 0x00000060);
+            let r = grid.rect;
+            let border = mix_color(self.config.foreground, self.config.background, 64);
+            self.painter.rect(
+                f32::from(r.x) * self.cell.0 - 1.,
+                f32::from(r.y) * self.cell.1 - 1.,
+                f32::from(r.cols) * self.cell.0 + 2.,
+                f32::from(r.rows) * self.cell.1 + 2.,
+                opaque(border),
+            );
             self.draw_panel(&grid);
         }
         self.painter.end_frame();
@@ -1308,9 +1314,9 @@ impl WorkspaceView {
         }
         Ok(())
     }
-    fn open_close(&mut self) {
+    fn request_detach(&mut self) {
         self.preedit.clear();
-        self.ui.request_window_close();
+        self.running = !self.ui.request_detach();
         self.dirty = true;
     }
     fn file_rect(&self, layout: GuiLayout) -> crate::workspace::Rect {
