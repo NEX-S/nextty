@@ -2,7 +2,7 @@ use crate::agent::markdown::{self, Markdown};
 use crate::config::Config;
 use crate::context::{self, ContextItem};
 use crate::core::{Flags, Mode, Side};
-use crate::input::{LEFT, MIDDLE, PasteTarget, PointerKind, RIGHT, SHIFT, keysym};
+use crate::input::{InputTarget, LEFT, MIDDLE, PointerKind, RIGHT, SHIFT, keysym};
 use crate::panel::{
     ACCENT, DANGER, FAILED, Grid, MIX_MUTED, MIX_POPUP, MIX_SOFT, WARNING, mix_color, rect, rgb,
 };
@@ -2609,7 +2609,7 @@ impl Ui {
                 self.editor_pointer(x, row, shift);
                 self.agent.selecting_editor = button == LEFT;
                 return match button {
-                    MIDDLE => Effect::Paste(PasteTarget::Agent(self.agent.active().id, None), true),
+                    MIDDLE => Effect::Paste(InputTarget::Agent(self.agent.active().id, None), true),
                     _ => Effect::None,
                 };
             }

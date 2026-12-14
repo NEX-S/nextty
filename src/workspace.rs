@@ -518,11 +518,11 @@ impl Client {
         let mut client = Self::new(peer, Some(child), endpoint);
         loop {
             match client.peer.hello() {
-                Ok(Some(crate::wire::VERSION)) => return Ok(client),
+                Ok(Some(crate::wire::BRIDGE_VERSION)) => return Ok(client),
                 Ok(Some(version)) => {
                     return Err(io::Error::other(format!(
-                        "remote SSH bridge version {version} differs from {}",
-                        crate::wire::VERSION
+                        "remote SSH bridge version {version} differs from {}; install matching nextty builds on both hosts",
+                        crate::wire::BRIDGE_VERSION
                     )));
                 }
                 Ok(None) => (),
@@ -759,7 +759,7 @@ pub fn socket_path() -> io::Result<PathBuf> {
     private_directory(&root)?;
     let directory = root.join("nextty");
     private_directory(&directory)?;
-    Ok(directory.join(format!("server-v{}.sock", crate::wire::VERSION)))
+    Ok(directory.join(format!("server-v{}.sock", crate::wire::SERVER_VERSION)))
 }
 fn private_directory(path: &Path) -> io::Result<()> {
     let context =

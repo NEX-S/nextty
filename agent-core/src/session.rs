@@ -453,7 +453,7 @@ async fn only_the_designated_pane_command_verifies_the_latest_edit() {
 struct Resume {
     header: Option<Value>,
     settings: Option<Value>,
-    seen: BTreeMap<String, String>,
+    read_skills: BTreeMap<String, String>,
     used: u64,
 }
 
@@ -473,22 +473,63 @@ impl Resume {
                         self.used - body["reserved"].as_u64().context("invalid usage")? + total;
                 }
             }
-            // Results are needed at open only to verify previously read skill manuals.
             "Result"
-                if self
+                if let Some(skills) = self
                     .header
                     .as_ref()
-                    .is_some_and(|h| h["profile"]["skills"].get(0).is_some()) =>
+                    .and_then(|h| h["profile"]["skills"].as_array())
+                    .filter(|skills| !skills.is_empty()) =>
             {
                 let body: Value = serde_json::from_str(event.body)?;
-                if let (Some(path), Some(base)) = (body["path"].as_str(), body["base"].as_str()) {
-                    self.seen.insert(path.into(), base.into());
+                if let (Some(path), Some(base)) = (body["path"].as_str(), body["base"].as_str())
+                    && base != "missing"
+                    && skills.iter().any(|skill| skill["path"] == path)
+                {
+                    self.read_skills.insert(path.into(), base.into());
                 }
             }
             _ => {}
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn resume_pins_only_versions_read_from_active_skill_manuals() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::open(dir.path(), None).await?;
+    store
+        .record(
+            "root",
+            "Session",
+            None,
+            json!({"profile":{"skills":[
+                {"path":"read-guide"},{"path":"unread-guide"}
+            ]}}),
+        )
+        .await?;
+    for (id, tool, path, base) in [
+        ("1", "read", "read-guide", "old"),
+        ("2", "monitor", "read-guide", "new"),
+        ("3", "monitor", "unread-guide", "other"),
+        ("4", "read", "ordinary-file", "unrelated"),
+        ("5", "read", "read-guide", "missing"),
+        ("6", "read", "unread-guide", "missing"),
+    ] {
+        store
+            .record("root", "Intent", Some(id), json!({"name":tool}))
+            .await?;
+        store
+            .record("root", "Result", Some(id), json!({"path":path,"base":base}))
+            .await?;
+    }
+    let resume = store.events(History::Resume, Resume::apply).await?;
+    assert_eq!(
+        resume.read_skills,
+        BTreeMap::from([("read-guide".into(), "old".into())])
+    );
+    Ok(())
 }
 
 #[derive(Default)]
@@ -641,7 +682,8 @@ impl Session {
             let identity = json!({"path":root,"device":meta.dev(),"inode":meta.ino()});
             (root, identity)
         };
-        let store = Store::open(resume.as_deref()).await?;
+        let sessions = crate::xdg("XDG_STATE_HOME", ".local/state")?.join("agent/sessions");
+        let store = Store::open(&sessions, resume.as_deref()).await?;
         let history = if resume.is_some() {
             store.events(History::Resume, Resume::apply).await?
         } else {
@@ -684,7 +726,13 @@ impl Session {
         let profile = if remote.is_some() {
             Profile::default()
         } else {
-            Profile::load(name, &root, header.map(|h| &h["profile"]), &history.seen).await?
+            Profile::load(
+                name,
+                &root,
+                header.map(|h| &h["profile"]),
+                history.read_skills,
+            )
+            .await?
         };
         if let Some(w) = &mut workspace {
             w.schemas.retain(|s| {

@@ -332,13 +332,17 @@ impl FileSearch<'_> {
         for (name, regular) in entries {
             let child = path.join(name);
             // open_regular checks the opened file. Recheck directories before descending.
-            let done = if regular {
-                self.search_file(&child)?
+            let result = if regular {
+                self.search_file(&child)
             } else {
-                self.search(&child)?
+                self.search(&child)
             };
-            if done {
-                return Ok(true);
+            match result {
+                Ok(true) => return Ok(true),
+                Ok(false) => (),
+                // A dangling link or a child removed since read_dir has no contents.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error),
             }
         }
         Ok(false)
@@ -579,6 +583,7 @@ mod tests {
         fs::write(directory.0.join("invalid"), b"a+b?\xff").unwrap();
         symlink(&directory.0, directory.0.join("loop")).unwrap();
         symlink("a", directory.0.join("link")).unwrap();
+        symlink("removed", directory.0.join("dangling")).unwrap();
         let root = &directory.0;
         let (path, matches, truncated) = search(root.clone(), "a+b?");
         assert!(!truncated);
@@ -595,6 +600,15 @@ mod tests {
             found("z".as_ref(), 2, "second a+b?\r"),
         ];
         assert_eq!(matches, expected);
+        let missing = FileOperation::Search {
+            query: "a+b?".into(),
+        };
+        assert_eq!(
+            execute(root.join("removed"), missing, &AtomicBool::new(false))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
     }
 
     #[test]

@@ -21,7 +21,11 @@ impl RemoteTarget {
         let (user, host_port) = address.split_at(address.find('@').map_or(0, |at| at + 1));
         let (host, port) = if let Some(rest) = host_port.strip_prefix('[') {
             let (host, suffix) = rest.split_once(']').ok_or_else(invalid)?;
-            (host, suffix.strip_prefix(':'))
+            let port = match suffix {
+                "" => None,
+                _ => Some(suffix.strip_prefix(':').ok_or_else(invalid)?),
+            };
+            (host, port)
         } else if host_port.parse::<Ipv6Addr>().is_ok() {
             (host_port, None)
         } else {
@@ -29,6 +33,9 @@ impl RemoteTarget {
                 .split_once(':')
                 .map_or((host_port, None), |(host, port)| (host, Some(port)))
         };
+        if host.is_empty() {
+            return Err(invalid());
+        }
         Ok(Self {
             destination: format!("{user}{host}"),
             port: port
@@ -44,8 +51,7 @@ impl RemoteTarget {
         }
     }
 
-    /// `new` makes the remote bridge start the workspace server and `list` makes it end quietly
-    /// when there is none; other commands connect to a running server only.
+    /// Only `new` starts a server; `list` can reply without one.
     pub fn command(&self, bridge: &str) -> Command {
         let mut command = Command::new("ssh");
         command.args(["-T", "-oRemoteCommand=none"]);
@@ -79,6 +85,9 @@ mod tests {
             );
         }
         assert!(!RemoteTarget::recognizes("project"));
+        for input in ["ssh://", "nex@:2222", "[::1]typo", "nex@[::1]:"] {
+            assert!(RemoteTarget::parse(input).is_err(), "{input}");
+        }
         let command = RemoteTarget::parse("nex@host:2222")
             .unwrap()
             .command("attach");

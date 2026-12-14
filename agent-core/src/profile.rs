@@ -122,7 +122,7 @@ impl Profile {
         name: &str,
         workspace: &Path,
         saved: Option<&Value>,
-        seen: &BTreeMap<String, String>,
+        read_skills: BTreeMap<String, String>,
     ) -> Result<Self> {
         let root = crate::xdg("XDG_CONFIG_HOME", ".config")?.join("agent/profiles");
         ensure!(root.is_absolute(), "profile config root must be absolute");
@@ -155,14 +155,7 @@ impl Profile {
             {
                 bail!("skill index changed: {}", s["path"]);
             }
-            let mut handbooks = BTreeMap::new();
-            for skill in &skills {
-                let p = skill.path.to_string_lossy();
-                if let Some(base) = seen.get(p.as_ref()) {
-                    handbooks.insert(p.into_owned(), base.clone());
-                }
-            }
-            crate::files::verify(handbooks)
+            crate::files::verify(read_skills)
                 .await
                 .context("previously read skill changed")?;
         }
@@ -315,7 +308,7 @@ fn frontmatter(path: &Path) -> Result<(String, String)> {
     for line in lines {
         let line = line?;
         if line == "---" {
-            let Header { name, description } = serde_yaml::from_str(&yaml)?;
+            let Header { name, description } = yaml_serde::from_str(&yaml)?;
             ensure!(!description.trim().is_empty(), "empty skill description");
             return Ok((name, description));
         }

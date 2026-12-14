@@ -23,6 +23,7 @@ required-features = ["ui-preview"]
 cc = "1"
 
 [dependencies]
+base64 = "0.23"
 memchr = "2"
 anyhow = "1"
 nextty-agent-core = { path = "agent-core" }

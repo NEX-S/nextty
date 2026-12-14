@@ -62,23 +62,15 @@ pub(crate) fn object_at(screen: &Screen, point: Point) -> Option<Object> {
     let wide_end = row(end.line)?.cells[end.column]
         .flags
         .contains(Flags::WIDE_CHAR);
-    let mut range = SelectionRange {
+    let range = SelectionRange {
         start: cells[start].1,
         end: Point {
             column: end.column + usize::from(wide_end),
             ..end
         },
     };
-    let mut text = snapshot(screen, Some(range)).text;
-    // A quoted link/path/IP highlights and copies the inner value, not the quotes.
-    if let Some(inner) = unquote(&text)
-        && is_object(inner)
-    {
-        range.start.column += 1;
-        range.end.column -= 1;
-        text = inner.to_string();
-    }
-    is_object(&text).then_some(Object { range, text })
+    let ContextSnapshot { text, incomplete } = snapshot(screen, Some(range));
+    (!incomplete && is_object(&text)).then_some(Object { range, text })
 }
 
 /// The cells `start..end` of the quoted string or word around `anchor`, without surrounding
@@ -94,7 +86,7 @@ fn object_span(cells: &[(char, Point)], anchor: usize) -> Option<(usize, usize)>
         } else if let Some((delimiter, start)) = quote {
             if ch == delimiter {
                 if (start..=index).contains(&anchor) {
-                    return Some((start, index + 1));
+                    return (start + 1 < index).then_some((start + 1, index));
                 }
                 quote = None;
             }
@@ -161,14 +153,6 @@ fn object_span(cells: &[(char, Point)], anchor: usize) -> Option<(usize, usize)>
         }
     }
     (start..end).contains(&anchor).then_some((start, end))
-}
-
-fn unquote(text: &str) -> Option<&str> {
-    let bytes = text.as_bytes();
-    (bytes.len() >= 2
-        && matches!(bytes[0], b'\'' | b'"' | b'`')
-        && bytes[0] == bytes[bytes.len() - 1])
-        .then(|| &text[1..text.len() - 1])
 }
 
 fn is_object(text: &str) -> bool {
@@ -355,6 +339,15 @@ mod tests {
             assert_eq!(object.text, expected);
             assert_eq!(object.range.start.column, 1);
         }
+    }
+
+    #[test]
+    fn quoted_wrapped_path_uses_the_inner_cells_even_at_both_margins() {
+        let (_, screen) = screen(4, 3, "   'a/中'");
+        let object = object_at(&screen, Point { line: 1, column: 3 }).unwrap();
+        assert_eq!(object.text, "a/中");
+        assert_eq!(object.range.start, Point { line: 1, column: 0 });
+        assert_eq!(object.range.end, Point { line: 1, column: 3 });
     }
 
     #[test]

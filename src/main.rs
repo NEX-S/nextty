@@ -223,23 +223,7 @@ fn agent_cli(
 fn control_reply(client: &mut Client, list: bool) -> Result<()> {
     use nextty::workspace::Response;
     loop {
-        let events = match client.poll() {
-            // A bridge that finds no server ends quietly, as the local connect does.
-            Err(error)
-                if list
-                    && matches!(
-                        error.kind(),
-                        io::ErrorKind::UnexpectedEof
-                            | io::ErrorKind::BrokenPipe
-                            | io::ErrorKind::ConnectionReset
-                    ) =>
-            {
-                println!("No workspaces.");
-                return Ok(());
-            }
-            events => events?,
-        };
-        for event in events {
+        for event in client.poll()? {
             match event {
                 Response::List(workspaces) => {
                     if workspaces.is_empty() {

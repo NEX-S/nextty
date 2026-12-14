@@ -1,5 +1,5 @@
 //! The SSH process carries workspace bytes on stdin/stdout, without a PTY.
-use crate::wire::HELLO;
+use crate::wire::{HELLO, Response, encode};
 use crate::workspace::{ensure_server, socket_path};
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -8,7 +8,7 @@ use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 
 /// Forwards bytes between SSH and the local daemon until either side closes. `new` also starts
-/// the daemon; `list` ends quietly when there is none.
+/// the daemon; `list` returns an empty list when there is none.
 pub fn run_bridge(command: &str) -> io::Result<()> {
     let mut output = File::from(io::stdout().as_fd().try_clone_to_owned()?);
     output.write_all(&HELLO)?;
@@ -24,7 +24,10 @@ pub fn run_bridge(command: &str) -> io::Result<()> {
                     io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
                 ) =>
         {
-            return Ok(());
+            let mut frame = Vec::new();
+            let empty: Response = Response::List(Vec::new());
+            encode(&empty, &mut frame)?;
+            return output.write_all(&frame);
         }
         daemon => daemon.map_err(|error| {
             io::Error::new(error.kind(), format!("connect workspace server: {error}"))

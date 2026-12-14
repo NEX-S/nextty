@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 
 use crate::core::{Cell, Extra, Flags, Row, SelectionType};
-use crate::search::{Matcher, SearchResult};
+use crate::search::{Matcher, SearchLayout, SearchResult};
 use crate::sys::notify;
 use crate::vt::{Color, NamedColor, Rgb};
 
@@ -93,8 +93,7 @@ pub(crate) struct HistorySearch {
     pub query: String,
     pub hot_start: u64,
     pub hot: Vec<Arc<Row>>,
-    pub columns: usize,
-    pub alternate: bool,
+    pub layout: SearchLayout,
     pub cancelled: Arc<AtomicBool>,
 }
 
@@ -454,7 +453,7 @@ enum Item<'a> {
 
 /// Visits rows `ids` in order, cold ones from the segments first and then the hot ones.
 /// `text` gives the whole rows eligible for direct text and any flags requiring cells.
-/// `visit` returns true to stop.
+/// Returns true if `visit` stopped the walk.
 fn walk(
     directory: &Path,
     segments: &[Segment],
@@ -462,7 +461,7 @@ fn walk(
     ids: RangeInclusive<u64>,
     text: Option<(Range<u64>, Flags)>,
     mut visit: impl FnMut(Item) -> io::Result<bool>,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let (mut next, last) = (*ids.start(), *ids.end());
     let cold_end = hot_start.min(last.saturating_add(1));
     let mut cells = Vec::new();
@@ -472,7 +471,7 @@ fn walk(
         }
         if segment.start > next {
             if visit(Item::Gap(segment.start))? {
-                return Ok(());
+                return Ok(true);
             }
             next = segment.start;
         }
@@ -497,25 +496,25 @@ fn walk(
                 stop
             };
             if stop {
-                return Ok(());
+                return Ok(true);
             }
             next += 1;
         }
     }
     if next < cold_end {
         if visit(Item::Gap(cold_end))? {
-            return Ok(());
+            return Ok(true);
         }
         next = cold_end;
     }
     if next <= last {
         for (id, row) in (next..=last).zip(&hot[(next - hot_start) as usize..]) {
             if visit(Item::Row(id, row))? {
-                break;
+                return Ok(true);
             }
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Color and decoration do not affect the text. Hidden characters and spacers that
@@ -594,7 +593,7 @@ fn search_archive(
             Ok(false)
         },
     )?;
-    Ok(matcher.finish(search.columns, search.alternate))
+    Ok(matcher.finish(search.layout))
 }
 
 fn copy_archive(
@@ -749,21 +748,21 @@ struct ReadText<'a> {
     pending: VecDeque<ReadLine>,
     pending_text: String,
     found: bool,
-    has_more: bool,
+    remaining: usize,
 }
 impl ReadText<'_> {
     fn append(&mut self, cursor: HistoryCursor, input: &str) -> bool {
-        let count = input.floor_char_boundary(READ_LIMIT - self.text.len());
+        let count = input.floor_char_boundary(self.remaining);
         self.text.push_str(&input[..count]);
+        self.remaining -= count;
         self.advance(cursor, count, input.len());
-        count < input.len() || self.text.len() == READ_LIMIT
+        count < input.len()
     }
     fn advance(&mut self, cursor: HistoryCursor, count: usize, length: usize) {
         self.cursor = HistoryCursor {
             offset: cursor.offset + count as u64,
             ..cursor
         };
-        self.has_more = cursor.row < self.read.end.0 || count < length;
         if count == length && cursor.row < self.read.end.0 {
             self.cursor.row += 1;
             self.cursor.offset = 0;
@@ -774,7 +773,9 @@ impl ReadText<'_> {
         self.pending_text.clear();
         self.cursor.row = row.min(self.read.end.0);
         self.cursor.offset = 0;
-        self.has_more = row <= self.read.end.0;
+        if self.found {
+            self.remaining = 0;
+        }
     }
     fn row(&mut self, id: u64, row: &Row, rendered: &mut String) -> io::Result<bool> {
         rendered.clear();
@@ -815,8 +816,10 @@ impl ReadText<'_> {
             return Ok(self.append(cursor, input));
         }
         if self.found {
-            self.append(cursor, input);
-            return Ok(true);
+            let clipped = self.append(cursor, input);
+            // Keep one following row of context. Empty trailing rows are still EOF.
+            self.remaining = 0;
+            return Ok(clipped);
         }
         self.advance(cursor, input.len(), input.len());
         self.pending_text.push_str(input);
@@ -909,11 +912,11 @@ fn read_archive(
         pending: VecDeque::new(),
         pending_text: String::new(),
         found: false,
-        has_more: true,
+        remaining: READ_LIMIT,
     };
     let mut incomplete = read.incomplete;
     let mut rendered = String::new();
-    walk(
+    let has_more = walk(
         directory,
         segments,
         (read.hot_start, &read.hot),
@@ -927,7 +930,7 @@ fn read_archive(
                 Item::Gap(next) => {
                     incomplete = true;
                     output.skip_to(next);
-                    Ok(output.found)
+                    Ok(false)
                 }
                 Item::Text(id, text, wrapped) => {
                     rendered.clear();
@@ -944,7 +947,7 @@ fn read_archive(
     Ok(HistoryPage {
         text: output.text,
         cursor: output.cursor,
-        has_more: output.has_more,
+        has_more,
         matched: read.query.as_ref().map(|_| output.found),
         incomplete,
         command: read.command,
@@ -1247,8 +1250,7 @@ pub(crate) mod tests {
             query: query.into(),
             hot_start,
             hot: hot.into_iter().map(Arc::new).collect(),
-            columns: 80,
-            alternate: false,
+            layout: SearchLayout::default(),
             cancelled: Default::default(),
         };
         history.search(search, sender);

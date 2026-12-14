@@ -27,8 +27,7 @@ pub struct Store {
 }
 
 impl Store {
-    pub async fn open(resume: Option<&str>) -> Result<Self> {
-        let sessions = crate::xdg("XDG_STATE_HOME", ".local/state")?.join("agent/sessions");
+    pub async fn open(sessions: &Path, resume: Option<&str>) -> Result<Self> {
         let dir = match resume {
             Some(id) => {
                 ensure!(
@@ -42,7 +41,7 @@ impl Store {
                 sessions.join(id)
             }
             None => {
-                fs::create_dir_all(&sessions)?;
+                fs::create_dir_all(sessions)?;
                 tempfile::Builder::new()
                     .prefix("s-")
                     .tempdir_in(sessions)?
@@ -115,7 +114,10 @@ impl Store {
             let mut query = db.prepare(match history {
                 History::Resume => {
                     "SELECT kind,op_key,body FROM events
-                 WHERE (task='root' AND kind IN ('Session','Result'))
+                 WHERE (task='root' AND kind='Session')
+                    OR (task='root' AND kind='Result' AND op_key IN (
+                        SELECT op_key FROM events WHERE task='root' AND kind='Intent'
+                         AND json_extract(body,'$.name')='read'))
                     OR (task='session' AND kind='ModelSettings')
                     OR kind IN ('Reserve','Usage') ORDER BY seq"
                 }

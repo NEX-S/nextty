@@ -72,7 +72,8 @@ pub struct FileNav {
     pub(crate) preview_scroll: usize,
     pub(crate) preview_left: usize,
     drafts: HashMap<PathBuf, crate::editor::Document>,
-    previews: Option<Worker<PathBuf, (PathBuf, Preview)>>,
+    previews: Option<Worker<(u64, PathBuf), (u64, Preview)>>,
+    pub(crate) preview_generation: u64,
     pub(crate) preview_pending: bool,
 }
 
@@ -148,6 +149,7 @@ impl FileNav {
             preview_left: 0,
             drafts: HashMap::new(),
             previews: None,
+            preview_generation: 0,
             preview_pending: false,
         };
         nav.set_directory(directory)?;
@@ -200,12 +202,12 @@ impl FileNav {
                 self.previews = Some(Worker::new(
                     "nextty-preview",
                     wake,
-                    |path: PathBuf, publish| {
+                    |(id, path): (u64, PathBuf), publish| {
                         let preview = read_preview(&path).unwrap_or_else(|error| Preview {
                             error: Some(error),
                             ..Preview::default()
                         });
-                        publish((path, preview));
+                        publish((id, preview));
                     },
                 )?);
             }
@@ -224,7 +226,10 @@ impl FileNav {
                 self.preview.doc = Some(doc);
             } else {
                 self.preview_pending = true;
-                self.previews.as_ref().unwrap().submit(path.clone());
+                self.previews
+                    .as_ref()
+                    .unwrap()
+                    .submit((self.preview_generation, path.clone()));
             }
             self.preview_path = Some(path);
         }
@@ -272,6 +277,7 @@ impl FileNav {
     }
 
     pub fn close_preview(&mut self) {
+        self.preview_generation += 1;
         self.focus_list();
         if let (Some(path), Some(doc)) = (self.preview_path.take(), self.preview.doc.take())
             && doc.dirty()
@@ -467,8 +473,8 @@ impl FileNav {
             }
             changed = true;
         }
-        if let Some((path, preview)) = self.previews.as_mut().and_then(Worker::take)
-            && self.preview_path.as_ref() == Some(&path)
+        if let Some((id, preview)) = self.previews.as_mut().and_then(Worker::take)
+            && id == self.preview_generation
             && self.preview_pending
         {
             self.preview = preview;
@@ -943,6 +949,43 @@ pub(crate) mod tests {
             nav.preview.lines,
             ["Binary or non-UTF-8 file; preview unavailable"]
         );
+    }
+
+    #[test]
+    fn reopening_a_file_waits_for_the_new_read_even_if_the_old_result_is_ready() {
+        let fixture = Fixture::new();
+        let path = fixture.file("note.txt");
+        fs::write(&path, "before").unwrap();
+        let mut nav = FileNav::new(fixture.0.clone()).unwrap();
+        finish(&mut nav);
+        let (next_read, gate) = std::sync::mpsc::sync_channel(0);
+        nav.previews = Some(
+            Worker::new(
+                "test-preview",
+                nav.scans.notification.clone(),
+                move |(id, path): (u64, PathBuf), publish| {
+                    if gate.recv().is_ok() {
+                        let preview = read_preview(&path).unwrap();
+                        publish((id, preview));
+                    }
+                },
+            )
+            .unwrap(),
+        );
+        nav.focus_preview().unwrap();
+        next_read.send(()).unwrap();
+        let mut ready = crate::sys::watch(nav.fd(), libc::POLLIN);
+        crate::sys::poll(std::slice::from_mut(&mut ready), 5000).unwrap();
+        assert_ne!(ready.revents, 0);
+
+        nav.close_preview();
+        fs::write(&path, "after").unwrap();
+        nav.focus_preview().unwrap();
+        nav.poll().unwrap();
+        assert!(nav.preview_pending);
+        next_read.send(()).unwrap();
+        finish(&mut nav);
+        assert_eq!(nav.preview.rows(), ["after"]);
     }
 
     #[test]

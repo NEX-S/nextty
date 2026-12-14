@@ -60,7 +60,7 @@ impl Key<'_> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PasteTarget {
+pub(crate) enum InputTarget {
     Search,
     Monitor,
     Agent(u64, Option<u64>),
@@ -68,7 +68,8 @@ pub(crate) enum PasteTarget {
         pane: crate::workspace::PaneId,
         bracketed: bool,
     },
-    Files,
+    Files(crate::files::FileFocus, u64),
+    Diff,
 }
 
 pub(crate) enum KeyResult {

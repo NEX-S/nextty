@@ -247,10 +247,16 @@ static void keyboard_text(NtWindow *w, uint32_t key, int composing) {
             emit(w, (NtEvent){.kind = NT_PREEDIT});
             return;
         case XKB_COMPOSE_COMPOSED: {
-            char composed[64];
-            int size = xkb_compose_state_get_utf8(w->compose, composed, sizeof composed);
+            size_t size = (size_t)xkb_compose_state_get_utf8(w->compose, NULL, 0);
+            char *composed = malloc(size + 1);
+            if (!composed) {
+                fail(w, "allocating composed text: %s", strerror(errno));
+                return;
+            }
+            xkb_compose_state_get_utf8(w->compose, composed, size + 1);
             emit(w, (NtEvent){.kind = NT_PREEDIT});
-            emit(w, (NtEvent){.kind = NT_TEXT, .text = composed, .length = (size_t)size});
+            emit(w, (NtEvent){.kind = NT_TEXT, .text = composed, .length = size});
+            free(composed);
             xkb_compose_state_reset(w->compose);
             return;
         }

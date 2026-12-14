@@ -14,9 +14,10 @@ use std::os::unix::net::UnixStream;
 const MAX_FRAME: usize = 32 * 1024 * 1024;
 /// Input and copies travel in frames of at most this many bytes.
 const CHUNK: usize = 65536;
-pub(crate) const VERSION: u8 = 33;
-/// The remote bridge's first bytes: a frame whose payload is `VERSION`, independent of `Response`.
-pub(crate) const HELLO: [u8; 5] = [1, 0, 0, 0, VERSION];
+/// Bump both for wire changes, only the bridge version for SSH-only changes.
+pub(crate) const SERVER_VERSION: u8 = 33;
+pub(crate) const BRIDGE_VERSION: u8 = 34;
+pub(crate) const HELLO: [u8; 5] = [1, 0, 0, 0, BRIDGE_VERSION];
 
 /// The daemon encodes `State` from borrowed data, so a frame needs no per-client copy.
 #[derive(Serialize, Deserialize)]
@@ -396,7 +397,7 @@ fn packet(input: &[u8]) -> io::Result<Option<&[u8]>> {
     Ok(input.get(4..4 + length))
 }
 
-fn encode(value: &impl Serialize, bytes: &mut Vec<u8>) -> io::Result<()> {
+pub(crate) fn encode(value: &impl Serialize, bytes: &mut Vec<u8>) -> io::Result<()> {
     // The length goes into the reserved header once the payload size is known.
     let start = bytes.len();
     bytes.extend_from_slice(&[0; 4]);

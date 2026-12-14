@@ -3,7 +3,7 @@ use crate::config::{Config, TabStyle};
 use crate::core::{Flags, Mode, Point, Scroll, SelectionType, Side};
 use crate::files::{FileFocus, FileNav};
 use crate::input::{
-    ALT, Key, KeyResult, LEFT, MIDDLE, PasteTarget, PointerKind, RIGHT, keysym, mouse_bytes,
+    ALT, InputTarget, Key, KeyResult, LEFT, MIDDLE, PointerKind, RIGHT, keysym, mouse_bytes,
     symbol_char,
 };
 use crate::monitor::{Monitor, View};
@@ -110,7 +110,7 @@ pub(crate) enum Effect {
     Primary(String),
     /// A finished selection in this pane, likewise for the primary selection.
     Selected(PaneId),
-    Paste(PasteTarget, bool),
+    Paste(InputTarget, bool),
     Quit,
 }
 
@@ -651,7 +651,7 @@ impl Ui {
                     (LEFT, Some(action)) => self.monitor_action(action),
                     (MIDDLE, Some(action @ crate::monitor::Action::Search)) => {
                         self.monitor_action(action);
-                        return Ok(Effect::Paste(PasteTarget::Monitor, true));
+                        return Ok(Effect::Paste(InputTarget::Monitor, true));
                     }
                     _ => (),
                 }
@@ -733,7 +733,7 @@ impl Ui {
             mouse_bytes(button, modifiers, cell, release, mode)
                 .map_or(Effect::None, |data| Effect::Input(pane, data.repeat(count)))
         };
-        let paste = PasteTarget::Pane {
+        let paste = InputTarget::Pane {
             pane,
             bracketed: mode.contains(Mode::BRACKETED_PASTE),
         };
@@ -877,44 +877,45 @@ impl Ui {
     }
 
     /// The panel that receives typed input, in order of precedence; `None` is the terminal.
-    pub fn input_target(&self) -> Option<PasteTarget> {
+    pub fn input_target(&self) -> Option<InputTarget> {
         let session = self.agent.active();
-        let agent = PasteTarget::Agent(session.id, session.rewind_turn());
-        let monitor = self.resources.open && self.focus == Focus::Monitor;
-        let files = self.browsing_files() || self.focus == Focus::Diff;
-        [
-            (self.agent.active().context.preview.is_some(), agent),
-            (self.search.open, PasteTarget::Search),
-            (monitor, PasteTarget::Monitor),
-            (self.agent.open && self.focus.is_agent(), agent),
-            (files, PasteTarget::Files),
-        ]
-        .into_iter()
-        .find_map(|(active, target)| active.then_some(target))
+        let agent = InputTarget::Agent(session.id, session.rewind_turn());
+        if session.context.preview.is_some() {
+            Some(agent)
+        } else if self.search.open {
+            Some(InputTarget::Search)
+        } else if self.resources.open && self.focus == Focus::Monitor {
+            Some(InputTarget::Monitor)
+        } else if self.agent.open && self.focus.is_agent() {
+            Some(agent)
+        } else if self.focus == Focus::Diff {
+            Some(InputTarget::Diff)
+        } else if self.browsing_files() {
+            let files = self.files.as_ref()?;
+            Some(InputTarget::Files(files.focus(), files.preview_generation))
+        } else {
+            None
+        }
     }
 
-    pub fn paste_target(&self) -> Option<PasteTarget> {
+    pub fn paste_target(&self) -> Option<InputTarget> {
         match self.input_target()? {
-            PasteTarget::Files if self.focus == Focus::Diff => None,
-            PasteTarget::Files
-                if self.files.as_ref()?.focus() == FileFocus::Preview
-                    && self.files.as_ref()?.preview.doc.is_none() =>
+            InputTarget::Diff => None,
+            InputTarget::Files(FileFocus::Preview, _)
+                if self.files.as_ref()?.preview.doc.is_none() =>
             {
                 None
             }
-            PasteTarget::Monitor if !self.resources.searching => None,
-            PasteTarget::Agent(..) if self.focus != Focus::Editor => None,
+            InputTarget::Monitor if !self.resources.searching => None,
+            InputTarget::Agent(..) if self.focus != Focus::Editor => None,
             target => Some(target),
         }
     }
 
-    pub fn text_target(&self) -> Option<PasteTarget> {
+    pub fn text_target(&self) -> Option<InputTarget> {
         self.paste_target().filter(|target| {
-            *target != PasteTarget::Files
-                || (self.files.as_ref()).is_some_and(|files| match files.focus() {
-                    FileFocus::List => files.is_search(),
-                    FileFocus::Preview => files.preview.doc.is_some(),
-                })
+            !matches!(target, InputTarget::Files(FileFocus::List, _))
+                || self.files.as_ref().is_some_and(FileNav::is_search)
         })
     }
 
@@ -954,8 +955,8 @@ impl Ui {
             return Ok(KeyResult::Handled);
         }
         match self.input_target() {
-            Some(PasteTarget::Agent(..)) => return Ok(self.agent_key_input(client, &key)),
-            Some(PasteTarget::Search) => {
+            Some(InputTarget::Agent(..)) => return Ok(self.agent_key_input(client, &key)),
+            Some(InputTarget::Search) => {
                 if paste {
                     return Ok(KeyResult::Paste);
                 }
@@ -965,7 +966,7 @@ impl Ui {
                 }
                 return Ok(KeyResult::Handled);
             }
-            Some(PasteTarget::Monitor) => {
+            Some(InputTarget::Monitor) => {
                 if paste && self.resources.searching {
                     return Ok(KeyResult::Paste);
                 }
@@ -1140,6 +1141,8 @@ impl Ui {
                         notice = Some(READ_ONLY.to_owned());
                     }
                 }
+                self.search.close(client)?;
+                self.agent.active_mut().context.preview = None;
                 self.files_open = true;
                 self.diff = None;
                 self.focus = Focus::Files;
@@ -1460,20 +1463,19 @@ impl Ui {
     pub fn paste(
         &mut self,
         client: &mut Client,
-        target: PasteTarget,
+        target: InputTarget,
         text: &str,
     ) -> io::Result<()> {
         match target {
-            PasteTarget::Search => self.search.edit(client, text)?,
-            PasteTarget::Monitor => self.resources.insert_query(text),
-            PasteTarget::Files => {
-                if self.focus == Focus::Diff {
+            InputTarget::Search => self.search.edit(client, text)?,
+            InputTarget::Monitor => self.resources.insert_query(text),
+            InputTarget::Files(focus, _) => {
+                if self.modal() || self.paste_target() != Some(target) {
+                    self.message("File view changed; paste canceled");
                     return Ok(());
                 }
-                let Some(files) = &mut self.files else {
-                    return Ok(());
-                };
-                if files.focus() == FileFocus::Preview {
+                let files = self.files.as_mut().unwrap();
+                if focus == FileFocus::Preview {
                     if !client.controller() {
                         self.message(READ_ONLY);
                         return Ok(());
@@ -1489,12 +1491,13 @@ impl Ui {
                     files.insert_query(text);
                 }
             }
-            PasteTarget::Agent(id, turn) => {
+            InputTarget::Agent(id, turn) => {
                 if let Err(error) = self.agent.insert(id, turn, text) {
                     self.message(error);
                 }
             }
-            PasteTarget::Pane { .. } => unreachable!("terminal paste remains raw frontend input"),
+            InputTarget::Diff => (),
+            InputTarget::Pane { .. } => unreachable!("terminal paste remains raw frontend input"),
         }
         Ok(())
     }
@@ -1594,16 +1597,16 @@ impl Ui {
         let mut hint = "";
         let target = match self.input_target() {
             _ if self.modal() => "Confirm",
-            Some(PasteTarget::Search) => {
+            Some(InputTarget::Search) => {
                 hint = "Esc Back";
                 "Search"
             }
-            Some(PasteTarget::Monitor) if self.resources.searching => "Process filter",
-            Some(PasteTarget::Agent(..)) if self.agent.active().context.preview.is_some() => {
+            Some(InputTarget::Monitor) if self.resources.searching => "Process filter",
+            Some(InputTarget::Agent(..)) if self.agent.active().context.preview.is_some() => {
                 hint = "Esc Back";
                 "Snapshot"
             }
-            Some(PasteTarget::Agent(_, turn)) => {
+            Some(InputTarget::Agent(_, turn)) => {
                 if client.can_agent_input() || self.focus != Focus::Editor {
                     hint = self.agent_hint();
                 }
@@ -1614,16 +1617,16 @@ impl Ui {
                     _ => "Agent draft",
                 }
             }
-            Some(PasteTarget::Files) if self.focus == Focus::Diff => {
+            Some(InputTarget::Diff) => {
                 if let Some(diff) = &self.diff {
                     detail = diff.path.display().to_string();
                 }
                 hint = "Esc Back";
                 "Diff"
             }
-            Some(PasteTarget::Files) => {
+            Some(InputTarget::Files(focus, _)) => {
                 let files = self.files.as_ref().unwrap();
-                let preview = files.focus() == FileFocus::Preview;
+                let preview = focus == FileFocus::Preview;
                 let path = if preview {
                     files.preview_path.as_deref()
                 } else {
@@ -1651,7 +1654,7 @@ impl Ui {
                     "Files"
                 }
             }
-            Some(PasteTarget::Monitor | PasteTarget::Pane { .. }) | None => {
+            Some(InputTarget::Monitor | InputTarget::Pane { .. }) | None => {
                 let snapshot = client.snapshot();
                 if let Some(directory) = snapshot
                     .and_then(Snapshot::focused_pane)
@@ -2313,13 +2316,72 @@ pub(crate) mod tests {
         assert!(matches!(
             click(&mut client, &core, 0),
             Effect::Paste(
-                PasteTarget::Pane {
+                InputTarget::Pane {
                     pane: 1,
                     bracketed: true
                 },
                 false
             )
         ));
+    }
+
+    #[test]
+    fn delayed_file_paste_does_not_write_into_another_draft() {
+        use crate::files::tests::{Fixture, finish};
+        let fixture = Fixture::new();
+        fixture.file("a");
+        fixture.file("b");
+        let (mut client, _peer) = pair(&[(1, "shell", TabActivity::Idle)], Some(fixture.0.clone()));
+        let mut ui = Ui::new().unwrap();
+        ui.toggle_files(&client).unwrap();
+        let files = ui.files.as_mut().unwrap();
+        finish(files);
+        files.move_selection(1);
+        files.focus_preview().unwrap();
+        finish(files);
+        files.preview.doc.as_mut().unwrap().insert("B draft");
+        files.move_selection(-1);
+        files.focus_preview().unwrap();
+        finish(files);
+        files.preview.doc.as_mut().unwrap().insert("A draft");
+        let pending = ui.paste_target().unwrap();
+        let files = ui.files.as_mut().unwrap();
+        files.move_selection(1);
+        files.focus_preview().unwrap();
+        ui.paste(&mut client, pending, " from A").unwrap();
+        assert_eq!(ui.files.as_ref().unwrap().preview.rows(), ["B draft"]);
+
+        let pending = ui.paste_target().unwrap();
+        ui.paste(&mut client, pending, " for B").unwrap();
+        assert_eq!(ui.files.as_ref().unwrap().preview.rows(), ["B draft for B"]);
+    }
+
+    #[test]
+    fn returning_to_an_unsaved_file_from_search_routes_typing_back_to_the_draft() {
+        use crate::files::tests::{Fixture, finish};
+        let fixture = Fixture::new();
+        fixture.file("note.txt");
+        let (mut client, _peer) = pair(&[(1, "shell", TabActivity::Idle)], Some(fixture.0.clone()));
+        let mut ui = Ui::new().unwrap();
+        ui.toggle_files(&client).unwrap();
+        let files = ui.files.as_mut().unwrap();
+        finish(files);
+        files.focus_preview().unwrap();
+        finish(files);
+        files.preview.doc.as_mut().unwrap().insert("draft");
+        ui.search.begin(&mut client, 1).unwrap();
+        assert!(!ui.request_detach());
+        ui.choose_close(&mut client, 0).unwrap();
+        ui.key(
+            &mut client,
+            Key {
+                symbol: 0,
+                modifiers: 0,
+                text: " resumed",
+            },
+        )
+        .unwrap();
+        assert_eq!(ui.files.as_ref().unwrap().preview.rows(), ["draft resumed"]);
     }
 
     #[test]
@@ -2391,7 +2453,7 @@ pub(crate) mod tests {
         assert!(ui.files_open && ui.agent.open && ui.focus == Focus::Editor);
         ui.paste(
             &mut client,
-            PasteTarget::Agent(ui.agent.active().id, None),
+            InputTarget::Agent(ui.agent.active().id, None),
             "keep draft",
         )
         .unwrap();

@@ -361,7 +361,7 @@ fn dropping_remote_frontend_reaps_its_transport() {
     let mut command = Command::new("sh");
     command.arg("-c").arg(format!(
         r"printf '\001\000\000\000\{:03o}'; exec sleep 60",
-        crate::wire::VERSION
+        crate::wire::BRIDGE_VERSION
     ));
     let client = Client::connect_remote(command, "test-host".into()).unwrap();
     let pid = client.ssh.as_ref().unwrap().id();

@@ -51,7 +51,14 @@ impl Decoder {
                 }
                 let keep = (1..PASTE_END.len())
                     .rfind(|&length| pending.ends_with(&PASTE_END[..length]))
-                    .unwrap_or_else(|| partial_utf8(pending));
+                    // Text editors consume CRLF as one newline even across input reads.
+                    .unwrap_or_else(|| {
+                        if pending.ends_with(b"\r") {
+                            1
+                        } else {
+                            partial_utf8(pending)
+                        }
+                    });
                 let ready = pending.len() - keep;
                 if ready != 0 {
                     output.push(Input::PasteData(pending[..ready].to_vec()));
@@ -230,6 +237,19 @@ mod tests {
             Decoder::default().feed(input, Instant::now()).as_slice(),
             [bytes(input)]
         );
+    }
+
+    #[test]
+    fn pasted_crlf_is_one_editor_newline_at_every_read_boundary() {
+        for events in split_everywhere(b"\x1b[200~one\r\ntwo\r\x1b[201~") {
+            let mut doc = crate::editor::Document::new("");
+            for event in events {
+                if let Input::PasteData(bytes) = event {
+                    doc.insert(std::str::from_utf8(&bytes).unwrap());
+                }
+            }
+            assert_eq!(doc.lines(), ["one", "two", ""]);
+        }
     }
 
     #[test]

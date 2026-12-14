@@ -165,12 +165,8 @@ fn resized_cold_rows_fit_the_view_but_keep_the_original_archived_text() {
 fn alternate_expanded_copy_does_not_read_normal_history() {
     let mut core = disk_core(20, 4, 8 * MIB);
     let mut parser = Parser::new();
-    feed(
-        &mut core,
-        &mut parser,
-        "normal-secret".repeat(100).as_bytes(),
-    );
-    assert!(core.history_size() > 8);
+    feed(&mut core, &mut parser, "wrap".repeat(4_000).as_bytes());
+    assert!(core.hot_start() > 2);
     feed(&mut core, &mut parser, b"\x1b[?1049h\x1b[3;1HALT_ONLY");
     for kind in [SelectionType::Semantic, SelectionType::Lines] {
         let point = Point { line: 2, column: 3 };
@@ -341,6 +337,26 @@ fn history_reads_keep_their_snapshot_during_overwrite_reflow_and_scroll() {
 }
 
 #[test]
+fn search_cannot_select_or_restore_row_ids_reused_after_clearing_history() {
+    let mut core = disk_core(12, 3, 8 * MIB);
+    let mut parser = Parser::new();
+    feed(&mut core, &mut parser, b"old\r\n1\r\n2\r\n3");
+    core.scroll_display(Scroll::Top);
+    select(&mut core, (-1, 0), (-1, 2));
+    let origin = core.search_anchor();
+    let found = core.search("old", &Arc::default()).recv().unwrap().unwrap();
+    feed(
+        &mut core,
+        &mut parser,
+        b"\x1b[3J\x1b[2J\x1b[Hnew\r\n4\r\n5\r\n6",
+    );
+    assert!(core.search_select(&found, 0).is_err());
+    core.restore_search(origin);
+    assert_eq!(core.display_offset(), 0);
+    assert_eq!(core.selection_range(), None);
+}
+
+#[test]
 fn history_read_pages_utf8_searches_across_rows_and_rejects_stale_cursors() {
     let mut core = disk_core(64, 4, 8 * MIB);
     let mut parser = Parser::new();
@@ -485,13 +501,14 @@ fn command_eof_cursor_remains_usable_after_completion_without_a_newline() {
 fn cold_line_and_semantic_selection_expand_across_uncached_wrapped_rows() {
     let mut core = disk_core(12, 4, 16 << 20);
     let mut parser = Parser::new();
-    let word = "中\u{301}a".repeat(100);
+    let word = "中\u{301}a".repeat(400);
     parse_all(
         &mut core,
         &mut parser,
-        format!("prefix\r\n{word} stop\r\nend").as_bytes(),
+        format!("prefix\r\n{word} stop\r\n{}", "end\r\n".repeat(520)).as_bytes(),
     );
     settle(&mut core);
+    assert!((6..100).contains(&core.hot_start()));
     let line = -(core.history_size() as i32) + 5;
     for kind in [SelectionType::Semantic, SelectionType::Lines] {
         core.selection_start(Point { line, column: 3 }, Side::Left, kind);

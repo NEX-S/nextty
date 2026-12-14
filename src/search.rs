@@ -16,7 +16,12 @@ pub(crate) struct SearchMatch {
 pub(crate) struct SearchResult {
     pub matches: Box<[SearchMatch]>,
     pub truncated: bool,
-    pub columns: usize,
+    pub layout: SearchLayout,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SearchLayout {
+    pub epoch: u64,
     pub alternate: bool,
 }
 
@@ -108,12 +113,11 @@ impl<'a> Matcher<'a> {
             self.starts.clear();
         }
     }
-    pub fn finish(self, columns: usize, alternate: bool) -> SearchResult {
+    pub fn finish(self, layout: SearchLayout) -> SearchResult {
         SearchResult {
             matches: Vec::from(self.matches).into_boxed_slice(),
             truncated: self.truncated,
-            columns,
-            alternate,
+            layout,
         }
     }
 }
@@ -140,7 +144,7 @@ mod tests {
         for row in 0..rows {
             matcher.row(10 + row as u64, core.row(row));
         }
-        let matches = matcher.finish(0, false).matches;
+        let matches = matcher.finish(SearchLayout::default()).matches;
         let ends = |m: &SearchMatch| ((m.start_row, m.start_column), (m.end_row, m.end_column));
         matches.iter().map(ends).collect()
     }
@@ -165,7 +169,7 @@ mod tests {
         matcher.gap();
         matcher.plain(2, "acabab", true);
         matcher.plain(3, "ababac", false);
-        let result = matcher.finish(6, false);
+        let result = matcher.finish(SearchLayout::default());
         assert!(result.truncated);
         assert_eq!(result.matches.len(), 1);
         let found = &result.matches[0];
@@ -182,7 +186,7 @@ mod tests {
         for row in 0..MATCH_LIMIT as u64 + 2 {
             matcher.row(row, core.row(0));
         }
-        let result = matcher.finish(20, false);
+        let result = matcher.finish(SearchLayout::default());
         assert_eq!(result.matches.len(), MATCH_LIMIT);
         assert!(result.truncated);
         assert_eq!(result.matches[0].start_row, 2);

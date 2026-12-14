@@ -1,7 +1,7 @@
 mod render;
 
 use crate::input::{
-    ALT, CONTROL, KeyResult, LEFT, PasteTarget, PointerKind, SHIFT, SUPER, key_bytes, keysym,
+    ALT, CONTROL, InputTarget, KeyResult, LEFT, PointerKind, SHIFT, SUPER, key_bytes, keysym,
     paste_bytes, symbol_char,
 };
 use crate::native::{self, Event, Line, Renderer, Run, Window, trace::Trace};
@@ -21,9 +21,9 @@ use std::{
 };
 
 enum DeferredInput {
-    Text(PasteTarget, String),
+    Text(InputTarget, String),
     Bytes(PaneId, Vec<u8>),
-    Paste(PasteTarget, bool),
+    Paste(InputTarget, bool),
 }
 
 struct CachedText {
@@ -302,7 +302,7 @@ pub struct WorkspaceView {
     pointer: (f32, f32),
     scroll_remainder: f32,
     preedit: String,
-    paste: Option<PasteTarget>,
+    paste: Option<InputTarget>,
     deferred: VecDeque<DeferredInput>,
     scrollbars: Vec<Scrollbar>,
     scrollbar_drag: Option<ScrollbarDrag>,
@@ -696,9 +696,9 @@ impl WorkspaceView {
             return;
         }
         let bracketed = self.client.mode(pane).contains(Mode::BRACKETED_PASTE);
-        self.request_paste(PasteTarget::Pane { pane, bracketed }, primary);
+        self.request_paste(InputTarget::Pane { pane, bracketed }, primary);
     }
-    fn request_paste(&mut self, target: PasteTarget, primary: bool) {
+    fn request_paste(&mut self, target: InputTarget, primary: bool) {
         if self.paste.is_some() {
             self.deferred
                 .push_back(DeferredInput::Paste(target, primary));
@@ -712,7 +712,7 @@ impl WorkspaceView {
             return Ok(());
         };
         match target {
-            PasteTarget::Pane { pane, bracketed } => self
+            InputTarget::Pane { pane, bracketed } => self
                 .client
                 .send_input(pane, &paste_bytes(text, bracketed))?,
             target => self.ui.paste(&mut self.client, target, &text)?,

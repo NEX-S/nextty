@@ -26,7 +26,7 @@
 
 ## 快速开始
 
-需要 **Linux 5.3+**、兼容 xterm 的 UTF-8 终端、[稳定版 Rust](https://rustup.rs/)、Git、C 工具链、`pkg-config` 和 SQLite 开发包。Fedora 上可用 `sudo dnf install git gcc binutils pkgconf-pkg-config sqlite-devel` 安装系统依赖。
+需要 **Linux 5.3+**、兼容 xterm 的 UTF-8 终端、[稳定版 Rust](https://rustup.rs/)、Git、C 工具链和 `pkg-config`。Fedora 上可用 `sudo dnf install git gcc binutils pkgconf-pkg-config` 安装系统依赖。SQLite 随程序构建。
 
 ```sh
 git clone https://github.com/NEX-S/nextty.git

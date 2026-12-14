@@ -196,9 +196,8 @@ fn file_paste_edits_only_the_query_and_only_shift_enter_inserts_the_path() {
     frontend.ui.files_open = true;
     frontend.ui.focus = Focus::Files;
     let pasted = "/hjkl\x1bq\n中文".repeat(1024);
-    frontend
-        .panel_paste(pasted.as_bytes(), PasteTarget::Files)
-        .unwrap();
+    let target = frontend.ui.paste_target().unwrap();
+    frontend.panel_paste(pasted.as_bytes(), target).unwrap();
     let files = frontend.ui.files.as_mut().unwrap();
     assert_eq!(
         files.query.as_ref().unwrap().text,

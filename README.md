@@ -26,7 +26,7 @@ A test just failed. Press <kbd>Alt</kbd> + <kbd>a</kbd> and ask **“The limit i
 
 ## Quick start
 
-Use **Linux 5.3+**, a UTF-8, xterm-compatible terminal, [stable Rust](https://rustup.rs/), Git, a C toolchain, `pkg-config` and SQLite development headers. On Fedora, install the system packages with `sudo dnf install git gcc binutils pkgconf-pkg-config sqlite-devel`.
+Use **Linux 5.3+**, a UTF-8, xterm-compatible terminal, [stable Rust](https://rustup.rs/), Git, a C toolchain and `pkg-config`. On Fedora, install the system packages with `sudo dnf install git gcc binutils pkgconf-pkg-config`. SQLite is bundled.
 
 ```sh
 git clone https://github.com/NEX-S/nextty.git

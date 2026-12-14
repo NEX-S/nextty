@@ -842,6 +842,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn shell_history_does_not_page_into_an_empty_final_row() {
+        let mut terminal = test_terminal(
+            Some(shell("printf '%16375s\\ncontext\\n' MATCH")),
+            None,
+            size(3, 20),
+            0xffffff,
+            0,
+        )
+        .unwrap();
+        assert!(exit_status(&mut terminal).success());
+        for query in [None, Some("MATCH")] {
+            let page = terminal
+                .core
+                .read_history(None, None, query)
+                .0
+                .recv()
+                .unwrap()
+                .unwrap();
+            assert!(page.text.ends_with("MATCH\ncontext\n"));
+            if query.is_none() {
+                assert_eq!(page.text.len(), 16 * 1024);
+            }
+            assert!(!page.has_more);
+        }
+    }
+
+    #[test]
     fn drop_reaps_normal_and_hup_resistant_shells() {
         for script in [
             "printf READY; read line",

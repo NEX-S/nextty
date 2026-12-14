@@ -63,15 +63,25 @@ fn bridge_starts_the_server_for_new_only_and_resolves_directories_in_its_home() 
     )
     .unwrap();
     fs::set_permissions(root.join("bin/ssh"), fs::Permissions::from_mode(0o755)).unwrap();
-    let over_ssh = |args: &[&str]| {
+    let ssh = |args: &[&str]| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_nextty"));
         environment(command.args(args));
         let path = format!("{}:/usr/bin:/bin", root.join("bin").display());
         let command = command.env("NEXTTY", env!("CARGO_BIN_EXE_nextty"));
-        let output = command.env("PATH", path).output().unwrap();
+        command.env("PATH", path).output().unwrap()
+    };
+    let over_ssh = |args: &[&str]| {
+        let output = ssh(args);
         assert!(output.status.success(), "{output:?}");
         String::from_utf8(output.stdout).unwrap()
     };
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o755)).unwrap();
+    let failed = ssh(&["list", "user@host"]);
+    assert!(
+        !failed.status.success() && failed.stdout.is_empty(),
+        "{failed:?}"
+    );
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(over_ssh(&["list", "user@host"]), "No workspaces.\n");
     assert!(
         fs::read_dir(runtime.join("nextty"))

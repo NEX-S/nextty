@@ -2,6 +2,7 @@ use crate::history::{
     BATCH, HOT_ROWS, History, HistoryBudget, HistoryCopy, HistoryCopyRequest, HistoryCursor,
     HistoryPage, HistoryRead, HistorySearch, Reply,
 };
+use crate::search::SearchLayout;
 use crate::vt::{Color, Csi, CursorShape, NamedColor, PALETTE_SIZE, Rgb, StandardCharset};
 use crate::{base64::decode_utf8, width::scalar_width};
 use serde::{Deserialize, Serialize};
@@ -891,23 +892,8 @@ impl Screen {
 pub(crate) struct SearchAnchor {
     base: u64,
     top: u64,
-    alternate: bool,
-    columns: usize,
+    layout: SearchLayout,
     selection: Option<Selection>,
-}
-
-impl SearchAnchor {
-    fn selection_at(self, base: u64, columns: usize) -> Option<Selection> {
-        if self.columns != columns {
-            return None;
-        }
-        self.selection.map(|mut selection| {
-            let delta = line_offset(base, self.base);
-            selection.start.line = selection.start.line.saturating_sub(delta);
-            selection.end.line = selection.end.line.saturating_sub(delta);
-            selection
-        })
-    }
 }
 
 pub struct Core {
@@ -2930,23 +2916,31 @@ impl Core {
             self.block_origin
         }
     }
-    pub(crate) fn search_anchor(&self) -> SearchAnchor {
-        let base = self.screen_base();
-        SearchAnchor {
-            base,
-            top: self.view_top(),
+    fn search_layout(&self) -> SearchLayout {
+        SearchLayout {
+            epoch: self.history.as_ref().unwrap().layout_epoch,
             alternate: self.mode.contains(Mode::ALT_SCREEN),
-            columns: self.columns(),
+        }
+    }
+    pub(crate) fn search_anchor(&self) -> SearchAnchor {
+        SearchAnchor {
+            base: self.screen_base(),
+            top: self.view_top(),
+            layout: self.search_layout(),
             selection: self.selection,
         }
     }
     pub(crate) fn restore_search(&mut self, anchor: SearchAnchor) {
-        if anchor.alternate != self.mode.contains(Mode::ALT_SCREEN) {
+        if anchor.layout != self.search_layout() {
             return;
         }
-        let base = self.screen_base();
         self.scroll_to_row(anchor.top);
-        self.selection = anchor.selection_at(base, self.columns());
+        let delta = line_offset(self.screen_base(), anchor.base);
+        self.selection = anchor.selection.map(|mut selection| {
+            selection.start.line = selection.start.line.saturating_sub(delta);
+            selection.end.line = selection.end.line.saturating_sub(delta);
+            selection
+        });
         self.damage_all();
     }
     pub(crate) fn search(
@@ -2957,16 +2951,15 @@ impl Core {
         let query = query.to_owned();
         let cancelled = Arc::clone(cancelled);
         self.submit(move |core, sender| {
-            let alternate = core.mode.contains(Mode::ALT_SCREEN);
-            let (hot_start, hot) = core.copy_rows(!alternate, 0, u64::MAX);
+            let layout = core.search_layout();
+            let (hot_start, hot) = core.copy_rows(!layout.alternate, 0, u64::MAX);
             let history = core.history.as_ref().unwrap();
             history.io.search(
                 HistorySearch {
                     query,
                     hot_start,
                     hot,
-                    columns: core.columns(),
-                    alternate,
+                    layout,
                     cancelled,
                 },
                 sender.clone(),
@@ -2979,11 +2972,9 @@ impl Core {
         result: &crate::search::SearchResult,
         index: usize,
     ) -> io::Result<()> {
-        if result.columns != self.columns()
-            || result.alternate != self.mode.contains(Mode::ALT_SCREEN)
-        {
+        if result.layout != self.search_layout() {
             return Err(io::Error::other(
-                "pane changed size or screen; refresh the search",
+                "pane history or screen changed; refresh the search",
             ));
         }
         let found = result.matches.get(index).ok_or_else(|| {
@@ -3070,7 +3061,22 @@ impl Core {
                 range.end.column + 1,
             );
             let alternate = core.mode.contains(Mode::ALT_SCREEN);
-            let (hot_start, hot) = core.copy_rows(!alternate, start.0, end.0);
+            let first_hot = core.hot_start();
+            // selection_range already expanded every reachable hot row. Only the main
+            // screen's archive can extend a selection that reaches its cold boundary.
+            let kind = if !alternate && core.first_row() < first_hot && start.0 <= first_hot {
+                core.selection.unwrap().kind
+            } else {
+                SelectionType::Simple
+            };
+            let hot_end = if kind != SelectionType::Simple && end.0 < first_hot {
+                // An uncached selection can grow into the first hot logical line.
+                let wrapped = core.active.rows.iter().take_while(|row| row.wrapped);
+                first_hot + wrapped.count() as u64
+            } else {
+                end.0
+            };
+            let (hot_start, hot) = core.copy_rows(!alternate, start.0, hot_end);
             let history = core.history.as_ref().unwrap();
             history.io.copy(
                 HistoryCopyRequest {
@@ -3078,7 +3084,7 @@ impl Core {
                     end,
                     hot_start,
                     hot,
-                    kind: core.selection.map(|selection| selection.kind),
+                    kind: Some(kind),
                     incomplete: false,
                     in_memory: history.failed,
                 },
@@ -3174,16 +3180,9 @@ impl Core {
         };
         let count = rows.len();
         let index = |id: u64| id.saturating_sub(hot_start).min(count as u64) as usize;
-        // Line and word selections may widen over soft-wrapped rows.
-        let mut from = index(start);
-        while from > 0 && rows[from - 1].wrapped {
-            from -= 1;
-        }
+        let from = index(start);
         // A running command may move its cursor above its output marker.
-        let mut to = index(end.saturating_add(1)).max(from).max(1);
-        while to < count && rows[to - 1].wrapped {
-            to += 1;
-        }
+        let to = index(end.saturating_add(1)).max(from);
         (
             hot_start + from as u64,
             rows.range_mut(from..to).map(GridRow::snapshot).collect(),

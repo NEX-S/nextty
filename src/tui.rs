@@ -6,7 +6,7 @@ pub mod preview;
 
 use crate::config::{Config, TabStyle};
 use crate::core::{Cell, Flags, Mode, Point, SelectionRange, Side, WindowSize};
-use crate::input::{KeyResult, PasteTarget, PointerKind};
+use crate::input::{InputTarget, KeyResult, PointerKind};
 use crate::panel::{Grid, MUTED, rect, rgb};
 use crate::screen::Screen;
 use crate::ui::{Area, Effect, Focus, Pointer, READ_ONLY, TabPart, Ui, cursor_bytes, pane_point};
@@ -308,7 +308,7 @@ struct Frontend {
     panel_cursor: Option<(u16, u16)>,
     ui: Ui,
     config: Config,
-    paste: Option<PasteTarget>,
+    paste: Option<InputTarget>,
     /// Copies queue behind a running transfer so a cut never loses its text.
     copies: VecDeque<ClipboardTransfer>,
     pointer: Option<(u16, u16)>,
@@ -407,7 +407,7 @@ impl Frontend {
         Ok(())
     }
 
-    fn panel_paste(&mut self, bytes: &[u8], target: PasteTarget) -> io::Result<()> {
+    fn panel_paste(&mut self, bytes: &[u8], target: InputTarget) -> io::Result<()> {
         let text = String::from_utf8_lossy(bytes);
         self.ui.paste(&mut self.client, target, &text)?;
         self.dirty = true;
@@ -724,18 +724,18 @@ impl Frontend {
             Input::Focus(_) | Input::Mouse(_) => (),
             Input::PasteStart => {
                 let bracketed = mode.contains(Mode::BRACKETED_PASTE);
-                self.paste = Some(PasteTarget::Pane { pane, bracketed });
+                self.paste = Some(InputTarget::Pane { pane, bracketed });
                 if bracketed {
                     self.send_input(pane, b"\x1b[200~")?;
                 }
             }
             Input::PasteData(bytes) => match self.paste {
-                Some(PasteTarget::Pane { pane, .. }) => self.send_input(pane, &bytes)?,
+                Some(InputTarget::Pane { pane, .. }) => self.send_input(pane, &bytes)?,
                 Some(target) => self.panel_paste(&bytes, target)?,
                 None => (),
             },
             Input::PasteEnd => {
-                if let Some(PasteTarget::Pane {
+                if let Some(InputTarget::Pane {
                     pane,
                     bracketed: true,
                 }) = self.paste.take()
