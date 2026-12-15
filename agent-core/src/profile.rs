@@ -160,7 +160,7 @@ impl Profile {
                 .context("previously read skill changed")?;
         }
         let mut names: HashSet<_> = BUILTINS.iter().copied().collect();
-        names.extend(["monitor", "delegate"]);
+        names.extend(["monitor", "delegate", "blocked"]);
         let mut servers = BTreeMap::new();
         let mut mcp_tools = Vec::new();
         for (server, spec) in &cfg.mcp {

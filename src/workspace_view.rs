@@ -801,7 +801,7 @@ impl WorkspaceView {
     }
     fn refresh_hover(&mut self) {
         let layout = self.layout();
-        let unobstructed = self.ui.close_prompt.is_none() && !self.preview_open();
+        let unobstructed = !self.ui.modal() && !self.preview_open();
         let monitor_divider = self.ui.resources.open
             && unobstructed
             && (self.ui.resources.dragging || (self.pointer.1 - layout.footer).abs() <= 5.);
@@ -908,7 +908,7 @@ impl WorkspaceView {
             }
             return self.pointer_event(PointerKind::Release(button), modifiers);
         }
-        if self.ui.close_prompt.is_none() {
+        if !self.ui.modal() {
             if let Some(hit) = self.control_at(self.pointer) {
                 if button == LEFT {
                     self.gui_action(hit.action)?;

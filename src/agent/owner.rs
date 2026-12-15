@@ -16,6 +16,8 @@ struct OwnerInit {
     agent_key_file: Option<std::path::PathBuf>,
     agent_model: String,
     agent_profile: String,
+    agent_max_retries: u8,
+    agent_auto_compact_tokens: u64,
 }
 
 pub(crate) fn spawn(client: &Client, config: &Config) -> io::Result<()> {
@@ -26,6 +28,8 @@ pub(crate) fn spawn(client: &Client, config: &Config) -> io::Result<()> {
         agent_key_file: config.agent_key_file.clone(),
         agent_model: config.agent_model.clone(),
         agent_profile: config.agent_profile.clone(),
+        agent_max_retries: config.agent_max_retries,
+        agent_auto_compact_tokens: config.agent_auto_compact_tokens,
     };
     // Keep using the running binary even if an upgrade has unlinked it.
     let mut command = Command::new("/proc/self/exe");
@@ -49,6 +53,8 @@ pub fn run() -> io::Result<()> {
         agent_key_file,
         agent_model,
         agent_profile,
+        agent_max_retries,
+        agent_auto_compact_tokens,
     } = postcard::from_bytes(&bytes).map_err(io::Error::other)?;
     let mut client = match endpoint {
         ClientEndpoint::Local(path) => Client::connect(&path)?,
@@ -67,6 +73,8 @@ pub fn run() -> io::Result<()> {
         agent_key_file,
         agent_model,
         agent_profile,
+        agent_max_retries,
+        agent_auto_compact_tokens,
         ..Config::default()
     };
     client.send(Action::AgentAttach { name })?;
@@ -119,7 +127,9 @@ pub fn run() -> io::Result<()> {
                 // Only complete snapshots arrive: the daemon keeps draft edits between frontends.
                 AgentEvent::Draft(drafts) => {
                     let listed = |id| drafts.sessions.iter().any(|draft| draft.id == id);
-                    for mut agent in agents.extract_if(.., |agent| !listed(agent.id)) {
+                    for agent in agents.iter_mut().filter(|a| !a.retiring && !listed(a.id)) {
+                        agent.retiring = true;
+                        agent.pending_send = None;
                         agent.close(&mut client)?;
                         client.send(Action::AgentRemove(agent.id))?;
                     }
@@ -127,6 +137,9 @@ pub fn run() -> io::Result<()> {
                         if !agents.iter().any(|agent| agent.id == draft.id) {
                             agents.push(Agent {
                                 id: draft.id,
+                                settings: nextty_agent_core::ModelSettings::configured(
+                                    &config.agent_model,
+                                ),
                                 ..Agent::default()
                             });
                         }
@@ -137,7 +150,10 @@ pub fn run() -> io::Result<()> {
                         AgentRequest::Send(send) => send.session,
                         AgentRequest::Abort { session } => *session,
                     };
-                    let Some(agent) = agents.iter_mut().find(|agent| agent.id == id) else {
+                    let Some(agent) = agents
+                        .iter_mut()
+                        .find(|agent| agent.id == id && !agent.retiring)
+                    else {
                         continue;
                     };
                     match request {
@@ -145,10 +161,20 @@ pub fn run() -> io::Result<()> {
                             if send.rewind.is_some()
                                 || super::settings_command(&send.input).is_none() =>
                         {
-                            if let Some(old) = agent.pending_send.replace(send) {
-                                agent.recover(&mut client, old.rewind, old.input, old.basket)?;
+                            if agent.pending_send.is_some()
+                                || agent.submitting.is_some()
+                                || agent.stopping
+                            {
+                                agent.recover(&mut client, send.rewind, send.input, send.basket)?;
+                                agent.message(
+                                    "Error",
+                                    "Agent input already pending; draft not sent".into(),
+                                );
+                                agent.dirty = true;
+                            } else {
+                                agent.pending_send = Some(send);
+                                client.refresh_screen()?;
                             }
-                            client.refresh_screen()?;
                         }
                         request => agent.request(request, &config, &mut client),
                     }
@@ -163,7 +189,12 @@ pub fn run() -> io::Result<()> {
                 agent.request(AgentRequest::Send(send), &config, &mut client);
             }
             agent.poll(&mut client)?;
+            if agent.retiring {
+                agent.dirty = false;
+            }
         }
+        // Keep routing already-dispatched operations until the worker commits their receipts.
+        agents.retain(|a| !a.retiring || a.busy);
         if agents.iter().any(Agent::needs_screen) {
             client.request_screen()?;
         }

@@ -43,9 +43,12 @@ pub(crate) struct Agent {
     changes: Arc<Vec<AgentChange>>,
     changes_omitted: u32,
     turn: u64,
-    rewind: Option<String>,
+    submitting: Option<AgentSend>,
+    configuring: bool,
+    stopping: bool,
+    retiring: bool,
     runtime: Option<Harness>,
-    settings: Option<ModelSettings>,
+    settings: ModelSettings,
 
     operation: Option<Operation>,
     running_shells: BTreeMap<(u64, u64), (u64, String)>,
@@ -61,31 +64,23 @@ pub(crate) struct Agent {
 }
 
 impl Agent {
-    fn settings(&self, config: &Config) -> ModelSettings {
-        self.settings
-            .clone()
-            .unwrap_or_else(|| ModelSettings::configured(&config.agent_model))
-    }
-
-    fn configured(&mut self, settings: ModelSettings) {
-        let effort = settings.effort.as_deref().unwrap_or("upstream default");
-        self.message(
-            "Context",
-            format!("Model: {} · Effort: {effort}", settings.model),
-        );
-        self.settings = Some(settings);
-    }
-
-    fn configure(&mut self, command: &str, arg: &str, config: &Config) -> io::Result<()> {
+    fn configure(&mut self, command: &str, arg: &str) -> io::Result<()> {
         if self.busy || self.pending_send.is_some() {
             return Err(io::Error::other(
                 "Wait for the current turn to finish or stop it first",
             ));
         }
-        let current = self.settings(config);
+        let current = &self.settings;
         let mut next = current.clone();
         match (command, arg) {
-            ("/model", "") => (),
+            ("/model", "") => {
+                let effort = current.effort.as_deref().unwrap_or("upstream default");
+                self.message(
+                    "Context",
+                    format!("Model: {} · Effort: {effort}", current.model),
+                );
+                return Ok(());
+            }
             ("/model", name) if !name.contains(|c: char| c.is_whitespace() || c.is_control()) => {
                 next.model = name.into();
             }
@@ -106,13 +101,14 @@ impl Agent {
                 )));
             }
         }
-        if next != current
+        if &next != current
             && let Some(runtime) = &self.runtime
         {
             runtime.configure(next)?;
+            self.configuring = true;
             self.busy = true;
         } else {
-            self.configured(next);
+            self.settings = next;
         }
         Ok(())
     }
@@ -145,27 +141,22 @@ impl Agent {
                 && send.rewind.is_none()
                 && let Some((command, arg)) = settings_command(&send.input)
             {
-                return self.configure(command, arg, config);
+                return self.configure(command, arg);
             }
             if let Some(pending) = self.pending_send.take() {
                 self.recover(client, pending.rewind, pending.input, pending.basket)?;
             }
             match request {
-                AgentRequest::Send(AgentSend {
-                    pane,
-                    mut input,
-                    mut basket,
-                    rewind,
-                    ..
-                }) => {
-                    if let Some(turn) = rewind {
-                        basket = self.sent_context.get(&turn).cloned().unwrap_or_default();
+                AgentRequest::Send(mut send) => {
+                    if let Some(turn) = send.rewind {
+                        send.basket = self.sent_context.get(&turn).cloned().unwrap_or_default();
                     }
-                    let sent = self.send(&mut input, &basket, pane, config, client, rewind);
-                    if sent.is_err() {
-                        self.recover(client, rewind, input, basket)?;
+                    if let Err(error) = self.send(&send, config, client) {
+                        self.recover(client, send.rewind, send.input, send.basket)?;
+                        return Err(error);
                     }
-                    sent
+                    self.submitting = Some(send);
+                    Ok(())
                 }
                 AgentRequest::Abort { .. } => self.close(client),
             }
@@ -176,18 +167,21 @@ impl Agent {
         self.trim();
     }
 
-    fn send(
-        &mut self,
-        input: &mut String,
-        basket: &[ContextItem],
-        pane: u64,
-        config: &Config,
-        client: &Client,
-        rewind: Option<u64>,
-    ) -> io::Result<()> {
+    fn send(&mut self, send: &AgentSend, config: &Config, client: &Client) -> io::Result<()> {
+        if self.submitting.is_some()
+            || self.configuring
+            || self.stopping
+            || (self.busy && send.rewind.is_some())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Agent input already pending; draft not sent",
+            ));
+        }
+        let pane = send.pane;
         let mut target = terminal_context(client, pane)?;
-        if !basket.is_empty() {
-            target["attached_historical_snapshots"] = serde_json::to_value(basket)?;
+        if !send.basket.is_empty() {
+            target["attached_historical_snapshots"] = serde_json::to_value(&send.basket)?;
         }
         let screen = client.pane_screen(pane)?;
         let view = pane_view(client, pane)?;
@@ -196,13 +190,7 @@ impl Agent {
             .as_deref()
             .filter(|cwd| cwd.is_absolute())
             .ok_or_else(|| io::Error::other("The selected pane has no known working directory"))?;
-        if self.busy {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "Agent is still responding",
-            ));
-        }
-        if let Some(turn) = rewind
+        if let Some(turn) = send.rewind
             && (self.runtime.is_none()
                 || !self
                     .messages
@@ -218,50 +206,72 @@ impl Agent {
                 config,
                 root,
                 client.remote_target(),
-                self.settings(config),
+                self.settings.clone(),
             )?);
         }
         self.runtime
-            .as_ref()
+            .as_mut()
             .unwrap()
-            .send(self.turn + 1, input, pane, target, root, rewind)?;
+            .send(self.turn + 1, send, target, root, self.busy)?;
         self.observed_input
             .insert(pane, screen.shell.input_generation);
         self.observed_activity.insert(pane, screen.activity);
-        if !basket.is_empty() {
-            self.sent_context.insert(self.turn + 1, basket.to_vec());
-        }
-        if rewind.is_some() {
-            self.rewind = Some(std::mem::take(input));
-        } else {
-            self.turn += 1;
-            self.message("You", std::mem::take(input));
-        }
-
         self.busy = true;
         Ok(())
     }
 
     pub fn close(&mut self, client: &mut Client) -> io::Result<()> {
-        let cancel = self.operation.take().and_then(|operation| {
-            // Queue known execution facts before abort publishes cancellation and wakes the worker.
-            let action = cancel_action(&operation.stage);
-            operation.respond(Err(io::ErrorKind::Interrupted.into()));
-            action
-        });
-        if let Some(runtime) = &self.runtime {
+        if self.stopping {
+            return Ok(());
+        }
+        if let Some(runtime) = &self.runtime
+            && self.busy
+        {
+            self.stopping = true;
             runtime.abort();
         }
-        if let Some(action) = cancel {
-            client.send(action)?;
+        if let Some(operation) = self.operation.take() {
+            if let Some(action) = cancel_action(&operation.stage) {
+                client.send(action)?;
+            }
+            if operation.awaiting_ack() {
+                self.operation = Some(operation);
+            } else {
+                operation.respond(Err(io::ErrorKind::Interrupted.into()));
+            }
         }
         Ok(())
+    }
+
+    fn interrupt_tools(&mut self) {
+        for message in &mut self.messages {
+            if let Some(tool) = &mut message.tool
+                && tool.status == ToolStatus::Running
+                && !self
+                    .running_shells
+                    .values()
+                    .any(|(turn, id)| *turn == message.turn && Some(id) == message.id.as_ref())
+            {
+                tool.elapsed_ms = tool.elapsed();
+                tool.status = ToolStatus::Interrupted;
+                self.published = None;
+            }
+        }
     }
 
     fn poll(&mut self, client: &mut Client) -> io::Result<()> {
         let events = self.runtime.as_ref().map(Harness::poll).unwrap_or_default();
         for event in events {
             self.dirty |= !matches!(event, Event::Request(_));
+            // A failed stream is provisional. Replace its text with one temporary retry row.
+            if self.messages.last().is_some_and(|m| {
+                m.turn == self.turn
+                    && (m.role == "Retry"
+                        || (m.role == "Agent" && matches!(event, Event::Message("Retry", _))))
+            }) {
+                self.messages.pop();
+                self.published = None;
+            }
             match event {
                 Event::Tool { id, tool } => {
                     self.messages.push(AgentMessage {
@@ -316,7 +326,7 @@ impl Agent {
                     }
                 }
                 Event::Request(request) => self.begin(request, client),
-                Event::Configured(settings) => self.configured(settings),
+                Event::Configured(settings) => self.settings = settings,
                 Event::ReplyText(piece) => {
                     if let Some(message) = self
                         .messages
@@ -343,31 +353,32 @@ impl Agent {
                         self.message(role, text);
                     }
                 }
-                Event::Rewound { turn, error } => {
-                    let text = self.rewind.take().unwrap();
-                    if let Some(error) = error {
-                        self.busy = false;
-                        self.sent_context.remove(&(self.turn + 1));
-                        self.recover(client, Some(turn), text, Vec::new())?;
-                        self.message("Error", error);
-                    } else {
+                Event::Accepted => {
+                    // Previous dispatches have their receipts. Only now switch the
+                    // turn used to attribute messages, file diffs and command IDs.
+                    let send = self.submitting.take().unwrap();
+                    self.interrupt_tools();
+                    if let Some(turn) = send.rewind {
                         self.messages.retain(|message| message.turn < turn);
+                        self.sent_context.retain(|key, _| *key < turn);
                         self.published = None;
-                        self.turn += 1;
-                        self.message("You", text);
                     }
+                    self.turn += 1;
+                    if !send.basket.is_empty() {
+                        self.sent_context.insert(self.turn, send.basket);
+                    }
+                    self.message("You", send.input);
+                    self.busy = true;
+                }
+                Event::Rejected(error) => {
+                    let send = self.submitting.take().unwrap();
+                    self.recover(client, send.rewind, send.input, send.basket)?;
+                    self.message("Error", error);
+                    self.busy = self.stopping;
                 }
                 Event::Aborted | Event::Stopped => {
-                    for message in &mut self.messages {
-                        if let Some(tool) = &mut message.tool
-                            && tool.status == ToolStatus::Running
-                        {
-                            tool.elapsed_ms = tool.elapsed();
-                            tool.status = ToolStatus::Interrupted;
-                            self.published = None;
-                        }
-                    }
                     self.running_shells.clear();
+                    self.interrupt_tools();
                     if matches!(event, Event::Aborted) {
                         self.message(
                             "Context",
@@ -376,11 +387,16 @@ impl Agent {
                     } else {
                         self.runtime = None;
                     }
-                    self.rewind = None;
+                    if let Some(send) = self.submitting.take() {
+                        self.recover(client, send.rewind, send.input, send.basket)?;
+                    }
+                    self.stopping = false;
+                    self.configuring = false;
                     self.busy = false;
                 }
                 Event::Settled => {
-                    self.busy = self.rewind.is_some();
+                    self.configuring = false;
+                    self.busy = self.submitting.is_some() || self.stopping;
                 }
             }
             self.trim();
@@ -439,6 +455,7 @@ impl Agent {
         let mut patch = AgentModelPatch {
             session: self.id,
             busy: self.busy,
+            settings: self.settings.clone(),
             start: start as u32,
             prefix_bytes: prefix_bytes as u32,
             messages: self.messages[start..]
@@ -573,6 +590,11 @@ struct Operation {
 }
 
 impl Operation {
+    fn awaiting_ack(&self) -> bool {
+        matches!(self.stage, Stage::Input { .. } | Stage::NewTerminal { .. })
+            || (self.request.tool == Tool::EditFile && matches!(self.stage, Stage::File { .. }))
+    }
+
     // Acknowledgements survive cancellation, missing frames and oversized observations.
     fn respond(self, observation: io::Result<Value>) {
         let facts = match self.stage {
@@ -678,6 +700,7 @@ impl Agent {
                     old_text: serde_json::from_value(input["old_text"].take())?,
                     new_text: serde_json::from_value(input["new_text"].take())?,
                 },
+                Tool::FileVersion => FileOperation::Version,
                 _ => return client.refresh_screen().map(|()| Stage::Refresh),
             };
             client.send(Action::AgentFile {
@@ -818,8 +841,9 @@ impl Agent {
                         "path":path.to_str(),"truncated":truncated,
                         "matches":matches.into_iter().map(|found| json!({"path":found.path.to_str(),"line":found.line,"text":found.text})).collect::<Vec<_>>(),
                     }),
-                    FileResult::Edited { mut change } => {
-                        let result = json!({"path":change.path.to_str(),"written":true});
+                    FileResult::Version { base } => json!({"base":base}),
+                    FileResult::Edited { mut change, base } => {
+                        let result = json!({"path":change.path.to_str(),"written":true,"base":base});
                         if change.added != 0 || change.removed != 0 {
                             change.turn = self.turn;
                             change.tool_id = std::mem::take(&mut operation.request.id);
@@ -963,6 +987,10 @@ impl Agent {
         let Some(mut operation) = self.operation.take() else {
             return;
         };
+        if operation.awaiting_ack() {
+            self.operation = Some(operation);
+            return;
+        }
         if matches!(operation.stage, Stage::Refresh)
             && operation.request.check().is_ok()
             && !client.screen_stale()
@@ -1093,6 +1121,35 @@ fn read_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_explicit_settings_commands_configure_the_conversation() {
+        let mut agent = Agent::default();
+        for input in ["/model deepseek-pro", "/effort high"] {
+            let (command, arg) = settings_command(input).unwrap();
+            agent.configure(command, arg).unwrap();
+        }
+        assert_eq!(agent.settings.model, "deepseek-pro");
+        assert_eq!(agent.settings.effort.as_deref(), Some("high"));
+        assert!(agent.messages.is_empty());
+        assert_eq!(settings_command("/model"), Some(("/model", "")));
+        assert_eq!(
+            settings_command("/model local/id"),
+            Some(("/model", "local/id"))
+        );
+        for prompt in [
+            "/deepseek-flash",
+            "/gpt-5.4",
+            "/",
+            "/tmp",
+            "/tmp/data",
+            "/deepseek-pro explain",
+            "/model local/id\ncode",
+            "use /fast",
+        ] {
+            assert_eq!(settings_command(prompt), None, "{prompt}");
+        }
+    }
 
     #[test]
     fn long_tool_loops_keep_the_current_user_message() {

@@ -144,28 +144,37 @@ Set `LLMUX_BASE_URL` and `LLMUX_API_KEY` in the launch environment, or configure
 agent_base_url = "https://gateway.example/openai"
 agent_key_file = "/absolute/path/to/private/llmux.key"
 agent_model = "deepseek-flash"
+agent_max_retries = 3
+agent_auto_compact_tokens = 800_000
 ```
 
 Replace the example URL and path. The key file must be private (`chmod 600`) and contain only the key. nextty uses it only with the configured base URL. Environment variables take precedence. Keep keys out of arguments and version control. Use a Responses base URL or an `/anthropic` base for Messages. Explicit `/responses` and `/messages` endpoints work too. nextty uses the selected protocol without probing another.
 
 **In the workspace**, press `Alt+a` and ask about a command that just ran. Each message you send includes the selected pane’s screen and a list of panes. The agent can read retained output or the live screen. If you type in a pane after the agent reads it, nextty rejects agent input based on the old state. The agent decides what to inspect and how to verify the result.
 
-**From the command line**, use the same [agent core](docs/agent/architecture.md) in the current directory without a window or workspace daemon. It does not attach to your running panes.
+The panel and CLI continue until the agent answers, needs your input or is stopped. `agent_auto_compact_tokens` sets the estimated **current context** size at which Nextty compacts history (default: 800,000 tokens). Lower it for smaller models to leave space for tool results and replies. Nextty omits older complete exchanges from the next request, keeping all active user instructions, unresolved actions and the latest exchange. The local journal stays intact.
+
+This is not a cumulative spending limit. Long tasks and retries can incur additional charges. Set a spending limit with your provider if needed.
+
+For a temporary disconnect, rate limit or service outage, the panel and CLI retry only the current model request, not commands or writes. `agent_max_retries` sets the number of extra attempts per request (0–10, default 3, 0 disables retries). An explicit output-token cutoff can use the same retries to raise the output allowance, up to 16,384 tokens. If the provider explicitly rejects an oversized context, Nextty retries with a smaller history when possible. Authentication, other parameter and billing quota errors surface immediately.
+
+**From the command line**, use the same [agent core](docs/agent/architecture.md) in the current directory without a window or workspace daemon. The CLI does not attach to your running panes.
 
 ```sh
 nextty agent 'Run the project tests and explain any failures'
 nextty agent resume SESSION_ID 'Recheck the failing test'
 ```
 
-The answer goes to stdout; progress and the session ID go to stderr. Replace `SESSION_ID` with that ID and resume from the original project directory. The SQLite journal preserves completed tool results, not running shells. Interrupted writes with unknown outcomes are not automatically replayed.
+The answer goes to stdout; progress and the session ID go to stderr. Replace `SESSION_ID` with that ID and resume from the original project directory. The SQLite journal preserves completed tool results, not running shells. Interrupted writes with unknown outcomes are not automatically replayed. After a stop, blocked request or expired file monitor, include a message to continue. Without one, reopening only reports the recorded outcome.
 
 <details>
 <summary><strong>Follow a run, review a write or interrupt the agent</strong></summary>
 
+- **Switch conversations.** Click the current conversation in the agent header, or press `Shift+Tab` then `Enter` in the composer. A solid dot marks the current conversation in the compact dropdown. Choose a conversation with the mouse or use `↑` / `↓` and `Enter`. `Esc` cancels. Each conversation keeps its draft. Use `+` to start a new one.
 - **Follow a run.** Yellow, green and red dots mark pending, successful and failed calls. Select a tool row to expand it. Shell rows show elapsed time and exit status when known. A `monitor` row times the wait, not the command. A timeout does not stop the program.
-- **Review a write.** Click a `write` row or use `Tab` then `Enter`. The center shows the recorded diff without replacing your draft. `Esc` returns to that row. The summary counts cumulative `edit_file` operations, not a net Git diff or changes made by shell commands and manual edits.
-- **Check the result.** When a check tool is available, a tracked edit requires a passing check after the latest change. A zero exit code is evidence for that command, not proof that it tested the right thing.
-- **Send or rewind.** `Enter` sends; `Shift+Enter` adds a line. While busy, `Enter` leaves the draft unsent. Click the rewind arrow on one of your messages or press `Esc` twice for the latest one. Edit and resend with `Enter`, or cancel with `Esc`. Rewinding leaves the current draft and earlier file writes intact.
+- **Review a write.** Click a `write` row or use `Tab` then `Enter`. The center shows the recorded diff. `Esc` restores the previous view and returns to that row. The summary counts cumulative `edit_file` operations, not a net Git diff or changes made by shell commands and manual edits.
+- **Check the result.** Before answering, the agent rechecks tracked file versions. With command access it also needs a passing check after the latest change. A required check must pass even when nothing was edited. A zero exit code is evidence for that command, not proof that it tested the right thing.
+- **Send or rewind.** `Enter` sends; `Shift+Enter` adds a line. While the agent works, `Enter` adds an instruction to the same task and cancels the rest of the previous batch. If a submission is already pending, the draft stays in the composer. When idle, click the rewind arrow on one of your messages or press `Esc` twice for the latest one. Edit and resend with `Enter`, or cancel with `Esc`. Rewinding leaves the current draft and earlier file writes intact.
 - **Stop or leave.** In the composer, `Ctrl+C` clears a draft or stops the agent if empty. It does not interrupt the foreground program in your pane. Detaching leaves the workspace agent running. If the model connection drops, continue in the same conversation and inspect uncertain actions before retrying.
 
 The local `run` tool starts a separate noninteractive process. The panel’s `shell` uses an idle integrated prompt with its live environment. `input` interacts with the foreground program. A new terminal starts a fresh shell in the selected directory, not a copy of its jobs or functions.
@@ -175,7 +184,9 @@ The local `run` tool starts a separate noninteractive process. The panel’s `sh
 <details>
 <summary><strong>Models, local workers, Skills and MCP</strong></summary>
 
-Send `/model` to inspect settings or `/model MODEL_ID` to switch. Use `/effort` to cycle or `/effort auto|swarm|low|medium|high|xhigh|max` between turns. The default `auto` requests adaptive thinking on Messages and leaves effort to the provider on Responses. Rejected settings surface as errors, without a silent downgrade.
+Between turns, use `/model MODEL_ID` (for example, `/model deepseek-flash` or `/model provider/name`) to switch models. Send `/model` to view the current model and reasoning effort. Model and effort commands apply only to the current conversation, make no model request and leave attachments for the next message.
+
+Use `/effort` to cycle or `/effort auto|swarm|low|medium|high|xhigh|max` to choose a level. The default `auto` requests adaptive thinking on Messages and leaves effort to the provider on Responses. Rejected settings surface as errors, without a silent downgrade.
 
 ```sh
 nextty agent --effort swarm 'Implement and test the two independent parsers'

@@ -3,22 +3,173 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet, env, fs::File, io::Read, os::unix::fs::PermissionsExt, path::PathBuf,
-    time::Duration,
+    collections::HashSet,
+    env,
+    fs::File,
+    io::Read,
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
+    time::{Duration, SystemTime},
 };
-use tokio::sync::Mutex;
 
-const BUDGET: u64 = 262144;
-const OUTPUT: u64 = 4096;
+pub const OUTPUT: u64 = 4096;
+const MAX_OUTPUT: u64 = 16_384;
 const MODEL_IDLE: Duration = Duration::from_secs(180);
+
+pub enum Progress<'a> {
+    Text(&'a str),
+    Retry(String),
+}
+
+#[derive(Debug)]
+pub struct ContextFull(String);
+
+impl std::fmt::Display for ContextFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Debug)]
+struct OutputLimit(u64);
+
+impl std::fmt::Display for OutputLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Model response truncated at {} output tokens; no tools dispatched",
+            self.0
+        )
+    }
+}
+
+fn context_full(status: reqwest::StatusCode, data: &Value) -> bool {
+    if !status.is_success() && !matches!(status.as_u16(), 400 | 413 | 422) {
+        return false;
+    }
+    let error = &data["error"];
+    data["stop_reason"] == "model_context_window_exceeded"
+        || data["incomplete_details"]["reason"] == "context_length_exceeded"
+        || error["code"] == "context_length_exceeded"
+        || error["type"] == "context_length_exceeded"
+        || (error["type"] == "invalid_request_error"
+            && error["message"].as_str().is_some_and(|message| {
+                let message = message.to_ascii_lowercase();
+                message.contains("prompt is too long") || message.contains("maximum context length")
+            }))
+}
+
+#[derive(Debug)]
+struct Transient {
+    message: String,
+    after: Option<Duration>,
+}
+
+impl std::fmt::Display for Transient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+fn failure(message: String, retry: bool, after: Option<Duration>) -> anyhow::Error {
+    if retry {
+        anyhow::Error::msg(Transient { message, after })
+    } else {
+        anyhow::Error::msg(message)
+    }
+}
+
+fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let value = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if let Ok(seconds) = value.parse() {
+        return Some(Duration::from_secs(seconds));
+    }
+    Some(
+        httpdate::parse_http_date(value)
+            .ok()?
+            .duration_since(SystemTime::now())
+            .unwrap_or_default(),
+    )
+}
+
+fn transient_gateway_error(status: reqwest::StatusCode, error: &Value) -> bool {
+    let code = error["code"].as_str().or(error["type"].as_str());
+    match status.as_u16() {
+        408 | 500 | 502 | 503 | 504 | 529 => true,
+        429 => !matches!(
+            code,
+            Some("insufficient_quota" | "billing_hard_limit_reached")
+        ),
+        _ => {
+            status.is_success()
+                && matches!(
+                    code,
+                    Some(
+                        "server_error"
+                            | "api_error"
+                            | "overloaded_error"
+                            | "rate_limit_error"
+                            | "rate_limit_exceeded"
+                    )
+                )
+        }
+    }
+}
+
+#[test]
+fn rate_limits_are_not_billing_failures() {
+    let status = reqwest::StatusCode::TOO_MANY_REQUESTS;
+    assert!(transient_gateway_error(
+        status,
+        &json!({"type":"rate_limit_error"})
+    ));
+    assert!(!transient_gateway_error(
+        status,
+        &json!({"code":"insufficient_quota"})
+    ));
+    assert!(!transient_gateway_error(
+        reqwest::StatusCode::UNAUTHORIZED,
+        &Value::Null
+    ));
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("retry-after", "13".parse().unwrap());
+    assert_eq!(retry_after(&headers), Some(Duration::from_secs(13)));
+    headers.insert(
+        "retry-after",
+        "Sun, 06 Nov 1994 08:49:37 GMT".parse().unwrap(),
+    );
+    assert_eq!(retry_after(&headers), Some(Duration::ZERO));
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Call {
     pub id: String,
     pub name: String,
     pub args: Value,
 }
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+pub struct PromptSize {
+    bytes: u64,
+    tokens: u64,
+}
+
+impl PromptSize {
+    pub fn estimate(self, bytes: usize) -> u64 {
+        // Only the appended portion is unknown. After a window change estimate afresh.
+        let added = (bytes as u64).saturating_sub(self.bytes);
+        self.tokens.saturating_add(added.div_ceil(3))
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Reply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<PromptSize>,
     pub calls: Vec<Call>,
     pub text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -56,6 +207,7 @@ impl Reply {
             .as_array_mut()
             .context("missing response.output")?;
         let mut reply = Self {
+            prompt: None,
             calls: vec![],
             text: String::new(),
             output: std::mem::take(output),
@@ -129,35 +281,47 @@ async fn response_json(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|s| s.split(';').next() == Some("text/event-stream"));
     if !event_stream {
-        return response
-            .json()
+        let bytes = response
+            .bytes()
             .await
-            .map_err(reqwest::Error::without_url)
-            .context("invalid model response JSON");
+            .map_err(reqwest::Error::without_url)?;
+        return serde_json::from_slice(&bytes).context("invalid model response JSON");
     }
     let mut message = crate::messages::Stream::default();
     let mut pending = Vec::new();
     let mut data = String::new();
-    while let Some(chunk) = response
+    'stream: while let Some(chunk) = response
         .chunk()
         .await
         .map_err(reqwest::Error::without_url)?
     {
+        // The buffered tail was already scanned. Large final events can span
+        // many chunks, including chunks split in the middle of a UTF-8 scalar.
+        let offset = pending.len();
         pending.extend_from_slice(&chunk);
         let mut used = 0;
-        while let Some(end) = pending[used..].iter().position(|&b| b == b'\n') {
-            let line = std::str::from_utf8(&pending[used..used + end])?.trim_end_matches('\r');
-            used += end + 1;
+        for (i, &byte) in chunk.iter().enumerate() {
+            if byte != b'\n' {
+                continue;
+            }
+            let line = std::str::from_utf8(&pending[used..offset + i])?.trim_end_matches('\r');
+            used = offset + i + 1;
             if let Some(value) = line.strip_prefix("data:") {
                 data.push_str(value.trim_start_matches(' '));
                 data.push('\n');
             } else if line.is_empty() && !data.is_empty() {
-                ensure!(
-                    data.trim() != "[DONE]",
-                    "Model stream ended without a final response"
-                );
+                if data.trim() == "[DONE]" {
+                    break 'stream;
+                }
                 let mut event: Value = serde_json::from_str(&data)?;
                 data.clear();
+                if event["type"] == "error" {
+                    return Ok(if messages {
+                        event
+                    } else {
+                        json!({"error": event})
+                    });
+                }
                 if messages {
                     if let Some(completed) = message.event(event, delta)? {
                         return Ok(completed);
@@ -171,21 +335,21 @@ async fn response_json(
                     Some("response.completed" | "response.failed" | "response.incomplete") => {
                         return Ok(event["response"].take());
                     }
-                    Some("error") => bail!(
-                        "Responses stream failed: {}: {}",
-                        event["code"],
-                        event["message"]
-                    ),
                     _ => (),
                 }
             }
         }
         pending.drain(..used);
     }
-    if messages {
-        bail!("Messages stream disconnected before message_stop");
-    }
-    bail!("Responses stream disconnected before completion")
+    Err(std::io::Error::new(
+        std::io::ErrorKind::UnexpectedEof,
+        if messages {
+            "Messages stream disconnected before message_stop"
+        } else {
+            "Responses stream disconnected before completion"
+        },
+    )
+    .into())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,7 +388,7 @@ pub struct Model {
     url: reqwest::Url,
     key: String,
     store: Store,
-    used: Mutex<u64>,
+    max_retries: u8,
 }
 
 #[derive(Serialize)]
@@ -247,7 +411,7 @@ impl Model {
         base: Option<String>,
         key_file: Option<PathBuf>,
         store: Store,
-        used: u64,
+        max_retries: u8,
     ) -> Result<Self> {
         let env_base = env::var("LLMUX_BASE_URL").ok();
         let selected = env_base
@@ -296,6 +460,7 @@ impl Model {
         ensure!(!key.is_empty(), "llmux API key is empty");
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .connect_timeout(Duration::from_secs(30))
             .tcp_user_timeout(MODEL_IDLE)
             .read_timeout(MODEL_IDLE)
@@ -306,81 +471,147 @@ impl Model {
             url,
             key,
             store,
-            used: Mutex::new(used),
+            max_retries,
         })
     }
     pub fn messages(&self) -> bool {
         self.url.path().ends_with("/messages")
     }
-    pub async fn request(
+    pub fn body(
         &self,
-        task: &str,
         instructions: &str,
         input: &[Value],
         tools: &[Value],
-        mut publish: impl FnMut(&str) + Send,
-    ) -> Result<Reply> {
+        output: u64,
+    ) -> Result<Vec<u8>> {
         let effort = self.settings.effort.as_deref().filter(|s| *s != "swarm");
-        let messages = self.messages();
-        let (bytes, request) = if messages {
-            (
-                crate::messages::body(
-                    &self.settings.model,
-                    effort,
-                    instructions,
-                    input,
-                    tools,
-                    OUTPUT,
-                )?,
-                self.client
-                    .post(self.url.clone())
-                    .header("x-api-key", &self.key)
-                    .header("anthropic-version", "2023-06-01"),
-            )
-        } else {
-            (
-                serde_json::to_vec(&Responses {
-                    include: ["reasoning.encrypted_content"],
-                    input,
-                    instructions,
-                    max_output_tokens: OUTPUT,
-                    model: &self.settings.model,
-                    reasoning: effort
-                        .filter(|level| *level != "auto")
-                        .map(|level| json!({"effort":level})),
-                    store: false,
-                    stream: true,
-                    tools,
-                })?,
-                self.client.post(self.url.clone()).bearer_auth(&self.key),
-            )
-        };
-        // Input bytes are a conservative allowance, not a tokenizer or billed usage.
-        let reserved = bytes.len() as u64 + OUTPUT;
-        let request = request
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(bytes);
-        let seq = {
-            let mut used = self.used.lock().await;
-            ensure!(
-                *used + reserved <= BUDGET,
-                "session budget exhausted (used/reserved {used}, next reservation {reserved})"
+        if self.messages() {
+            return crate::messages::body(
+                &self.settings.model,
+                effort,
+                instructions,
+                input,
+                tools,
+                output,
             );
-            *used += reserved;
-            self.store
-                .record(task, "Reserve", None, json!(reserved))
-                .await?
+        }
+        Ok(serde_json::to_vec(&Responses {
+            include: ["reasoning.encrypted_content"],
+            input,
+            instructions,
+            max_output_tokens: output,
+            model: &self.settings.model,
+            reasoning: effort
+                .filter(|level| *level != "auto")
+                .map(|level| json!({"effort":level})),
+            store: false,
+            stream: true,
+            tools,
+        })?)
+    }
+
+    fn post(&self, bytes: Vec<u8>) -> Result<reqwest::Request> {
+        let request = self.client.post(self.url.clone());
+        let request = if self.messages() {
+            request
+                .header("x-api-key", &self.key)
+                .header("anthropic-version", "2023-06-01")
+        } else {
+            request.bearer_auth(&self.key)
         };
-        let response = request.send().await.map_err(|e| {
+        Ok(request
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(bytes)
+            .build()
+            .map_err(reqwest::Error::without_url)?)
+    }
+
+    pub async fn request(
+        &self,
+        task: &str,
+        initial: Vec<u8>,
+        build: impl Fn(u64) -> Result<Vec<u8>>,
+        mut publish: impl FnMut(Progress<'_>) + Send,
+    ) -> Result<Reply> {
+        let mut output = OUTPUT;
+        let mut request = self.post(initial)?;
+        let mut retries = 0;
+        loop {
+            let attempt = request.try_clone().expect("in-memory request body");
+            let result = self
+                .attempt(task, attempt, output, |text| publish(Progress::Text(text)))
+                .await;
+            let Err(error) = result else { return result };
+            if retries >= self.max_retries {
+                return Err(error);
+            }
+            if error.is::<OutputLimit>() && output < MAX_OUTPUT {
+                output *= 2;
+                retries += 1;
+                publish(Progress::Retry(format!(
+                    "Response truncated; retry {retries}/{} with {output} output tokens",
+                    self.max_retries
+                )));
+                request = self.post(build(output)?)?;
+                continue;
+            }
+            let Some(transient) = error.downcast_ref::<Transient>() else {
+                return Err(error);
+            };
+            let delay = transient
+                .after
+                .unwrap_or_else(|| Duration::from_secs((1 << retries.min(5)).min(30)));
+            if delay > Duration::from_secs(300) {
+                return Err(error.context(format!(
+                    "Retry-After {}s exceeds the 5 minute automatic wait limit",
+                    delay.as_secs()
+                )));
+            }
+            retries += 1;
+            publish(Progress::Retry(format!(
+                "Model retry {retries}/{} in {}s",
+                self.max_retries,
+                delay.as_secs()
+            )));
+            tokio::time::sleep(delay).await;
+        }
+    }
+
+    async fn attempt(
+        &self,
+        task: &str,
+        request: reqwest::Request,
+        output: u64,
+        mut publish: impl FnMut(&str),
+    ) -> Result<Reply> {
+        let bytes = request
+            .body()
+            .and_then(reqwest::Body::as_bytes)
+            .expect("in-memory request body")
+            .len() as u64;
+        let reserved = bytes + output;
+        let seq = self.store.reserve(task, reserved).await?;
+        let response = self.client.execute(request).await.map_err(|e| {
             let phase = if e.is_connect() {
                 "could not connect to the model gateway"
             } else {
                 "did not receive model response headers"
             };
-            anyhow::Error::new(e.without_url())
-                .context(format!("Model {}: {phase}. Continue in the same session; no tools dispatched from this response", self.settings.model))
+            let retry = e.is_timeout() || e.is_connect() || e.is_request();
+            let detail = format!("{:#}", anyhow::Error::new(e.without_url()));
+            failure(
+                format!(
+                    "Model {}: {phase}: {}. No tools dispatched from this response.",
+                    self.settings.model,
+                    detail.replace(&self.key, "[redacted]")
+                ),
+                retry,
+                None,
+            )
         })?;
         let status = response.status();
+        let after = retry_after(response.headers());
+        let messages = self.messages();
         let data = if !status.is_success() {
             response
                 .text()
@@ -391,18 +622,27 @@ impl Model {
             response_json(response, messages, &mut publish).await
         }
         .map_err(|e| {
-            let detail = if e
-                .downcast_ref::<reqwest::Error>()
-                .is_some_and(|e| e.is_timeout())
-            {
+            let network = e.downcast_ref::<reqwest::Error>();
+            let retry = if status.is_success() {
+                network.is_some()
+                    || e.downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof)
+            } else {
+                transient_gateway_error(status, &Value::Null)
+            };
+            let detail = if network.is_some_and(|e| e.is_timeout()) {
                 format!("timed out reading model data: {e:#}")
             } else {
                 format!("{e:#}")
             };
-            anyhow::anyhow!(
-                "Model {}, HTTP {status}: {}. No tools dispatched from this response.",
-                self.settings.model,
-                detail.replace(&self.key, "[redacted]")
+            failure(
+                format!(
+                    "Model {}, HTTP {status}: {}. No tools dispatched from this response.",
+                    self.settings.model,
+                    detail.replace(&self.key, "[redacted]")
+                ),
+                retry,
+                after,
             )
         })?;
         let mut usage = data["usage"].clone();
@@ -414,34 +654,72 @@ impl Model {
         {
             usage["total_tokens"] = json!(
                 input
-                    + output
-                    + usage["cache_read_input_tokens"].as_u64().unwrap_or(0)
-                    + usage["cache_creation_input_tokens"].as_u64().unwrap_or(0)
+                    .saturating_add(output)
+                    .saturating_add(usage["cache_read_input_tokens"].as_u64().unwrap_or(0))
+                    .saturating_add(usage["cache_creation_input_tokens"].as_u64().unwrap_or(0))
             );
         }
-        self.store.record(task,"Usage",Some(&seq.to_string()),json!({"reserved":reserved,"requested_model":self.settings.model,"model":data["model"],"usage":usage,"status":if messages{&data["stop_reason"]}else{&data["status"]},"http":status.as_u16()})).await?;
-        if let Some(total) = usage["total_tokens"].as_u64() {
-            let mut used = self.used.lock().await;
-            *used = *used - reserved + total;
-        }
-        if !status.is_success() || !data["error"].is_null() {
+        let prompt = usage["total_tokens"]
+            .as_u64()
+            .map(|n| n.saturating_sub(usage["output_tokens"].as_u64().unwrap_or(0)))
+            .or_else(|| usage["input_tokens"].as_u64())
+            .filter(|&tokens| tokens > 0)
+            .map(|tokens| PromptSize { bytes, tokens });
+        self.store
+            .settle(
+                task,
+                seq,
+                json!({
+                    "reserved": reserved, "requested_model": self.settings.model,
+                    "model": data["model"], "usage": usage, "http": status.as_u16(),
+                    "status": if messages { &data["stop_reason"] } else { &data["status"] }
+                }),
+            )
+            .await?;
+        let full = context_full(status, &data);
+        if full || !status.is_success() || !data["error"].is_null() {
             let message = data["error"]["message"]
                 .as_str()
                 .or(data["error"].as_str())
                 .or(data["message"].as_str())
                 .map(str::to_owned)
-                .unwrap_or_else(|| data.to_string());
-            bail!(
+                .unwrap_or_else(|| {
+                    if full {
+                        "model context window exceeded".into()
+                    } else {
+                        data.to_string()
+                    }
+                });
+            let detail = format!(
                 "Model {} (effort {}), HTTP {status}: {}",
                 self.settings.model,
-                effort.unwrap_or("upstream default"),
+                self.settings
+                    .effort
+                    .as_deref()
+                    .unwrap_or("upstream default"),
                 message.replace(&self.key, "[redacted]")
             );
+            if full {
+                return Err(anyhow::Error::msg(ContextFull(detail)));
+            }
+            return Err(failure(
+                detail,
+                transient_gateway_error(status, &data["error"]),
+                after,
+            ));
         }
-        if messages {
-            crate::messages::reply(data)
+        if data["stop_reason"] == "max_tokens"
+            || (data["status"] == "incomplete"
+                && data["incomplete_details"]["reason"] == "max_output_tokens")
+        {
+            return Err(anyhow::Error::msg(OutputLimit(output)));
+        }
+        let mut reply = if messages {
+            crate::messages::reply(data)?
         } else {
-            Reply::parse(data)
-        }
+            Reply::parse(data)?
+        };
+        reply.prompt = prompt;
+        Ok(reply)
     }
 }

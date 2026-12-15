@@ -32,6 +32,7 @@ pub type PaneId = u64;
 pub type TabId = u64;
 // Requests can outlive their workspace, so a new pane must not reuse its identity.
 static NEXT_PANE: AtomicU64 = AtomicU64::new(1);
+const MAX_PENDING_FILES: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Axis {
@@ -168,6 +169,7 @@ pub struct AgentRecovery {
 pub struct AgentModelPatch {
     pub session: u64,
     pub busy: bool,
+    pub settings: nextty_agent_core::ModelSettings,
     pub start: u32,
     pub prefix_bytes: u32,
     pub messages: Vec<AgentMessage>,
@@ -2167,20 +2169,19 @@ fn workspace_action(
             path,
             operation,
         } => {
-            if !clients[index].agent {
-                clients[index].respond(Response::AgentFile {
-                    request,
-                    result: Err("File access requires the workspace Agent owner".into()),
-                });
-                return Ok(());
-            }
-            let path = pane_ref(workspace, pane).and_then(|pane| {
-                if path.is_absolute() {
-                    return Ok(path);
-                }
-                let directory = pane.terminal.current_directory();
-                Ok(directory.ok_or("pane directory is unknown")?.join(path))
-            });
+            let path = if !clients[index].agent {
+                Err("File access requires the workspace Agent owner")
+            } else if clients[index].files.len() >= MAX_PENDING_FILES {
+                Err("too many pending file requests")
+            } else {
+                pane_ref(workspace, pane).and_then(|pane| {
+                    if path.is_absolute() {
+                        return Ok(path);
+                    }
+                    let directory = pane.terminal.current_directory();
+                    Ok(directory.ok_or("pane directory is unknown")?.join(path))
+                })
+            };
             match path {
                 Ok(path) => clients[index].files.push_back(FileJob {
                     source: RequestSource {
@@ -2454,6 +2455,7 @@ fn workspace_action(
             }
             model.session = patch.session;
             model.busy = patch.busy;
+            model.settings.clone_from(&patch.settings);
             model.changes_omitted = patch.changes_omitted;
             for client in agent_subscribers(clients, &workspace.name) {
                 client.respond(Response::Agent(AgentEvent::Model(patch.clone())));

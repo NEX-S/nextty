@@ -6,7 +6,11 @@ Run from the nextty repository root:
 cargo test --locked --workspace
 cargo build --release --locked
 ./target/release/nextty agent --help
+python3 -B references/agents/receipt_probe.py
+python3 -B tools/agent_steer_eval.py
 ```
+
+The [receipt probe](../../references/agents/receipt_probe.py) compares the real file and required command with the recorded answer. An exit code of zero alone is not a pass. The [steering probe](../../tools/agent_steer_eval.py) drives a real PTY against a loopback provider. It checks input during a file monitor, a model stream and a terminal wait, including journal boundaries and obsolete writes.
 
 ## Where to make a change
 
@@ -49,6 +53,8 @@ In the real TUI, `/model` and `/effort` settings made no model request. Changing
 
 On 2026-12-04, `python3 tools/latency.py agent` exercised the existing 10,761,280-byte Linux release binary in a temporary HOME with a loopback Responses fixture holding a request open. Across 80 input probes from the outer PTY through the frontend and daemon to the child's raw read, **p50 0.24 ms, p95 0.43 ms, p99 0.52 ms**. It did not measure rendering, model latency, worker throughput or SSH. Reuse the same fixture, binary build settings and workload for a before/after comparison; one run is not a service-level guarantee.
 
-Keep the current ownership split unless measurement identifies the bottleneck: one async session loop per panel conversation, the poll/eventfd owner for pane I/O, one blocking SQLite writer per open session, and owned subprocesses for commands. Two child model requests can overlap on the same runtime. Do not add a thread per child or a global worker pool to speed up network waits. Two places worth measuring under a real workload are [full event reconstruction](../../agent-core/src/session.rs) at the start of each drive and [stream updates](../../src/agent/harness.rs) when several conversations produce output together. Measure reconstruction time and peak RSS on a long recorded session, and input p95 under concurrent streams. Keep a narrower query, coalescing or bounded queue only if the measured cost falls without losing committed results, cancellation or input responsiveness. Compare task acceptance and total tokens separately; do not use input latency as a proxy for either.
+Keep the current ownership split unless measurement identifies the bottleneck: one async session loop per panel conversation, the poll/eventfd owner for pane I/O, one blocking SQLite writer per open session, and owned subprocesses for commands. Two child model requests can overlap on the same runtime.
+
+A [session](../../agent-core/src/session.rs) reuses the state of a successful drive. After an interruption, rewind or reopen it reconstructs that state from committed events. Compare the next request with and without reopening on both protocols. Cancel while a usage receipt is queued and check that exactly one receipt matches its reservation in the journal. Measure long-session latency and peak RSS separately from [input latency during streaming](../../src/agent/harness.rs), task acceptance and total tokens.
 
 [Current architecture](architecture.md) · [Research methods and limitations](research/README.md)

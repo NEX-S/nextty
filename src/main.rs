@@ -214,6 +214,8 @@ fn agent_cli(
         resume,
         base_url: (!config.agent_base_url.is_empty()).then_some(config.agent_base_url),
         key_file: config.agent_key_file,
+        max_retries: config.agent_max_retries,
+        auto_compact_tokens: Some(config.agent_auto_compact_tokens),
         settings: nextty_agent_core::ModelSettings::configured(&config.agent_model),
         ..Default::default()
     };
@@ -270,7 +272,7 @@ fn help() {
     );
 
     println!(
-        "\nAlt+a            Toggle Agent chat\nAgent editor: Enter sends, Shift+Enter inserts a newline, Ctrl+A selects all.\nClick a user message's rewind arrow to edit it in place, or press Esc twice for the latest message. Enter resends; Esc cancels.\nCtrl+C clears input; when empty, stops the Agent. Ctrl+h/j/k/l navigates input and prompt history."
+        "\nAlt+a            Toggle Agent chat\nAgent input: Shift+Tab then Enter opens conversations.\nEnter sends, Shift+Enter inserts a newline, Ctrl+A selects all.\nClick a user message's rewind arrow to edit it in place, or press Esc twice for the latest message. Enter resends; Esc cancels.\nCtrl+C clears input; when empty, stops the Agent. Ctrl+h/j/k/l navigates input and prompt history."
     );
 
     println!(

@@ -873,14 +873,14 @@ impl Ui {
 
     /// A popup that takes every key and click until dismissed.
     pub fn modal(&self) -> bool {
-        self.close_prompt.is_some()
+        self.close_prompt.is_some() || self.agent_picker_open()
     }
 
     /// The panel that receives typed input, in order of precedence; `None` is the terminal.
     pub fn input_target(&self) -> Option<InputTarget> {
         let session = self.agent.active();
         let agent = InputTarget::Agent(session.id, session.rewind_turn());
-        if session.context.preview.is_some() {
+        if session.context.preview.is_some() || self.agent_picker_open() {
             Some(agent)
         } else if self.search.open {
             Some(InputTarget::Search)
@@ -1596,7 +1596,7 @@ impl Ui {
         let mut detail = String::new();
         let mut hint = "";
         let target = match self.input_target() {
-            _ if self.modal() => "Confirm",
+            _ if self.close_prompt.is_some() => "Confirm",
             Some(InputTarget::Search) => {
                 hint = "Esc Back";
                 "Search"

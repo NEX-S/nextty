@@ -386,12 +386,19 @@ fn frontend_with_text(host: WindowSize, rows: u16) -> (Frontend, crate::wire::Pe
 }
 
 #[test]
-fn busy_draft_feedback_fits_a_narrow_footer() {
+fn busy_send_accepts_one_followup_and_reports_a_full_slot_in_a_narrow_footer() {
     let (client, _peer) = pair(&[(1, "shell", TabActivity::Idle)], None);
     let mut frontend = Frontend::new(client, size(40, 18), Config::default()).unwrap();
     frontend.input(Input::Alt(b'a')).unwrap();
     frontend.ui.agent.active_mut().model.busy = true;
+    frontend.panel_bytes("保留制表符\r".as_bytes()).unwrap();
+    assert!(
+        matches!(frontend.ui.agent.active().model.pending.as_slice(),
+        [crate::workspace::AgentRequest::Send(send)] if send.input == "保留制表符")
+    );
     frontend.panel_bytes("中文草稿\r".as_bytes()).unwrap();
+    assert_eq!(frontend.ui.agent.active().model.pending.len(), 1);
+    assert_eq!(frontend.ui.agent.active().composer.input, "中文草稿");
     let bar = frontend.ui.footer(&frontend.client, 40, None);
     assert!(bar.texts.iter().any(|t| t.text.contains("draft not sent")));
 }

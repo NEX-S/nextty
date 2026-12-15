@@ -24,6 +24,8 @@ pub struct Config {
     pub agent_key_file: Option<PathBuf>,
     pub agent_model: String,
     pub agent_profile: String,
+    pub agent_max_retries: u8,
+    pub agent_auto_compact_tokens: u64,
 }
 
 impl Default for Config {
@@ -41,6 +43,8 @@ impl Default for Config {
             agent_key_file: None,
             agent_model: String::new(),
             agent_profile: String::new(),
+            agent_max_retries: 3,
+            agent_auto_compact_tokens: nextty_agent_core::DEFAULT_AUTO_COMPACT_TOKENS,
         }
     }
 }
@@ -136,6 +140,24 @@ impl Config {
             }
             "agent_model" => self.agent_model = string()?.to_owned(),
             "agent_profile" => self.agent_profile = string()?.to_owned(),
+            "agent_auto_compact_tokens" => {
+                let tokens = number(key, value)?;
+                if quoted || tokens == 0 {
+                    return Err(io::Error::other(
+                        "agent_auto_compact_tokens must be a positive integer",
+                    ));
+                }
+                self.agent_auto_compact_tokens = tokens;
+            }
+            "agent_max_retries" => {
+                let retries = number(key, value)?;
+                if quoted || retries > 10 {
+                    return Err(io::Error::other(
+                        "agent_max_retries must be an integer from 0 to 10",
+                    ));
+                }
+                self.agent_max_retries = retries;
+            }
             // Old Messages endpoints are not Responses endpoints. Existing terminal configs
             // still load, but no credential or request is ever sent to a legacy endpoint.
             "base_url" | "model" => {
@@ -205,6 +227,28 @@ mod tests {
         );
         assert_eq!(config.font_size_px, 20.);
         assert_eq!(config.history_limit_bytes, 1000);
+    }
+
+    #[test]
+    fn context_threshold_is_a_positive_token_count() {
+        let config = Config::parse("agent_auto_compact_tokens = 48_000").unwrap();
+        assert_eq!(Config::default().agent_auto_compact_tokens, 800_000);
+        assert_eq!(config.agent_auto_compact_tokens, 48_000);
+        for value in ["0", "-1", "0.5", "'800000'", "800k"] {
+            assert!(Config::parse(&format!("agent_auto_compact_tokens = {value}")).is_err());
+        }
+    }
+
+    #[test]
+    fn retries_are_optional_and_bounded() {
+        assert_eq!(Config::default().agent_max_retries, 3);
+        for value in [0, 1, 10] {
+            let config = Config::parse(&format!("agent_max_retries = {value}")).unwrap();
+            assert_eq!(config.agent_max_retries, value);
+        }
+        for value in ["-1", "11", "1.5", "'2'"] {
+            assert!(Config::parse(&format!("agent_max_retries = {value}")).is_err());
+        }
     }
 
     #[test]

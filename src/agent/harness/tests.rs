@@ -441,6 +441,8 @@ fn committed_file_diff_keeps_its_tool_identity_without_expanding_model_result() 
     let (request, receiver) = tool_request(Tool::EditFile, 7, edit);
     let stage = Stage::File { id: 42 };
     agent.operation = Some(Operation { request, stage });
+    agent.close(&mut client).unwrap();
+    agent.advance(&mut client);
     let change = AgentChange {
         path: "a.rs".into(),
         added: 1,
@@ -448,9 +450,13 @@ fn committed_file_diff_keeps_its_tool_identity_without_expanding_model_result() 
         diff: "@@ -1 +1 @@\n-old\n+new\n".into(),
         ..AgentChange::default()
     };
+    let base = nextty_agent_core::files::version(b"new\n");
     let edited = &mut Response::AgentFile {
         request: 42,
-        result: Ok(FileResult::Edited { change }),
+        result: Ok(FileResult::Edited {
+            change,
+            base: base.clone(),
+        }),
     };
     agent.handle_event(edited, &mut client);
     assert!(agent.dirty);
@@ -461,5 +467,8 @@ fn committed_file_diff_keeps_its_tool_identity_without_expanding_model_result() 
         (agent.changes[0].tool_id.as_str(), agent.changes[0].turn),
         ("test-edit", 5)
     );
-    assert_eq!(result(receiver), json!({"path":"a.rs","written":true}));
+    assert_eq!(
+        result(receiver),
+        json!({"path":"a.rs","written":true,"base":base})
+    );
 }

@@ -9,11 +9,11 @@ use crate::panel::{
 use crate::ui::{Effect, Focus, Pointer, Ui, WHEEL_LINES};
 use crate::width::{scalar_width, text_width};
 use crate::worker::Worker;
-use crate::workspace::ToolStatus;
 use crate::workspace::{
     Action, AgentChange, AgentDraft, AgentDrafts, AgentEvent, AgentMessage, AgentModelPatch,
     AgentRecovery, AgentRequest, AgentSend, Client, PaneId, Rect,
 };
+use crate::workspace::{AgentTool, ToolStatus};
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
@@ -23,11 +23,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const INPUT_LIMIT: usize = 64 * 1024;
+const SESSION_ROWS: usize = 10;
+const INPUT_PROMPT: &str = " > ";
 const REWIND_LABEL: &str = " ← ";
+const MARKED_INDENT: u16 = 3;
 
 #[derive(Default)]
 pub(crate) struct AgentView {
     pub busy: bool,
+    confirming_settings: bool,
+    awaiting_input: bool,
     pub messages: Vec<AgentMessage>,
     pub changes: Arc<Vec<AgentChange>>,
     pub changes_omitted: u32,
@@ -71,11 +76,24 @@ impl AgentView {
             || busy != self.busy
             || patch.changes.is_some()
             || patch.changes_omitted != self.changes_omitted;
+        if self.awaiting_input
+            && patch.messages.iter().any(|message| {
+                message.role == "You"
+                    && self
+                        .messages
+                        .last()
+                        .is_none_or(|last| message.turn > last.turn)
+            })
+        {
+            self.awaiting_input = false;
+        }
         patch.apply_messages(&mut self.messages)?;
         if let Some(changes) = &patch.changes {
             self.changes.clone_from(changes);
         }
         self.changes_omitted = patch.changes_omitted;
+        self.confirming_settings &= busy;
+        self.awaiting_input &= busy;
         self.busy = busy;
         Ok(redraw)
     }
@@ -197,7 +215,7 @@ fn editor(ui: &Ui, side: Rect) -> (Rect, EditorLines) {
     let max_rows = usize::from((side.rows / 3).clamp(1, 8));
     let columns = session.editor_columns(usize::from(side.cols.saturating_sub(2)));
     let layout = session.editor_layout(columns, max_rows);
-    let rows = layout.lines.len().max(3).min(max_rows) as u16;
+    let rows = layout.lines.len().max(2).min(max_rows) as u16;
     let y = (side.y + side.rows).saturating_sub(rows);
     (
         rect(side.x + 1, y, side.cols.saturating_sub(2), rows),
@@ -347,6 +365,9 @@ impl AgentPainter<'_> {
     fn draw_agent(&mut self, editor: Rect, editor_layout: EditorLines) -> io::Result<()> {
         let (side, p) = (self.side, self.palette);
         if side.cols < 12 || side.rows < 6 {
+            if self.ui.agent_picker_open() {
+                self.ui.dismiss_picker();
+            }
             self.frame
                 .text(side.x, side.y, side.cols, "Alt+a: close", p.foreground);
             return Ok(());
@@ -362,7 +383,6 @@ impl AgentPainter<'_> {
                 }
             }
             self.frame.hits.push((side, AgentAction::Output));
-            self.draw_agent_tabs(editor);
             let session = self.ui.agent.active();
             let attachments = (session.context.basket.len() as u16)
                 .min(3)
@@ -381,18 +401,22 @@ impl AgentPainter<'_> {
             if !files.is_empty() {
                 self.draw_changes(editor, chat_end + attachments, listed, &files);
             }
+            let border = if self.ui.file_over_agent {
+                ACCENT
+            } else {
+                p.user_bg
+            };
             let row = &mut self.frame.grid.rows[usize::from(editor.y - side.y - 1)];
-            row.cells.fill(crate::core::Cell {
+            let end = 1 + usize::from(editor.cols);
+            row.cells[1..end].fill(crate::core::Cell {
                 c: '─',
-                fg: rgb(p.user_bg),
+                fg: rgb(border),
                 bg: rgb(p.bg),
                 flags: Flags::default(),
             });
-            if side.x > 0 {
-                row.cells[0].c = '├';
-            }
-            row.used = row.cells.len();
+            row.used = end;
             self.draw_editor(editor, editor_layout);
+            self.draw_session_picker();
         }
         let hovered = self
             .pointer
@@ -404,11 +428,12 @@ impl AgentPainter<'_> {
             }
             let grid = &mut self.frame.grid;
             match action {
-                AgentAction::Session(_)
-                | AgentAction::Editor
-                | AgentAction::Output
-                | AgentAction::Copy(_) => (),
-                AgentAction::NewSession | AgentAction::ClosePanel | AgentAction::Rewind(_) => {
+                AgentAction::Editor | AgentAction::Output | AgentAction::Copy(_) => (),
+                AgentAction::Session(index) if index == self.ui.agent.current => (),
+                AgentAction::Session(_) | AgentAction::SessionPicker if focused == Some(action) => {
+                    grid.recolor(rect, p.selection_bg)
+                }
+                AgentAction::NewSession | AgentAction::Rewind(_) => {
                     recolor_text(grid, rect, p.foreground)
                 }
                 AgentAction::CloseSession(_) => recolor_text(grid, rect, FAILED),
@@ -506,8 +531,9 @@ impl AgentPainter<'_> {
         let session = self.ui.agent.active();
         self.frame.chat = rect(editor.x, top, editor.cols, rows as u16);
         let mut ticking = false;
+        let gap = u16::from(total < rows);
         for (index, line) in session.lines.iter().enumerate().skip(first).take(rows) {
-            let y = top + (index - first) as u16;
+            let y = top + gap + (index - first) as u16;
             let indent = line.indent(&session.model.messages);
             if let Some(indent) = indent {
                 let row = rect(editor.x + indent, y, editor.cols - indent, 1);
@@ -534,12 +560,17 @@ impl AgentPainter<'_> {
                     let (dot, color) = match record.tool.as_ref().map(|t| t.status) {
                         Some(ToolStatus::Success) => ("●", green),
                         Some(ToolStatus::Failed) => ("●", red),
-                        Some(ToolStatus::Running) => ("○", 0xe8c66c),
+                        Some(ToolStatus::Running) => ("○", WARNING),
                         Some(ToolStatus::Interrupted | ToolStatus::TimedOut) | None => {
                             ("●", p.muted)
                         }
                     };
-                    self.frame.text(editor.x + 1, y, 1, dot, color);
+                    let expanded = record
+                        .id
+                        .as_ref()
+                        .is_some_and(|id| session.expanded_tools.contains(id));
+                    self.frame
+                        .text(editor.x + 1, y, 1, if expanded { "▾" } else { dot }, color);
                     let x = editor.x + 3;
                     let width = editor.cols.saturating_sub(3);
                     let name = tool_label(record);
@@ -568,37 +599,17 @@ impl AgentPainter<'_> {
                         }
                     } else {
                         let mut suffix = String::new();
-                        if let Some(t) = &record.tool {
-                            match t.status {
-                                ToolStatus::Failed => {
-                                    suffix = t.exit_code.filter(|&code| code != 0).map_or_else(
-                                        || "failed".into(),
-                                        |code| format!("exit {code}"),
-                                    )
-                                }
-                                ToolStatus::Interrupted => suffix = "stopped tracking".into(),
-                                ToolStatus::TimedOut => suffix = "wait timed out".into(),
-                                ToolStatus::Success
-                                    if t.name == "terminal_read" && t.exit_code == Some(0) =>
-                                {
-                                    suffix = "exit 0".into()
-                                }
-                                _ => (),
-                            }
-                            if let Some(ms) = t.elapsed() {
-                                ticking |= t.status == ToolStatus::Running;
-                                if !suffix.is_empty() {
-                                    suffix.push(' ');
-                                }
-                                if t.name == "terminal_read" && t.status != ToolStatus::TimedOut {
-                                    suffix.push_str("wait ");
-                                }
-                                suffix.push_str(&format!("{:.1}s", ms as f64 / 1000.));
+                        let mut ink = p.muted;
+                        if let Some(tool) = &record.tool {
+                            let available =
+                                usize::from(width).saturating_sub(text_width(name).min(8) + 1);
+                            suffix = tool_suffix(tool, available);
+                            if tool.status == ToolStatus::Running {
+                                ink = WARNING;
+                                ticking |= !suffix.is_empty();
                             }
                         }
-                        let tail =
-                            (text_width(&suffix) as u16 + u16::from(!suffix.is_empty())).min(width);
-                        let cols = width - tail;
+                        let cols = width - suffix.len() as u16 - u16::from(!suffix.is_empty());
                         self.frame.text(
                             x,
                             y,
@@ -606,8 +617,9 @@ impl AgentPainter<'_> {
                             &crate::width::fit_middle(name, cols),
                             p.foreground,
                         );
-                        if tail != 0 {
-                            self.frame.text(x + cols + 1, y, tail - 1, &suffix, p.muted);
+                        if !suffix.is_empty() {
+                            self.frame
+                                .text(x + cols + 1, y, suffix.len() as u16, &suffix, ink);
                         }
                         self.frame
                             .hit(editor.x, y, editor.cols, AgentAction::Tool(message));
@@ -626,6 +638,8 @@ impl AgentPainter<'_> {
                         crate::panel::ACCENT
                     } else if record.role == "Error" {
                         p.error
+                    } else if record.role == "Retry" {
+                        WARNING
                     } else if record.id.is_some() {
                         p.muted
                     } else {
@@ -634,7 +648,18 @@ impl AgentPainter<'_> {
                     let text = session.message_text(message);
                     let mut x = editor.x + message_indent(record);
                     let grid = &mut self.frame.grid;
-                    grid.text(editor.x, y, editor.cols, "", p.foreground, background);
+                    grid.text(
+                        editor.x + 1,
+                        y,
+                        editor.cols - 1,
+                        "",
+                        p.foreground,
+                        background,
+                    );
+                    if user {
+                        let (green, _) = crate::panel::diff_colors(p.foreground);
+                        grid.text(editor.x + 1, y, 1, "▎", green, background);
+                    }
                     if let Some(document) = session.markdown(message) {
                         for (span, style) in document.spans(range.clone()) {
                             let columns = text_width(&text[span.clone()]) as u16;
@@ -707,7 +732,7 @@ impl AgentPainter<'_> {
             }
         }
         if ticking {
-            self.ui.agent.clock_tick = Some(Instant::now() + Duration::from_millis(100));
+            self.ui.agent.clock_tick = Some(Instant::now() + Duration::from_secs(1));
         }
         Ok(())
     }
@@ -760,9 +785,18 @@ impl AgentPainter<'_> {
             caret_column,
         } = layout;
         let rows = usize::from(editor.rows);
+        let prompt_cols = INPUT_PROMPT.len() as u16;
+        let start = editor.x + prompt_cols;
+        let ink = if focused || self.ui.file_over_agent {
+            crate::panel::diff_colors(p.foreground).0
+        } else {
+            p.muted
+        };
+        self.frame
+            .text(editor.x, editor.y, prompt_cols, INPUT_PROMPT, ink);
         if focused && (first..first + rows).contains(&caret_row) {
             self.frame.cursor = Some((
-                editor.x + 3 + caret_column as u16,
+                start + caret_column as u16,
                 editor.y + (caret_row - first) as u16,
             ));
         }
@@ -770,28 +804,15 @@ impl AgentPainter<'_> {
         for (y, row) in (editor.y..).zip(first..first + rows) {
             let range = lines.get(row);
             let text = range.map_or("", |range| &input[range.clone()]);
-            if y == editor.y {
-                self.frame.text(
-                    editor.x,
-                    y,
-                    3,
-                    " > ",
-                    if focused || self.ui.file_over_agent {
-                        ACCENT
-                    } else {
-                        p.muted
-                    },
-                );
-            }
             self.frame
-                .text(editor.x + 3, y, editor.cols - 3, text, p.foreground);
+                .text(start, y, editor.cols - prompt_cols, text, p.foreground);
             if let (Some(range), Some(selected)) = (range, &selection) {
                 let from = selected.start.clamp(range.start, range.end);
                 let to = selected.end.clamp(range.start, range.end);
                 // A selected line break shows as one more selected cell.
                 let newline = selected.start <= range.end && selected.end > range.end;
                 if from < to || newline {
-                    let x = editor.x + 3 + text_width(&input[range.start..from]) as u16;
+                    let x = start + text_width(&input[range.start..from]) as u16;
                     let cols = text_width(&input[from..to]) + usize::from(newline);
                     let highlight = rect(x, y, cols as u16, 1);
                     self.frame.grid.recolor(highlight, p.selection_bg);
@@ -867,71 +888,78 @@ impl AgentPainter<'_> {
         self.frame.preview = Some(body);
     }
 
-    fn draw_agent_tabs(&mut self, editor: Rect) {
+    fn draw_session_picker(&mut self) {
         let (side, p) = (self.side, self.palette);
-        let (muted, line_bg) = (crate::panel::MUTED, 0x111111);
-        let grid = &mut self.frame.grid;
-        grid.text(side.x, side.y, side.cols, "", 0xcccccc, line_bg);
-        grid.text(side.x, side.y, 1, "│", p.user_bg, p.bg);
-        let mut x = editor.x;
+        let (x, y) = (side.x + 1, side.y);
+        let width = side.cols - 4;
+        let open = self.ui.agent_picker_open();
         let agent = &self.ui.agent;
-        for (index, column, width) in agent.tabs(usize::from(side.cols - 1)) {
-            x = editor.x + column as u16;
-            let width = width as u16;
-            let active = index == agent.current;
-            let hovered = self
-                .pointer
-                .is_some_and(|(column, row)| row == side.y && (x..x + width).contains(&column));
-            let session = &agent.sessions[index];
-            let status = if session.model.busy {
-                WARNING
-            } else if session.failed() {
-                FAILED
-            } else {
-                ACCENT
-            };
-            let (tab_bg, title, close) = match (active, hovered) {
-                (true, _) => (0x363636, 0xdddddd, 0xdddddd),
-                (_, true) => (0x1b1b1b, 0xcccccc, muted),
-                _ => (0x1b1b1b, muted, muted),
-            };
-            let grid = &mut self.frame.grid;
-            grid.flags.set(Flags::UNDERLINE, active);
-            grid.text(x, side.y, width, "", muted, tab_bg);
-            grid.text(x + 1, side.y, 1, "•", status, tab_bg);
-            grid.text(
-                x + 3,
-                side.y,
-                width.saturating_sub(6),
-                session.title(),
-                title,
-                tab_bg,
-            );
-            grid.text(x + width - 2, side.y, 1, "×", close, tab_bg);
-            grid.flags.remove(Flags::UNDERLINE);
-            if active {
-                let row = &mut grid.rows[usize::from(side.y - grid.rect.y)];
-                for column in x..x + width {
-                    let cell = row.extra_mut(usize::from(column - grid.rect.x));
-                    cell.underline_color = Some(rgb(0xcccccc));
-                }
-            }
-            self.frame
-                .hit(x, side.y, width, AgentAction::Session(index));
-            let close = x + width.saturating_sub(3);
-            self.frame
-                .hit(close, side.y, 3, AgentAction::CloseSession(index));
-            x += width;
+        let popup = mix_color(p.foreground, p.bg, MIX_POPUP);
+        let grid = &mut self.frame.grid;
+        if open {
+            // The list floats above the transcript and composer, including their controls.
+            self.frame.hits.clear();
         }
-        self.frame
-            .grid
-            .text(x + 1, side.y, 2, "+", 0xcccccc, line_bg);
-        self.frame.hit(x + 1, side.y, 2, AgentAction::NewSession);
-        let close = side.x + side.cols - 3;
-        self.frame
-            .grid
-            .text(close, side.y, 3, " › ", muted, line_bg);
-        self.frame.hit(close, side.y, 3, AgentAction::ClosePanel);
+        grid.text(side.x, y, 1, "│", p.user_bg, p.bg);
+        let gap = u16::from(width >= 9);
+        let arrow = x + width - 1 - gap;
+        let bg = if open { p.user_bg } else { popup };
+        let (accent, _) = crate::panel::diff_colors(p.foreground);
+        let (_, _, active_color) = agent.active().picker_status(accent);
+        grid.text(x, y, width, "", p.foreground, bg);
+        grid.text(x + gap, y, 1, "•", active_color, bg);
+        grid.text(
+            x + gap + 2,
+            y,
+            width - 3 - 2 * gap,
+            agent.active().title(),
+            p.foreground,
+            bg,
+        );
+        grid.text(arrow, y, 1, if open { "▴" } else { "▾" }, p.muted, bg);
+        grid.text(x + width, y, 3, " + ", p.muted, popup);
+        self.frame.hit(x, y, width, AgentAction::SessionPicker);
+        self.frame.hit(x + width, y, 3, AgentAction::NewSession);
+
+        if open && let AgentAction::Session(selected) = agent.keyboard {
+            let count = agent.sessions.len();
+            let rows = usize::from(side.rows - 1).min(SESSION_ROWS).min(count);
+            let first = selected.saturating_sub(rows / 2).min(count - rows);
+            let close = side.x + side.cols - 4;
+            let title = x + 3;
+            // Leave eight title columns before reserving a gap and the longest status.
+            let show_status = close - title >= 16;
+            let title_cols = close - title - if show_status { 8 } else { 0 };
+            for (row, index) in (y + 1..).zip(first..first + rows) {
+                let session = &agent.sessions[index];
+                let grid = &mut self.frame.grid;
+                let (marker, status, color) = session.picker_status(p.muted);
+                let (marker, dot, ink, bg) = if index == agent.current {
+                    let bg = mix_color(accent, popup, MIX_SOFT);
+                    grid.text(side.x, row, 1, "▎", accent, bg);
+                    ("●", active_color, accent, bg)
+                } else {
+                    (marker, color, p.foreground, popup)
+                };
+                grid.text(x, row, side.cols - 1, "", p.foreground, bg);
+                grid.text(x + 1, row, 1, marker, dot, bg);
+                grid.text(title, row, title_cols, session.title(), ink, bg);
+                if show_status {
+                    let cols = status.len() as u16;
+                    grid.text(close - cols, row, cols, status, color, bg);
+                }
+                grid.text(close, row, 3, " × ", p.muted, bg);
+                if index == first && first > 0 {
+                    grid.text(close + 3, row, 1, "↑", p.muted, bg);
+                } else if index + 1 == first + rows && index + 1 < count {
+                    grid.text(close + 3, row, 1, "↓", p.muted, bg);
+                }
+                self.frame
+                    .hit(x, row, side.cols - 1, AgentAction::Session(index));
+                self.frame
+                    .hit(close, row, 3, AgentAction::CloseSession(index));
+            }
+        }
     }
 }
 
@@ -974,9 +1002,9 @@ pub(crate) enum AgentAction {
     ClosePreview,
     CopyPreview,
     NewSession,
+    SessionPicker,
     Session(usize),
     CloseSession(usize),
-    ClosePanel,
     Rewind(usize),
     ChangedFile(usize),
     EditDiff(usize),
@@ -990,6 +1018,42 @@ pub(crate) enum AgentLine {
     Blank,
 }
 
+// Never truncate a status or an exit code to fit a narrow panel.
+fn tool_suffix(tool: &AgentTool, available: usize) -> String {
+    let mut label = match (tool.status, tool.exit_code) {
+        (ToolStatus::Failed, None | Some(0)) => "failed".into(),
+        (ToolStatus::Success | ToolStatus::Failed, Some(code)) => format!("exit {code}"),
+        (ToolStatus::Interrupted, _) => "stopped tracking".into(),
+        (ToolStatus::TimedOut, _) => "wait timed out".into(),
+        _ => String::new(),
+    };
+    if label.len() > available {
+        return String::new();
+    }
+    if let Some(ms) = tool.elapsed() {
+        let seconds = ms / 1000;
+        let duration = if tool.status == ToolStatus::Running {
+            format!("{:02}:{:02}", seconds / 60, seconds % 60)
+        } else if seconds >= 60 {
+            format!("{}m{:02}s", seconds / 60, seconds % 60)
+        } else {
+            format!("{:.1}s", ms as f64 / 1000.)
+        };
+        let wait = if tool.name == "terminal_read" && tool.status != ToolStatus::TimedOut {
+            "wait "
+        } else {
+            ""
+        };
+        let gap = if label.is_empty() { "" } else { " " };
+        if label.len() + gap.len() + wait.len() + duration.len() <= available {
+            label.push_str(gap);
+            label.push_str(wait);
+            label.push_str(&duration);
+        }
+    }
+    label
+}
+
 fn tool_label(message: &AgentMessage) -> &str {
     let Some(tool) = &message.tool else {
         return &message.role;
@@ -998,17 +1062,17 @@ fn tool_label(message: &AgentMessage) -> &str {
 }
 
 fn message_indent(message: &AgentMessage) -> u16 {
-    match (message.role == "You", message.id.is_some()) {
-        (true, _) => 1,
-        (_, true) => 2,
-        _ => 0,
+    if message.role == "You" || message.id.is_some() {
+        MARKED_INDENT
+    } else {
+        1
     }
 }
 
 impl AgentLine {
     pub(crate) fn indent(&self, messages: &[AgentMessage]) -> Option<u16> {
         match self {
-            Self::Role(_) => Some(3),
+            Self::Role(_) => Some(MARKED_INDENT),
             Self::Text { message, .. } => Some(message_indent(&messages[*message])),
             Self::Blank | Self::Edit(_) => None,
         }
@@ -1152,6 +1216,13 @@ impl AgentPanel {
         let current = self.active().id;
         let loading = self.remote == RemoteState::Loading;
         let order: Vec<u64> = drafts.sessions.iter().map(|draft| draft.id).collect();
+        if drafts.complete && self.sessions.iter().map(|s| s.id).ne(order.iter().copied()) {
+            // A reordered list invalidates the menu's row indices before the next draw.
+            self.hits.clear();
+            if matches!(self.keyboard, AgentAction::Session(_)) {
+                self.keyboard = AgentAction::SessionPicker;
+            }
+        }
         for draft in drafts.sessions {
             let index = self
                 .sessions
@@ -1481,54 +1552,8 @@ impl AgentPanel {
                 }
             }
         }
-        actions.push(AgentAction::NewSession);
-        actions.extend((0..self.sessions.len()).map(AgentAction::Session));
-        actions.extend([
-            AgentAction::CloseSession(self.current),
-            AgentAction::ClosePanel,
-        ]);
+        actions.extend([AgentAction::NewSession, AgentAction::SessionPicker]);
         actions
-    }
-
-    pub fn tabs(&self, columns: usize) -> Vec<(usize, usize, usize)> {
-        let available = columns.saturating_sub(7);
-        if available == 0 {
-            return Vec::new();
-        }
-        let count = self.sessions.len().min((available / 7).max(1));
-        let start = self
-            .current
-            .saturating_sub(count - 1)
-            .min(self.sessions.len() - count);
-        let desired: Vec<usize> = (start..start + count)
-            .map(|index| {
-                let mut width = 6;
-                for ch in self.sessions[index].title().chars() {
-                    width += usize::from(scalar_width(ch));
-                    if width >= available {
-                        break;
-                    }
-                }
-                width.max(7)
-            })
-            .collect();
-        // Short titles keep their width; longer ones share what is left.
-        let mut order: Vec<usize> = (0..count).collect();
-        order.sort_by_key(|&tab| desired[tab]);
-        let mut widths = vec![0; count];
-        let mut remaining = available;
-        for (rank, tab) in order.into_iter().enumerate() {
-            widths[tab] = desired[tab].min(remaining / (count - rank));
-            remaining -= widths[tab];
-        }
-        widths
-            .into_iter()
-            .enumerate()
-            .scan(0, |column, (offset, width)| {
-                *column += width;
-                Some((start + offset, *column - width, width))
-            })
-            .collect()
     }
 }
 
@@ -1724,6 +1749,8 @@ impl AgentSession {
 
     fn recover(&mut self, recovery: AgentRecovery) -> bool {
         let busy = std::mem::take(&mut self.model.busy);
+        self.model.confirming_settings = false;
+        self.model.awaiting_input = false;
         if let Some(turn) = recovery.rewind {
             self.rewind = Some((turn, Prompt::new(recovery.input)));
             self.columns = 0;
@@ -1738,15 +1765,32 @@ impl AgentSession {
         true
     }
 
-    fn failed(&self) -> bool {
+    fn picker_status(&self, neutral: u32) -> (&'static str, &'static str, u32) {
+        if self.model.busy {
+            return ("○", "Running", WARNING);
+        }
         let messages = &self.model.messages;
-        messages.last().is_some_and(|last| {
-            messages
+        if let Some(last) = messages.last() {
+            for message in messages
                 .iter()
                 .rev()
                 .take_while(|message| message.turn == last.turn)
-                .any(|message| matches!(message.role.as_str(), "Error" | "Blocked"))
-        })
+            {
+                match message.role.as_str() {
+                    "Error" => return ("!", "Failed", FAILED),
+                    "Blocked" => return ("!", "Blocked", FAILED),
+                    _ => (),
+                }
+            }
+        }
+        let label = if !self.composer.input.is_empty() || !self.context.basket.is_empty() {
+            "Draft"
+        } else if messages.last().is_some_and(|last| last.role == "Agent") {
+            "Done"
+        } else {
+            "Idle"
+        };
+        ("·", label, neutral)
     }
 
     fn restore_draft(&mut self, mut input: String, mut items: Vec<ContextItem>) {
@@ -1778,7 +1822,7 @@ impl AgentSession {
         editor_lines(
             &prompt.input,
             prompt.cursor,
-            self.columns.saturating_sub(2),
+            self.columns.saturating_sub(usize::from(MARKED_INDENT)),
             1,
             None,
         )
@@ -1803,12 +1847,17 @@ impl AgentSession {
         self.model.scroll = self.lines.len().saturating_sub(line + 1);
     }
 
-    pub fn title(&self) -> &str {
+    fn title(&self) -> &str {
         self.model
             .messages
             .iter()
             .find(|message| message.role == "You")
-            .and_then(|message| message.text.lines().find(|line| !line.trim().is_empty()))
+            .map_or(self.composer.input.as_str(), |message| {
+                message.text.as_str()
+            })
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
             .unwrap_or("New chat")
     }
 
@@ -1971,13 +2020,15 @@ impl AgentSession {
             let Some(range) = self.selected_range(point, range) else {
                 continue;
             };
-            // Wrapped rows rejoin with the text between them; parts and messages with blank lines.
+            // Rejoin wrapped text and keep stacked tool headers on consecutive lines.
             match previous {
                 Some(last) if (last.message, last.part) == (point.message, point.part) => {
                     output.push_str(&text[last.offset..range.start]);
                 }
-                Some(last) if last.message == point.message => output.push('\n'),
-                Some(_) => output.push_str("\n\n"),
+                Some(_) if matches!(self.lines[index - 1], AgentLine::Blank) => {
+                    output.push_str("\n\n")
+                }
+                Some(_) => output.push('\n'),
                 None => (),
             }
             output.push_str(&text[range.clone()]);
@@ -1989,7 +2040,7 @@ impl AgentSession {
 
     pub fn editor_columns(&self, width: usize) -> usize {
         width
-            .saturating_sub(3 + 3 * usize::from(self.model.busy))
+            .saturating_sub(INPUT_PROMPT.len() + 3 * usize::from(self.model.busy))
             .max(1)
     }
 
@@ -2057,17 +2108,20 @@ impl AgentSession {
     }
 
     fn send(&mut self, client: &Client) -> io::Result<()> {
-        let setting =
-            self.rewind.is_none() && super::settings_command(&self.composer.input).is_some();
         if self.prompt().input.trim().is_empty() {
             return Ok(());
         }
-        if self.model.busy && setting {
+        let rewind = self.rewind_turn();
+        let setting = rewind.is_none() && super::settings_command(&self.composer.input).is_some();
+        if self.model.busy && (setting || rewind.is_some()) {
             return Err(io::Error::other(
                 "Wait for the current turn to finish or stop it first",
             ));
         }
-        if self.model.busy {
+        if self.model.awaiting_input
+            || self.model.confirming_settings
+            || !self.model.pending.is_empty()
+        {
             self.send_blocked = true;
             return Ok(());
         }
@@ -2077,7 +2131,6 @@ impl AgentSession {
         if !client.can_agent_input() {
             return Err(io::Error::other("Workspace is read-only"));
         }
-        let rewind = self.rewind_turn();
         let (input, basket) = if let Some((_, edit)) = self.rewind.take() {
             self.columns = 0;
             (edit.input, Vec::new())
@@ -2099,6 +2152,11 @@ impl AgentSession {
             basket,
         }));
         self.model.busy = true;
+        self.model.confirming_settings = setting;
+        self.model.awaiting_input = !setting;
+        if setting {
+            return Ok(());
+        }
         self.model.scroll = 0;
         self.clear_selection();
         self.editor_scroll = None;
@@ -2201,21 +2259,27 @@ impl AgentSession {
                 let mut edits = self.model.edits(message).peekable();
                 if edits.peek().is_some() || !self.expanded_tools.contains(id) {
                     lines.extend(edits.map(AgentLine::Edit));
-                    lines.push(AgentLine::Blank);
+                    if self
+                        .model
+                        .messages
+                        .get(index + 1)
+                        .is_none_or(|next| next.id.is_none())
+                    {
+                        lines.push(AgentLine::Blank);
+                    }
                     continue;
                 }
             }
-            let reserved = match (message.role == "You", tool.is_some()) {
-                (true, _) if columns >= label + 5 => 1 + label,
-                (true, _) | (_, true) => 2,
-                _ => 0,
-            };
+            let mut reserved = usize::from(message_indent(message));
+            if message.role == "You" && columns >= label + 5 {
+                reserved += label;
+            }
             let text = &self.message_text(index)[offset..];
             let rows = if message.role == "You" && self.rewind_turn() == Some(message.turn) {
                 editor_lines(
                     text,
                     self.prompt().cursor,
-                    columns.saturating_sub(2),
+                    columns.saturating_sub(usize::from(MARKED_INDENT)),
                     1,
                     None,
                 )
@@ -2264,6 +2328,26 @@ fn context_source(client: &Client, pane: PaneId) -> String {
 }
 
 impl Ui {
+    pub(crate) fn agent_picker_open(&self) -> bool {
+        self.agent.open
+            && self.focus == Focus::Controls
+            && matches!(self.agent.keyboard, AgentAction::Session(_))
+    }
+
+    fn move_picker_cursor(&mut self, by: isize) {
+        if let AgentAction::Session(index) = &mut self.agent.keyboard {
+            *index = index
+                .saturating_add_signed(by)
+                .min(self.agent.sessions.len() - 1);
+        }
+    }
+
+    fn dismiss_picker(&mut self) {
+        self.agent.keyboard = AgentAction::Editor;
+        self.agent.hits.clear();
+        self.focus = Focus::Editor;
+    }
+
     fn agent_focus(&self) -> AgentAction {
         match self.focus {
             Focus::Editor => AgentAction::Editor,
@@ -2307,43 +2391,10 @@ impl Ui {
     }
 
     pub(crate) fn agent_hint(&self) -> &'static str {
-        let session = self.agent.active();
-        match self.agent_focus() {
-            AgentAction::Editor if session.send_blocked => "Running · draft not sent",
-            #[cfg(feature = "ui-preview")]
-            AgentAction::Editor | AgentAction::Output
-                if self.agent.offline_preview && session.model.busy =>
-            {
-                "Ctrl+C Quit preview"
-            }
-            AgentAction::Editor | AgentAction::Output if session.model.busy => {
-                if session.prompt().input.is_empty() {
-                    "Ctrl+C Stop generation"
-                } else {
-                    "Ctrl+C Clear draft"
-                }
-            }
-            AgentAction::Editor if session.rewind.is_some() => "Enter Resend · Esc Cancel",
-            AgentAction::Editor if session.prompt().input.is_empty() => "Tab Actions",
-            AgentAction::Editor => "Enter Send",
-            AgentAction::Output => "↑↓ Scroll",
-            AgentAction::Stop => "Enter Stop generation",
-            AgentAction::ContextMenu => "Enter Attach context",
-            AgentAction::Selection => "Enter Attach selection",
-            AgentAction::Screen => "Enter Attach screen",
-            AgentAction::Inspect(_) => "Enter Inspect attachment",
-            AgentAction::Remove(_) => "Enter Remove attachment",
-            AgentAction::Tool(_) => "Enter Toggle details",
-            AgentAction::Copy(_) => "Enter Copy message",
-            AgentAction::CopyPreview => "Enter Copy snapshot",
-            AgentAction::ClosePreview => "Esc Close snapshot",
-            AgentAction::NewSession => "Enter New conversation",
-            AgentAction::Session(_) => "Enter Switch conversation",
-            AgentAction::CloseSession(_) => "Enter Close conversation",
-            AgentAction::ClosePanel => "Enter Close panel",
-            AgentAction::ChangedFile(_) | AgentAction::EditDiff(_) => "Enter View diff",
-            AgentAction::ToggleChanges => "Enter Toggle files",
-            AgentAction::Rewind(_) => "Enter Edit message",
+        if self.agent.active().send_blocked {
+            "Running · draft not sent"
+        } else {
+            ""
         }
     }
 
@@ -2380,6 +2431,12 @@ impl Ui {
 
     /// Runs `action`, reporting failures in the status line; returns text it copies.
     pub fn activate_agent(&mut self, action: AgentAction, client: &Client) -> Option<String> {
+        if self.agent_picker_open() {
+            self.dismiss_picker();
+            if action == AgentAction::SessionPicker {
+                return None;
+            }
+        }
         if !matches!(action, AgentAction::Rewind(_)) {
             self.cancel_rewind();
         }
@@ -2396,14 +2453,14 @@ impl Ui {
             return None;
         }
         match action {
-            AgentAction::ClosePanel => {
-                if self.agent.open {
-                    self.toggle_agent();
-                }
-            }
             AgentAction::NewSession => {
                 self.agent.new_session();
                 self.focus = Focus::Editor;
+            }
+            AgentAction::SessionPicker => {
+                self.agent.hits.clear();
+                self.agent.keyboard = AgentAction::Session(self.agent.current);
+                self.focus = Focus::Controls;
             }
             AgentAction::Session(index) => {
                 self.agent.switch(index);
@@ -2509,6 +2566,22 @@ impl Ui {
             side,
             ..
         } = pointer;
+        if self.agent_picker_open() {
+            match kind {
+                PointerKind::Wheel(lines) => {
+                    self.move_picker_cursor(-(lines * WHEEL_LINES) as isize)
+                }
+                PointerKind::Press(button) => {
+                    if let (LEFT, Some(action)) = (button, self.agent.hit(column, row)) {
+                        self.activate_agent(action, client);
+                    } else {
+                        self.dismiss_picker();
+                    }
+                }
+                _ => (),
+            }
+            return Effect::None;
+        }
         // The right half of a cell places the caret after its character.
         let x = f32::from(column) + if side == Side::Right { 0.5 } else { 0. };
         let shift = modifiers & SHIFT != 0;
@@ -2626,7 +2699,8 @@ impl Ui {
         let session = self.agent.active_mut();
         let (layout, rows) = session.editor_lines(editor);
         let columns = session.editor_columns(usize::from(editor.cols));
-        let column = (x - f32::from(editor.x + 3)).clamp(0., columns as f32);
+        let column =
+            (x - f32::from(editor.x + INPUT_PROMPT.len() as u16)).clamp(0., columns as f32);
         let row = f32::from(row) - f32::from(editor.y);
         session.select_editor(layout, rows, (column, row), extend);
     }
@@ -2677,6 +2751,7 @@ impl Ui {
             agent.remote = RemoteState::Loading;
         }
         let (mut changed, mut messages, mut models) = (false, false, false);
+        let mut settings_notice = None;
         while let Some(event) = client.next_agent_event() {
             match event {
                 AgentEvent::Draft(drafts) => {
@@ -2685,6 +2760,18 @@ impl Ui {
                     changed = true;
                 }
                 AgentEvent::Model(patch) => {
+                    let active = agent.active();
+                    if agent.open
+                        && patch.session == active.id
+                        && active.model.confirming_settings
+                        && active.model.pending.is_empty()
+                        && !patch.busy
+                        && patch.messages.is_empty()
+                    {
+                        let settings = &patch.settings;
+                        let effort = settings.effort.as_deref().unwrap_or("auto");
+                        settings_notice = Some(format!("{} · {effort}", settings.model));
+                    }
                     let redraw = agent.apply_model(patch)?;
                     changed |= redraw;
                     messages |= redraw;
@@ -2770,6 +2857,8 @@ impl Ui {
         }
         if rejected {
             self.message("Workspace is read-only");
+        } else if let Some(notice) = settings_notice {
+            self.message(notice);
         }
         Ok(changed || rejected)
     }
@@ -2822,6 +2911,28 @@ impl Ui {
     ) -> crate::input::KeyResult {
         use crate::input::KeyResult;
         let (control, shift, letter) = (key.control(), key.shift(), key.letter());
+        if self.agent_picker_open() {
+            match key.symbol {
+                keysym::ESCAPE => self.dismiss_picker(),
+                keysym::TAB if shift => self.move_picker_cursor(-1),
+                keysym::LEFT_TAB | keysym::UP => self.move_picker_cursor(-1),
+                keysym::TAB | keysym::DOWN => self.move_picker_cursor(1),
+                keysym::PAGE_UP => self.move_picker_cursor(-(SESSION_ROWS as isize)),
+                keysym::PAGE_DOWN => self.move_picker_cursor(SESSION_ROWS as isize),
+                keysym::HOME => self.move_picker_cursor(isize::MIN),
+                keysym::END => self.move_picker_cursor(isize::MAX),
+                keysym::RETURN | keysym::KP_ENTER | 32 => {
+                    self.activate_agent(self.agent.keyboard, client);
+                }
+                keysym::DELETE => {
+                    if let AgentAction::Session(index) = self.agent.keyboard {
+                        self.activate_agent(AgentAction::CloseSession(index), client);
+                    }
+                }
+                _ => (),
+            }
+            return KeyResult::Handled;
+        }
         if self.focus == Focus::Editor {
             self.agent.active_mut().send_blocked = false;
         }
@@ -2945,6 +3056,9 @@ impl Ui {
     }
 
     pub fn toggle_agent(&mut self) {
+        if self.agent_picker_open() {
+            self.dismiss_picker();
+        }
         self.cancel_rewind();
         self.agent.open = !self.agent.open;
         let context = &mut self.agent.active_mut().context;
@@ -3024,6 +3138,367 @@ mod tests {
     }
 
     #[test]
+    fn session_picker_keeps_drafts_and_only_switches_on_confirmation() {
+        let (mut client, _peer) =
+            crate::ui::tests::pair(&[(1, "test", crate::workspace::TabActivity::Idle)], None);
+        let mut ui = Ui::new().unwrap();
+        ui.toggle_agent();
+        ui.agent.remote = RemoteState::Ready;
+        ui.insert_active("first draft");
+        assert_eq!(ui.agent.active().title(), "first draft");
+        ui.agent.active_mut().model.busy = true;
+        for _ in 0..15 {
+            ui.agent.new_session();
+        }
+        assert_eq!(ui.agent.active().title(), "New chat");
+        ui.insert_active("last draft");
+        assert_eq!(ui.agent.active().title(), "last draft");
+        ui.agent.view_dirty = false;
+        let mut key = |ui: &mut Ui, symbol, modifiers| {
+            ui.key(
+                &mut client,
+                crate::input::Key {
+                    symbol,
+                    modifiers,
+                    text: "",
+                },
+            )
+            .unwrap();
+        };
+        key(&mut ui, keysym::LEFT_TAB, SHIFT);
+        key(&mut ui, keysym::RETURN, 0);
+        assert!(ui.agent_picker_open());
+        key(&mut ui, keysym::HOME, 0);
+        key(&mut ui, 'c' as u32, crate::input::CONTROL);
+        key(&mut ui, keysym::ESCAPE, 0);
+        assert!(!ui.agent_picker_open());
+        assert_eq!(ui.agent.active().composer.input, "last draft");
+        assert!(ui.agent.active().model.pending.is_empty());
+
+        key(&mut ui, keysym::LEFT_TAB, SHIFT);
+        key(&mut ui, 32, 0);
+        key(&mut ui, keysym::HOME, 0);
+        key(&mut ui, keysym::DOWN, 0);
+        key(&mut ui, keysym::UP, 0);
+        key(&mut ui, keysym::RETURN, 0);
+        assert!(ui.focus == Focus::Editor);
+        assert_eq!(ui.agent.active().composer.input, "first draft");
+        assert!(ui.agent.active().model.busy);
+        assert!(!ui.agent.view_dirty);
+        key(&mut ui, keysym::LEFT_TAB, SHIFT);
+        key(&mut ui, keysym::RETURN, 0);
+        key(&mut ui, keysym::END, 0);
+        key(&mut ui, keysym::DELETE, 0);
+        assert_eq!(ui.agent.sessions.len(), 15);
+        assert!(ui.agent.view_dirty);
+        assert_eq!(ui.agent.active().composer.input, "first draft");
+
+        key(&mut ui, keysym::LEFT_TAB, SHIFT);
+        key(&mut ui, keysym::RETURN, 0);
+        key(&mut ui, keysym::END, 0);
+        let sessions = ui
+            .agent
+            .sessions
+            .iter()
+            .rev()
+            .map(AgentSession::draft)
+            .collect();
+        ui.agent.restore_view_state(AgentDrafts {
+            next_id: ui.agent.next_id,
+            complete: true,
+            sessions,
+        });
+        key(&mut ui, keysym::DELETE, 0);
+        assert_eq!(ui.agent.sessions.len(), 15);
+        assert_eq!(ui.agent.active().composer.input, "first draft");
+    }
+
+    #[test]
+    fn composer_prompt_and_caret_use_the_same_plain_text_inset() {
+        let mut ui = Ui::new().unwrap();
+        ui.toggle_agent();
+        let side = rect(40, 1, 16, 14);
+        let config = Config::default();
+        let paint = |ui: &mut Ui, ime| draw(ui, &config, side, side, None, ime).unwrap();
+        let panel = paint(&mut ui, "");
+        let editor = ui.agent.editor;
+        assert_eq!(editor.y + editor.rows, side.y + side.rows);
+        assert_eq!(panel.cursor, Some((44, editor.y)));
+        let rows = &panel.grid.rows[usize::from(editor.y - side.y)..];
+        assert_eq!(rows[0].cells[2].c, '>');
+        assert!(rows.iter().all(|row| {
+            row.cells[1..]
+                .iter()
+                .all(|cell| cell.bg == rgb(config.background))
+        }));
+        assert!(
+            rows.last().unwrap().cells[1..]
+                .iter()
+                .all(|cell| cell.c == ' ')
+        );
+        ui.insert_active("中文 abc");
+        assert_eq!(paint(&mut ui, "字").cursor, Some((54, editor.y)));
+        ui.editor_pointer(46., editor.y, false);
+        assert_eq!(ui.agent.active().composer.cursor, "中".len());
+        ui.insert_active("123456789");
+        let wrapped = paint(&mut ui, "");
+        assert_eq!(wrapped.cursor, Some((44, editor.y + 1)));
+    }
+
+    #[test]
+    fn settling_a_trimmed_turn_releases_the_submission_slot() {
+        let mut view = AgentView {
+            busy: true,
+            awaiting_input: true,
+            ..AgentView::default()
+        };
+        view.restore_patch(&AgentModelPatch {
+            messages: vec![message(1, "Agent", "end of a long reply", None)],
+            ..AgentModelPatch::default()
+        })
+        .unwrap();
+        assert!(!view.awaiting_input);
+    }
+
+    #[test]
+    fn settings_commands_keep_attachments_for_the_next_prompt() {
+        let (client, _peer) =
+            crate::ui::tests::pair(&[(1, "test", crate::workspace::TabActivity::Idle)], None);
+        let mut session = AgentSession::default();
+        session.context.basket.push(ContextItem {
+            label: "screen".into(),
+            kind: "screen".into(),
+            source: "pane 1".into(),
+            snapshot: Default::default(),
+        });
+        for command in ["/model deepseek-pro", "/effort high"] {
+            session.composer.insert(command).unwrap();
+            session.send(&client).unwrap();
+            assert!(matches!(session.model.pending.pop(),
+                Some(AgentRequest::Send(send)) if send.input == command && send.basket.is_empty()));
+            assert_eq!(session.context.basket.len(), 1);
+            session
+                .model
+                .restore_patch(&AgentModelPatch::default())
+                .unwrap();
+        }
+        session.composer.insert("/deepseek-flash").unwrap();
+        session.send(&client).unwrap();
+        assert!(matches!(session.model.pending.pop(),
+            Some(AgentRequest::Send(send)) if send.basket.len() == 1));
+    }
+
+    #[test]
+    fn tool_rows_stay_together_and_leave_room_for_command_names() {
+        let mut ui = Ui::new().unwrap();
+        ui.toggle_agent();
+        let command = |name: &str, code: Option<i32>| AgentMessage {
+            tool: Some(AgentTool {
+                name: "run".into(),
+                label: name.into(),
+                status: if code == Some(127) {
+                    ToolStatus::Failed
+                } else {
+                    ToolStatus::Success
+                },
+                elapsed_ms: code.map(|_| 700),
+                exit_code: code,
+                sampled_at: Instant::now(),
+            }),
+            ..message(1, "Tool", "details", Some(name))
+        };
+        ui.agent.active_mut().model.messages = vec![
+            message(1, "You", "check", None),
+            command("inspect", None),
+            command("cargo test", Some(0)),
+            command("missing", Some(127)),
+            message(1, "Agent", "done", None),
+        ];
+        let paint = |ui: &mut Ui, width| {
+            let side = rect(0, 0, width, 16);
+            ui.agent.wait_layout(usize::from(width - 2));
+            draw(ui, &Config::default(), side, side, None, "")
+                .unwrap()
+                .grid
+                .rows
+                .iter()
+                .map(|row| {
+                    row.cells
+                        .iter()
+                        .map(|c| c.c)
+                        .collect::<String>()
+                        .trim()
+                        .to_owned()
+                })
+                .collect::<Vec<_>>()
+        };
+        let rows = paint(&mut ui, 38);
+        assert!(rows[1].is_empty());
+        assert!(rows[2].starts_with("▎ check"));
+        assert_eq!(rows[4], "● inspect");
+        assert!(rows[5].starts_with("● cargo test") && rows[5].ends_with("exit 0 0.7s"));
+        assert!(rows[6].starts_with("● missing") && rows[6].ends_with("exit 127 0.7s"));
+        assert!(rows[7].is_empty());
+        assert_eq!(rows[8], "done");
+        let session = ui.agent.active_mut();
+        session.begin_selection(session.point(2, 0.).unwrap(), false);
+        session.extend_selection(session.point(4, 99.).unwrap());
+        assert_eq!(
+            session.selected_text().as_deref(),
+            Some("inspect\ncargo test\nmissing")
+        );
+        session.toggle_tool(2);
+        let expanded = paint(&mut ui, 38);
+        assert!(expanded[5].starts_with("▾ cargo test"));
+        assert_eq!(expanded[6], "details");
+        ui.agent.active_mut().toggle_tool(2);
+        let narrow = paint(&mut ui, 17);
+        assert_eq!(narrow[6], "● missing");
+        assert!(narrow[5].starts_with("● cargo"));
+    }
+
+    #[test]
+    fn session_picker_keeps_current_and_focus_distinct_and_aligns_statuses() {
+        let (client, _peer) =
+            crate::ui::tests::pair(&[(1, "test", crate::workspace::TabActivity::Idle)], None);
+        let mut ui = Ui::new().unwrap();
+        ui.toggle_agent();
+        ui.agent.active_mut().model.messages = vec![
+            message(1, "You", "修复长文件名缩进", None),
+            message(1, "Error", "failed", None),
+            message(2, "You", "retry", None),
+            message(2, "Agent", "ok", None),
+        ];
+        ui.agent.new_session();
+        ui.insert_active("运行工作区测试并检查长标题不遮挡状态和关闭按钮");
+        ui.agent.active_mut().model.busy = true;
+        ui.agent.new_session();
+        ui.insert_active("draft");
+        ui.agent.new_session();
+        ui.agent.active_mut().model.messages = vec![
+            message(1, "You", "build", None),
+            message(1, "Error", "failed", None),
+        ];
+        ui.agent.switch(0);
+        ui.activate_agent(AgentAction::SessionPicker, &client);
+
+        let side = rect(40, 1, 33, 12);
+        let paint = |ui: &mut Ui| {
+            draw(ui, &Config::default(), side, side, None, "")
+                .unwrap()
+                .grid
+        };
+        let opened = paint(&mut ui);
+        ui.move_picker_cursor(1);
+        let grid = paint(&mut ui);
+        let rows = &grid.rows[1..5];
+        for (row, (marker, label)) in rows.iter().zip([
+            ('●', "Done"),
+            ('○', "Running"),
+            ('·', "Draft"),
+            ('!', "Failed"),
+        ]) {
+            let text: String = row.cells.iter().map(|cell| cell.c).collect();
+            assert!(text.ends_with(&format!(" {label} ×  ")), "{text:?}");
+            assert_eq!(row.cells[2].c, marker);
+        }
+        assert_eq!(rows[1].cells[4].c, '运');
+        assert!(rows[1].cells[2].fg == rgb(WARNING));
+        assert!(rows[3].cells[2].fg == rgb(FAILED));
+        assert!(rows[0].cells[4].fg == rgb(ACCENT));
+        assert!(rows[0].cells[4].bg == opened.rows[1].cells[4].bg);
+        assert!(rows[0].cells[4].bg != rows[1].cells[4].bg);
+        assert!(rows[0].cells[4].bg != rows[2].cells[4].bg);
+        assert!(rows[1].cells[4].bg != rows[2].cells[4].bg);
+    }
+
+    #[test]
+    fn session_picker_clips_and_captures_pointer_over_the_composer() {
+        use crate::ui::Area;
+        let (mut client, _peer) =
+            crate::ui::tests::pair(&[(1, "test", crate::workspace::TabActivity::Idle)], None);
+        let mut ui = Ui::new().unwrap();
+        ui.toggle_agent();
+        ui.agent.remote = RemoteState::Ready;
+        for _ in 0..12 {
+            ui.agent.new_session();
+        }
+        let side = rect(40, 1, 12, 6);
+        let paint = |ui: &mut Ui| {
+            draw(ui, &Config::default(), side, side, None, "")
+                .unwrap()
+                .grid
+        };
+        let mut pointer = |ui: &mut Ui, kind, column, row| {
+            let area = ui.capture().unwrap_or(if column < side.x {
+                Area::Terminal
+            } else {
+                Area::Agent
+            });
+            let pointer = Pointer {
+                kind,
+                modifiers: 0,
+                area,
+                column,
+                row,
+                side: Side::Left,
+            };
+            assert!(matches!(
+                ui.pointer(&mut client, pointer).unwrap(),
+                Effect::None
+            ));
+        };
+        let click = PointerKind::Press(LEFT);
+        ui.agent
+            .active_mut()
+            .model
+            .messages
+            .push(message(1, "You", "中文标题", None));
+        ui.agent.active_mut().model.busy = true;
+        let header = paint(&mut ui);
+        assert_eq!(header.rows[0].cells[3].c, '中');
+        assert!(header.rows[0].cells[1].fg == rgb(WARNING));
+        assert_eq!(header.rows[0].cells[8].c, '▾');
+        pointer(&mut ui, click, 45, 1);
+        let list = paint(&mut ui);
+        assert!(ui.capture() == Some(Area::Overlay));
+        assert_eq!(list.rows[5].cells[2].c, '●');
+        assert!(list.rows[5].cells[2].fg == rgb(WARNING));
+        assert_eq!(list.rows[5].cells[4].c, '中');
+        assert_eq!(list.rows[5].cells[6].c, '文');
+        assert_eq!(list.rows[5].cells[9].c, '×');
+        pointer(&mut ui, PointerKind::Wheel(2), 45, 6);
+        assert_eq!(ui.agent.active().model.scroll, 0);
+        paint(&mut ui);
+        pointer(&mut ui, click, 45, 6);
+        assert_eq!(ui.agent.current, 8);
+        assert!(!ui.agent.selecting_editor);
+        assert!(ui.agent.sessions[12].model.busy);
+
+        paint(&mut ui);
+        pointer(&mut ui, click, 43, 1);
+        paint(&mut ui);
+        pointer(&mut ui, click, 1, 3);
+        assert!(!ui.agent_picker_open());
+        assert!(ui.focus == Focus::Editor);
+        paint(&mut ui);
+        pointer(&mut ui, click, 43, 1);
+        paint(&mut ui);
+        pointer(&mut ui, click, 49, 4);
+        assert_eq!(ui.agent.sessions.len(), 12);
+        assert_eq!(ui.agent.active().id, 9);
+        paint(&mut ui);
+        pointer(&mut ui, click, 50, 1);
+        assert_eq!(ui.agent.sessions.len(), 13);
+        assert_eq!(ui.agent.active().id, 13);
+        paint(&mut ui);
+        pointer(&mut ui, click, 43, 1);
+        let small = rect(40, 1, 12, 5);
+        draw(&mut ui, &Config::default(), small, small, None, "").unwrap();
+        assert!(!ui.agent_picker_open());
+    }
+
+    #[test]
     fn editor_control_navigation_recalls_prompts_and_clear_precedes_stop() {
         let path = std::env::temp_dir().join(format!("nextty-editor-{}.sock", std::process::id()));
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
@@ -3059,15 +3534,16 @@ mod tests {
         press(&mut ui, keysym::RETURN, crate::input::SHIFT);
         assert_eq!(ui.agent.active().composer.input, "draft\n");
         ui.agent.active_mut().model.busy = true;
+        ui.agent.active_mut().model.awaiting_input = true;
         press(&mut ui, keysym::RETURN, 0);
         assert!(ui.agent_hint().contains("draft not sent"));
         assert_eq!(ui.agent.active().composer.input, "draft\n");
         assert!(ui.agent.active().model.pending.is_empty());
         press(&mut ui, keysym::LEFT, 0);
-        assert_eq!(ui.agent_hint(), "Ctrl+C Clear draft");
+        assert_eq!(ui.agent_hint(), "");
         press(&mut ui, 'c' as u32, crate::input::CONTROL);
         assert!(ui.agent.active().composer.input.is_empty());
-        assert_eq!(ui.agent_hint(), "Ctrl+C Stop generation");
+        assert_eq!(ui.agent_hint(), "");
         assert!(ui.agent.active().model.busy);
         assert!(ui.agent.active().model.pending.is_empty());
         press(&mut ui, 'c' as u32, crate::input::CONTROL);

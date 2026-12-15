@@ -15,7 +15,14 @@ struct Messages<'a> {
     system: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     thinking: Option<Value>,
-    tools: Vec<Value>,
+    tools: Vec<Tool<'a>>,
+}
+
+#[derive(Serialize)]
+struct Tool<'a> {
+    description: &'a Value,
+    input_schema: &'a Value,
+    name: &'a Value,
 }
 
 #[derive(Serialize)]
@@ -28,6 +35,10 @@ struct Message<'a> {
 #[serde(untagged)]
 enum Block<'a> {
     Native(&'a Value),
+    Text {
+        text: &'a str,
+        r#type: &'static str,
+    },
     ToolResult {
         content: &'a Value,
         tool_use_id: &'a Value,
@@ -72,9 +83,14 @@ pub(super) fn body(
         stream: true,
         system: instructions,
         thinking,
-        tools: tools.iter().map(|t| json!({
-            "name": t["name"], "description": t["description"], "input_schema": t["parameters"]
-        })).collect(),
+        tools: tools
+            .iter()
+            .map(|t| Tool {
+                description: &t["description"],
+                input_schema: &t["parameters"],
+                name: &t["name"],
+            })
+            .collect(),
     };
     for item in input {
         match item["type"].as_str() {
@@ -104,8 +120,10 @@ pub(super) fn body(
                     _ => bail!("unsupported message role: {}", item["role"]),
                 };
                 let text = item["content"].as_str().context("expected text message")?;
-                body.content(role)
-                    .push(Block::Other(json!({"type":"text","text":text})));
+                body.content(role).push(Block::Text {
+                    text,
+                    r#type: "text",
+                });
             }
             other => bail!("unsupported Messages input: {other:?}"),
         }
@@ -162,6 +180,7 @@ pub(super) fn reply(mut data: Value) -> Result<Reply> {
         data["stop_reason"]
     );
     Ok(Reply {
+        prompt: None,
         calls,
         text,
         output: vec![],
@@ -270,11 +289,6 @@ impl Stream {
                 );
                 return Ok(Some(self.message.take()));
             }
-            Some("error") => bail!(
-                "Messages stream: {}: {}",
-                event["error"]["type"],
-                event["error"]["message"]
-            ),
             _ => (),
         }
         Ok(None)
@@ -284,6 +298,27 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn next_prompt_matches_replay_with_fractional_tool_arguments() -> Result<()> {
+        let mut live = reply(serde_json::from_str(
+            r#"{
+            "type":"message","role":"assistant","stop_reason":"tool_use",
+            "content":[{"type":"tool_use","id":"a","name":"read","input":{"x":1.0000000000000014}}]
+        }"#,
+        )?)?;
+        let mut saved: Reply = serde_json::from_slice(&serde_json::to_vec(&live)?)?;
+        let prompt = |reply: &mut Reply| {
+            let mut input = reply.take_items();
+            input.push(json!({"type":"function_call_output","call_id":"a","output":"ok"}));
+            body("model", None, "", &input, &[], 4096)
+        };
+        assert_eq!(
+            String::from_utf8(prompt(&mut live)?)?,
+            String::from_utf8(prompt(&mut saved)?)?
+        );
+        Ok(())
+    }
 
     #[test]
     fn signed_thinking_and_parallel_tool_results_survive_the_next_request() -> Result<()> {

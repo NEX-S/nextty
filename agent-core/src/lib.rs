@@ -17,6 +17,8 @@ pub use feedback::feedback_mcp;
 pub use model::{EFFORTS, ModelSettings};
 pub use session::{Session, ToolStatus, Update, requests_swarm};
 
+pub const DEFAULT_AUTO_COMPACT_TOKENS: u64 = 800_000;
+
 #[derive(Default)]
 pub struct Options {
     pub root: PathBuf,
@@ -24,6 +26,8 @@ pub struct Options {
     pub resume: Option<String>,
     pub base_url: Option<String>,
     pub key_file: Option<PathBuf>,
+    pub max_retries: u8,
+    pub auto_compact_tokens: Option<u64>,
     pub settings: ModelSettings,
     pub remote: Option<String>,
     pub workspace: Option<WorkspaceTools>,
@@ -32,6 +36,23 @@ pub struct Options {
 pub struct WorkspaceTools {
     pub schemas: Vec<Value>,
     pub calls: mpsc::UnboundedSender<ToolCall>,
+}
+
+impl WorkspaceTools {
+    async fn call(&self, id: &str, name: &str, args: Value) -> Result<Value> {
+        let (reply, result) = oneshot::channel();
+        self.calls
+            .send(ToolCall {
+                id: id.into(),
+                name: name.into(),
+                args,
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("workspace tool owner disconnected"))?;
+        result
+            .await
+            .context("workspace tool disconnected after dispatch; outcome unknown")?
+    }
 }
 
 pub struct ToolCall {
@@ -70,7 +91,7 @@ pub async fn cli(options: Options, task: String, effort: Option<String>) -> Resu
         }
         let answer = tokio::select! {
             answer = session.drive() => answer?,
-            sig = tokio::signal::ctrl_c() => { sig?; anyhow::bail!("Interrupted. Resume session {} to continue.", session.id); }
+            sig = tokio::signal::ctrl_c() => { sig?; session.stop().await?; anyhow::bail!("Stopped. Resume session {} with a message to continue.", session.id); }
         };
         println!("{answer}");
         Ok(())

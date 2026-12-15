@@ -1,6 +1,6 @@
 # Native profiles: one directory per workflow
 
-A profile answers three questions: what counts as delivery, which tools are available, and which manuals are worth reading on demand. Each session selects one profile. The same host owns the model, default goal, monitor, delegation and overall budget; profiles do not redefine them.
+A profile answers three questions: what counts as delivery, which tools are available, and which manuals are worth reading on demand. Each session selects one profile. The same host owns the model, default goal, monitor, delegation and context threshold; profiles do not redefine them.
 
 ## Minimal profile
 

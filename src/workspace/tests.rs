@@ -729,6 +729,10 @@ fn agent_owner_restores_state_and_keeps_background_pty_without_control() {
     };
     let initial = AgentModelPatch {
         session: 1,
+        settings: nextty_agent_core::ModelSettings {
+            model: "fixture-model".to_owned(),
+            effort: Some("high".to_owned()),
+        },
         changes: Some(
             vec![AgentChange {
                 turn: 1,
@@ -746,6 +750,7 @@ fn agent_owner_restores_state_and_keeps_background_pty_without_control() {
     };
     let tail = AgentModelPatch {
         session: 1,
+        settings: initial.settings.clone(),
         prefix_bytes: 5,
         messages: vec![message("models")],
         ..AgentModelPatch::default()
@@ -2105,6 +2110,103 @@ fn agent_workspace_files_and_new_tab_use_selected_pane_without_changing_user_vie
             .map(|row| &row.cells)
             .eq(before.rows.iter().map(|row| &row.cells))
     );
+}
+
+#[test]
+fn agent_file_version_rechecks_the_edited_path_after_a_directory_change() {
+    use nextty_agent_core::files::version;
+
+    let server = TestServer::start();
+    let other = server.home().join("other");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("value"), "unrelated").unwrap();
+    let path = server.home().join("value");
+    let mut frontend = start(&server, "versions", program("/bin/sh", &["-i"]));
+    let pane = frontend.snapshot().unwrap().focused;
+    let mut owner = attach_agent_owner(&server, &mut frontend, "versions");
+    owner
+        .send(Action::AgentFile {
+            pane,
+            request: 1,
+            path: "value".into(),
+            operation: FileOperation::Edit {
+                old_text: None,
+                new_text: "committed".into(),
+            },
+        })
+        .unwrap();
+    wait_response(&mut owner, |event| {
+        matches!(event, Response::AgentFile {
+            request: 1,
+            result: Ok(FileResult::Edited { change, base }),
+        } if change.path == path && *base == version(b"committed"))
+    });
+    assert_eq!(fs::read(&path).unwrap(), b"committed");
+    input(&mut frontend, pane, "cd other\n");
+    wait_snapshot(&mut frontend, |snapshot| {
+        snapshot.pane(pane).unwrap().cwd.as_ref() == Some(&other)
+    });
+    fs::write(&path, "external!").unwrap();
+    owner
+        .send(Action::AgentFile {
+            pane,
+            request: 2,
+            path,
+            operation: FileOperation::Version,
+        })
+        .unwrap();
+    wait_response(&mut owner, |event| {
+        matches!(event, Response::AgentFile {
+            request: 2,
+            result: Ok(FileResult::Version { base }),
+        } if *base == version(b"external!"))
+    });
+}
+
+#[test]
+fn full_file_queue_rejects_an_edit_before_dispatch() {
+    let server = TestServer::start();
+    let path = server.home().join("untouched");
+    let mut frontend = start(&server, "queue", program("/bin/sleep", &["30"]));
+    let pane = frontend.snapshot().unwrap().focused;
+    let mut owner = attach_agent_owner(&server, &mut frontend, "queue");
+    let limit = MAX_PENDING_FILES as u64;
+    for request in 0..=limit {
+        let operation = if request == limit {
+            FileOperation::Edit {
+                old_text: None,
+                new_text: "unexpected".into(),
+            }
+        } else {
+            FileOperation::Read { offset: 0 }
+        };
+        owner
+            .send(Action::AgentFile {
+                pane,
+                request,
+                path: path.clone(),
+                operation,
+            })
+            .unwrap();
+    }
+    let mut replies = 0;
+    wait(&mut owner, |_, events| {
+        for event in events {
+            if let Response::AgentFile { request, result } = event {
+                if *request == limit {
+                    assert!(
+                        result
+                            .as_ref()
+                            .unwrap_err()
+                            .contains("pending file requests")
+                    );
+                }
+                replies += 1;
+            }
+        }
+        replies == limit + 1
+    });
+    assert!(!path.exists());
 }
 
 #[test]

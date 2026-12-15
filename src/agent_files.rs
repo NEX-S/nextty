@@ -1,4 +1,6 @@
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::fs::{self, File, Metadata, OpenOptions, Permissions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -8,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 const READ_LIMIT: usize = 16 * 1024;
 const FILE_LIMIT: usize = 8 * 1024 * 1024;
 const MATCH_LIMIT: usize = 100;
+const READ_CHUNK: usize = 64 * 1024;
 static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +25,7 @@ pub enum FileOperation {
         old_text: Option<String>,
         new_text: String,
     },
+    Version,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +66,10 @@ pub enum FileResult {
     },
     Edited {
         change: AgentChange,
+        base: String,
+    },
+    Version {
+        base: String,
     },
 }
 
@@ -75,12 +83,12 @@ pub(crate) fn execute(
         FileOperation::Read { offset } => {
             let (mut file, metadata) = open_regular(&path)?;
             file.seek(SeekFrom::Start(offset))?;
-            let mut bytes = read_bounded(
-                &mut file,
-                metadata.len().saturating_sub(offset),
-                READ_LIMIT + 1,
-                canceled,
-            )?;
+            let limit = (READ_LIMIT + 1) as u64;
+            let size = metadata.len().saturating_sub(offset).min(limit);
+            let mut bytes = Vec::with_capacity(size as usize);
+            check_canceled(canceled)?;
+            file.take(limit).read_to_end(&mut bytes)?;
+            check_canceled(canceled)?;
             let available = bytes.len();
             bytes.truncate(READ_LIMIT);
             let text = match String::from_utf8(bytes) {
@@ -109,6 +117,7 @@ pub(crate) fn execute(
         FileOperation::Search { query } => {
             let mut search = FileSearch {
                 finder: memchr::memmem::Finder::new(query.as_bytes()),
+                bytes: Vec::new(),
                 matches: Vec::new(),
                 remaining: READ_LIMIT,
                 truncated: false,
@@ -121,15 +130,40 @@ pub(crate) fn execute(
                 truncated: search.truncated,
             })
         }
+        FileOperation::Version => {
+            let (file, original) = open_regular(&path)?;
+            let oversized = || io::Error::other("file exceeds 8 MiB version limit");
+            if original.len() > FILE_LIMIT as u64 {
+                return Err(oversized());
+            }
+            let mut file = file.take((FILE_LIMIT + 1) as u64);
+            let mut hash = Sha256::new();
+            let mut chunk = [0; READ_CHUNK];
+            loop {
+                check_canceled(canceled)?;
+                let n = file.read(&mut chunk)?;
+                if n == 0 {
+                    break;
+                }
+                if file.limit() == 0 {
+                    return Err(oversized());
+                }
+                hash.update(&chunk[..n]);
+            }
+            if !same_file(&original, &fs::metadata(path)?) {
+                return Err(io::Error::other("file changed during version check"));
+            }
+            check_canceled(canceled)?;
+            Ok(FileResult::Version {
+                base: format!("{:x}", hash.finalize()),
+            })
+        }
         FileOperation::Edit { old_text, new_text } => {
-            let change = if let Some(old_text) = old_text {
+            let (change, base) = if let Some(old_text) = old_text {
                 let target = fs::canonicalize(&path)?;
                 let (mut file, metadata) = open_regular(&target)?;
-                if metadata.len() > FILE_LIMIT as u64 {
-                    return Err(io::Error::other("file exceeds 8 MiB edit limit"));
-                }
-                let bytes = read_bounded(&mut file, metadata.len(), FILE_LIMIT + 1, canceled)?;
-                if bytes.len() > FILE_LIMIT {
+                let mut bytes = Vec::new();
+                if !read_within_limit(&mut file, metadata.len(), &mut bytes, canceled)? {
                     return Err(io::Error::other("file exceeds 8 MiB edit limit"));
                 }
                 let text = std::str::from_utf8(&bytes)
@@ -144,41 +178,53 @@ pub(crate) fn execute(
                     return Err(io::Error::other("old_text occurs more than once"));
                 }
                 let pieces = [&text[..start], &new_text, &text[start + old_text.len()..]];
-                let staged = stage(&target, &pieces, Some(metadata.permissions()), canceled)?;
+                let (staged, base) =
+                    stage(&target, &pieces, Some(metadata.permissions()), canceled)?;
                 check_unchanged(&path, &target, &metadata, &bytes, canceled)?;
                 check_canceled(canceled)?;
                 fs::rename(&staged.0, &target)?;
-                let after = pieces.concat();
-                edit_change(path, text, &after)
+                (edit_change(path, text, pieces), base)
             } else {
-                let staged = stage(&path, &[&new_text], None, canceled)?;
+                let (staged, base) = stage(&path, &[&new_text], None, canceled)?;
                 check_canceled(canceled)?;
                 fs::hard_link(&staged.0, &path)?;
-                edit_change(path, "", &new_text)
+                (edit_change(path, "", ["", &new_text, ""]), base)
             };
-            Ok(FileResult::Edited { change })
+            Ok(FileResult::Edited { change, base })
         }
     }
 }
 
-fn edit_change(path: PathBuf, before: &str, after: &str) -> AgentChange {
+fn edit_change(path: PathBuf, before: &str, after: [&str; 3]) -> AgentChange {
     let mut change = AgentChange {
         path,
         ..AgentChange::default()
     };
-    if before == after {
+    let [prefix, replacement, suffix] = after;
+    if &before[prefix.len()..before.len() - suffix.len()] == replacement {
         return change;
     }
     let (start, suffix_len) = unchanged_lines(before, after);
     let (prefix, old) = before.split_at(start);
-    let new = &after[start..];
     let (removed, suffix) = old.split_at(old.len() - suffix_len);
-    let added = &new[..new.len() - suffix_len];
+    // Join only the changed lines, not a second copy of the whole file.
+    let end = after.iter().map(|part| part.len()).sum::<usize>() - suffix_len;
+    let mut offset = 0;
+    let parts = after.map(|part| {
+        let local = |index: usize| index.saturating_sub(offset).min(part.len());
+        let slice = &part[local(start)..local(end)];
+        offset += part.len();
+        slice
+    });
+    let added = match parts {
+        ["", text, ""] => Cow::Borrowed(text),
+        _ => Cow::Owned(parts.concat()),
+    };
     let lines = |s: &str| {
         memchr::memchr_iter(b'\n', s.as_bytes()).count()
             + usize::from(!s.is_empty() && !s.ends_with('\n'))
     };
-    let (old_len, new_len) = (lines(removed), lines(added));
+    let (old_len, new_len) = (lines(removed), lines(&added));
     change.removed = old_len as u32;
     change.added = new_len as u32;
     let lead = prefix
@@ -208,7 +254,7 @@ fn edit_change(path: PathBuf, before: &str, after: &str) -> AgentChange {
     let lines = [
         (" ", context_before),
         ("-", removed),
-        ("+", added),
+        ("+", &added),
         (" ", context_after),
     ]
     .into_iter()
@@ -231,30 +277,38 @@ fn edit_change(path: PathBuf, before: &str, after: &str) -> AgentChange {
     change
 }
 
-fn unchanged_lines(before: &str, after: &str) -> (usize, usize) {
-    // Compare bytes, then round inward to whole lines before slicing UTF-8.
-    let same = before
-        .bytes()
-        .zip(after.bytes())
-        .take_while(|(a, b)| a == b)
-        .count();
+fn unchanged_lines(before: &str, after: [&str; 3]) -> (usize, usize) {
+    let [prefix, replacement, suffix] = after;
+    // Repeated text can move the first difference past the replacement.
+    let same = prefix.len()
+        + before[prefix.len()..]
+            .bytes()
+            .zip(replacement.bytes().chain(suffix.bytes()))
+            .take_while(|(a, b)| a == b)
+            .count();
     let start = memchr::memrchr(b'\n', &before.as_bytes()[..same]).map_or(0, |i| i + 1);
-    let old = &before[start..];
-    let new = &after[start..];
-    let same = old
-        .bytes()
-        .rev()
-        .zip(new.bytes().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
+    let after_len = prefix.len() + replacement.len() + suffix.len();
+    let limit = before.len().min(after_len) - start;
+    let known = suffix.len().min(limit);
+    let same = known
+        + before[..before.len() - suffix.len()]
+            .bytes()
+            .rev()
+            .zip(prefix.bytes().chain(replacement.bytes()).rev())
+            .take(limit - known)
+            .take_while(|(a, b)| a == b)
+            .count();
     // One side can match to its beginning while the other starts mid-line.
-    let suffix_len = if [old, new].iter().all(|s| {
-        let rest = &s.as_bytes()[..s.len() - same];
-        rest.is_empty() || rest.ends_with(b"\n")
-    }) {
+    let suffix_len = if [
+        before.bytes().rev().nth(same),
+        after.iter().rev().flat_map(|s| s.bytes().rev()).nth(same),
+    ]
+    .into_iter()
+    .all(|byte| byte.is_none_or(|b| b == b'\n'))
+    {
         same
     } else {
-        memchr::memchr(b'\n', &old.as_bytes()[old.len() - same..]).map_or(0, |i| same - i - 1)
+        memchr::memchr(b'\n', &before.as_bytes()[before.len() - same..]).map_or(0, |i| same - i - 1)
     };
     (start, suffix_len)
 }
@@ -285,26 +339,30 @@ fn open_regular(path: &Path) -> io::Result<(File, Metadata)> {
     Ok((file, metadata))
 }
 
-fn read_bounded(
+fn read_within_limit(
     file: &mut File,
     size: u64,
-    limit: usize,
+    bytes: &mut Vec<u8>,
     canceled: &AtomicBool,
-) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::with_capacity(size.min(limit as u64) as usize);
-    let mut file = file.take(limit as u64);
+) -> io::Result<bool> {
+    if size > FILE_LIMIT as u64 {
+        return Ok(false);
+    }
+    bytes.clear();
+    bytes.reserve(size as usize);
+    let mut file = file.take((FILE_LIMIT + 1) as u64);
     loop {
         check_canceled(canceled)?;
-        if file.by_ref().take(64 * 1024).read_to_end(&mut bytes)? < 64 * 1024 {
-            break;
+        if file.by_ref().take(READ_CHUNK as u64).read_to_end(bytes)? < READ_CHUNK {
+            check_canceled(canceled)?;
+            return Ok(bytes.len() <= FILE_LIMIT);
         }
     }
-    check_canceled(canceled)?;
-    Ok(bytes)
 }
 
 struct FileSearch<'a> {
     finder: memchr::memmem::Finder<'a>,
+    bytes: Vec<u8>,
     matches: Vec<FileMatch>,
     remaining: usize,
     truncated: bool,
@@ -329,8 +387,10 @@ impl FileSearch<'_> {
             entries.push((entry.file_name(), entry.file_type()?.is_file()));
         }
         entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let mut child = PathBuf::new();
         for (name, regular) in entries {
-            let child = path.join(name);
+            path.clone_into(&mut child);
+            child.push(name);
             // open_regular checks the opened file. Recheck directories before descending.
             let result = if regular {
                 self.search_file(&child)
@@ -351,42 +411,39 @@ impl FileSearch<'_> {
     fn search_file(&mut self, path: &Path) -> io::Result<bool> {
         check_canceled(self.canceled)?;
         let (mut file, metadata) = open_regular(path)?;
-        if metadata.len() > FILE_LIMIT as u64 {
+        let bytes = &mut self.bytes;
+        if !read_within_limit(&mut file, metadata.len(), bytes, self.canceled)? {
             self.truncated = true;
             return Ok(false);
         }
-        let bytes = read_bounded(&mut file, metadata.len(), FILE_LIMIT + 1, self.canceled)?;
-        if bytes.len() > FILE_LIMIT {
-            self.truncated = true;
-            return Ok(false);
-        }
-        let Some(mut found) = self.finder.find(&bytes) else {
+        let Some(mut found) = self.finder.find(bytes) else {
             return Ok(false);
         };
-        let Ok(text) = std::str::from_utf8(&bytes) else {
+        let Ok(text) = std::str::from_utf8(bytes) else {
             return Ok(false);
         };
         if text.contains('\0') {
             return Ok(false);
         }
+        let first_newline = memchr::memchr(b'\n', self.finder.needle());
         let mut offset = 0;
         let mut line = 1;
         while offset < text.len() {
             check_canceled(self.canceled)?;
+            if self.matches.len() == MATCH_LIMIT || self.remaining == 0 {
+                self.truncated = true;
+                return Ok(true);
+            }
             let skipped = &bytes[offset..found];
             line += memchr::memchr_iter(b'\n', skipped).count() as u64;
             let start = memchr::memrchr(b'\n', skipped).map_or(offset, |index| offset + index + 1);
             let match_end = found + self.finder.needle().len();
             let end = memchr::memchr(b'\n', &bytes[match_end..])
                 .map_or(bytes.len(), |end| match_end + end);
-            offset =
-                memchr::memchr(b'\n', &bytes[found..]).map_or(bytes.len(), |end| found + end + 1);
+            // Multiline literals can match again on their second line.
+            offset = first_newline.map_or(end, |i| found + i) + 1;
             let text = &text[start..end];
             let column = found - start;
-            if self.matches.len() == MATCH_LIMIT || self.remaining == 0 {
-                self.truncated = true;
-                return Ok(true);
-            }
             let start = if text.len() > self.remaining {
                 column
             } else {
@@ -404,6 +461,9 @@ impl FileSearch<'_> {
                 text: text[start..end].to_owned(),
             });
             line += 1;
+            if offset >= bytes.len() {
+                break;
+            }
             let Some(next) = self.finder.find(&bytes[offset..]) else {
                 break;
             };
@@ -426,7 +486,7 @@ fn stage(
     parts: &[&str],
     permissions: Option<Permissions>,
     canceled: &AtomicBool,
-) -> io::Result<StagedFile> {
+) -> io::Result<(StagedFile, String)> {
     check_canceled(canceled)?;
     let parent = target
         .parent()
@@ -442,13 +502,25 @@ fn stage(
         .mode(if permissions.is_some() { 0o600 } else { 0o666 })
         .open(&path)?;
     let staged = StagedFile(path);
+    let mut hash = Sha256::new();
     for part in parts {
         file.write_all(part.as_bytes())?;
+        hash.update(part.as_bytes());
     }
     if let Some(permissions) = permissions {
         file.set_permissions(permissions)?;
     }
-    Ok(staged)
+    Ok((staged, format!("{:x}", hash.finalize())))
+}
+
+fn same_file(a: &Metadata, b: &Metadata) -> bool {
+    a.dev() == b.dev()
+        && a.ino() == b.ino()
+        && a.len() == b.len()
+        && a.mtime() == b.mtime()
+        && a.mtime_nsec() == b.mtime_nsec()
+        && a.ctime() == b.ctime()
+        && a.ctime_nsec() == b.ctime_nsec()
 }
 
 fn check_unchanged(
@@ -458,24 +530,31 @@ fn check_unchanged(
     bytes: &[u8],
     canceled: &AtomicBool,
 ) -> io::Result<()> {
-    let (mut file, opened) = open_regular(target)?;
-    let current = read_bounded(&mut file, opened.len(), FILE_LIMIT + 1, canceled)?;
-    let version = |metadata: &Metadata| {
-        (
-            metadata.dev(),
-            metadata.ino(),
-            metadata.len(),
-            metadata.mtime(),
-            metadata.mtime_nsec(),
-            metadata.ctime(),
-            metadata.ctime_nsec(),
-        )
-    };
+    let (file, _) = open_regular(target)?;
+    let mut file = file.take(bytes.len() as u64 + 1);
+    let mut remaining = bytes;
+    let mut chunk = Vec::with_capacity(bytes.len().min(READ_CHUNK));
+    let changed = || io::Error::other("file changed during edit");
+    loop {
+        check_canceled(canceled)?;
+        chunk.clear();
+        if file
+            .by_ref()
+            .take(READ_CHUNK as u64)
+            .read_to_end(&mut chunk)?
+            == 0
+        {
+            break;
+        }
+        remaining = remaining
+            .strip_prefix(chunk.as_slice())
+            .ok_or_else(changed)?;
+    }
     if fs::canonicalize(path)? != target
-        || version(original) != version(&fs::metadata(target)?)
-        || current != bytes
+        || !same_file(original, &fs::metadata(target)?)
+        || !remaining.is_empty()
     {
-        return Err(io::Error::other("file changed during edit"));
+        return Err(changed());
     }
     Ok(())
 }
@@ -483,6 +562,7 @@ fn check_unchanged(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nextty_agent_core::files::version;
     use std::ffi::{CString, OsStr};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{PermissionsExt, symlink};
@@ -674,10 +754,11 @@ mod tests {
         assert_eq!(
             edit(link.clone(), Some("old"), "new", &AtomicBool::new(false)).unwrap(),
             FileResult::Edited {
+                base: version(b"prefix\nnew\nuser changed suffix\n"),
                 change: edit_change(
                     link.clone(),
                     "prefix\nold\nuser changed suffix\n",
-                    "prefix\nnew\nuser changed suffix\n"
+                    ["prefix\n", "new", "\nuser changed suffix\n"]
                 )
             }
         );
@@ -702,8 +783,8 @@ mod tests {
             assert!(edit(path.clone(), Some(old_text), "new", &canceled).is_err());
             assert_eq!(fs::read_to_string(&path).unwrap(), "aaa\n");
         }
-        let (mut file, metadata) = open_regular(&path).unwrap();
-        let original = read_bounded(&mut file, metadata.len(), FILE_LIMIT + 1, &canceled).unwrap();
+        let metadata = fs::metadata(&path).unwrap();
+        let original = fs::read(&path).unwrap();
         fs::write(&path, "bbb\n").unwrap();
         assert!(check_unchanged(&path, &path, &metadata, &original, &canceled).is_err());
         assert_eq!(fs::read_to_string(path).unwrap(), "bbb\n");
@@ -766,18 +847,56 @@ mod tests {
     }
 
     #[test]
+    fn version_covers_the_whole_created_file_even_when_the_diff_is_clipped() {
+        let directory = Directory::new();
+        let path = directory.0.join("text");
+        let canceled = AtomicBool::new(false);
+        let text = format!("{}\r\n界", "x".repeat(READ_CHUNK));
+        let FileResult::Edited { change, base } =
+            edit(path.clone(), None, &text, &canceled).unwrap()
+        else {
+            panic!();
+        };
+        assert!(change.truncated);
+        assert_eq!(base, version(text.as_bytes()));
+        assert_eq!(
+            execute(path, FileOperation::Version, &canceled).unwrap(),
+            FileResult::Version { base }
+        );
+    }
+
+    #[test]
+    fn version_reports_missing_oversized_and_canceled_reads() {
+        let directory = Directory::new();
+        let path = directory.0.join("text");
+        let canceled = AtomicBool::new(false);
+        let read = || execute(path.clone(), FileOperation::Version, &canceled);
+        assert_eq!(read().unwrap_err().kind(), io::ErrorKind::NotFound);
+        File::create(&path)
+            .unwrap()
+            .set_len(FILE_LIMIT as u64 + 1)
+            .unwrap();
+        assert!(read().unwrap_err().to_string().contains("8 MiB"));
+        fs::write(&path, "present").unwrap();
+        canceled.store(true, Ordering::Release);
+        assert_eq!(read().unwrap_err().kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[test]
     fn special_files_are_never_opened_for_blocking_reads() {
         let directory = Directory::new();
         let path = directory.0.join("fifo");
         let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
         let canceled = AtomicBool::new(false);
-        assert_eq!(
-            execute(path.clone(), FileOperation::Read { offset: 0 }, &canceled)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
+        for operation in [FileOperation::Read { offset: 0 }, FileOperation::Version] {
+            assert_eq!(
+                execute(path.clone(), operation, &canceled)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
         assert_eq!(
             edit(path, Some("old"), "new", &canceled)
                 .unwrap_err()
@@ -792,14 +911,21 @@ mod tests {
     fn edit_context_requires_whole_lines_on_both_sides() {
         let before = "out\none\ntwo\n中\r\ntail\nlast\nout";
         let after = "out\none\ntwo\n前中\r\ntail\nlast\nout";
-        let change = edit_change("test".into(), before, after);
+        let change = edit_change("test".into(), before, ["", after, ""]);
         assert_eq!((change.added, change.removed), (1, 1));
         assert_eq!(
             change.diff,
             "--- a/test\n+++ b/test\n@@ -2,5 +2,5 @@\n one\n two\n-中\r\n+前中\r\n tail\n last\n"
         );
-        let change = edit_change("test".into(), "中\n", "丮\n");
+        let change = edit_change("test".into(), "中\n", ["", "丮", "\n"]);
         assert!(change.diff.ends_with("-中\n+丮\n"));
+    }
+
+    #[test]
+    fn edit_repeated_lines_extend_the_common_prefix_past_the_replacement() {
+        let change = edit_change("test".into(), "a\nx\nx\nb\n", ["a\n", "", "x\nb\n"]);
+        assert_eq!((change.added, change.removed), (0, 1));
+        assert!(change.diff.ends_with(" a\n x\n-x\n b\n"));
     }
 
     #[test]
@@ -813,9 +939,10 @@ mod tests {
             "new\nnext",
             &AtomicBool::new(false),
         );
-        let FileResult::Edited { change } = result.unwrap() else {
+        let FileResult::Edited { change, base } = result.unwrap() else {
             panic!()
         };
+        assert_eq!(base, version(&fs::read(&path).unwrap()));
         assert_eq!((change.added, change.removed), (2, 1));
         assert!(
             change
@@ -825,12 +952,12 @@ mod tests {
         assert!(change.diff.contains(" head\n"));
         assert!(change.diff.contains(" tail\n"));
         assert!(!change.truncated);
-        let noop = edit_change(path.clone(), "same", "same");
+        let noop = edit_change(path.clone(), "same", ["", "same", ""]);
         assert_eq!((noop.added, noop.removed, noop.diff.as_str()), (0, 0, ""));
-        let created = edit_change(path.clone(), "", "one\ntwo");
+        let created = edit_change(path.clone(), "", ["", "one\ntwo", ""]);
         assert_eq!((created.added, created.removed), (2, 0));
         assert!(created.diff.contains("\\ No newline at end of file"));
-        let clipped = edit_change(path, "", &"中".repeat(READ_LIMIT));
+        let clipped = edit_change(path, "", ["", &"中".repeat(READ_LIMIT), ""]);
         assert_eq!(clipped.added, 1);
         assert!(clipped.truncated);
         assert!(clipped.diff.len() <= READ_LIMIT);

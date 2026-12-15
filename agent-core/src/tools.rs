@@ -45,8 +45,8 @@ pub fn schema(name: &str) -> Value {
             vec!["path"],
         ),
         "monitor" => (
-            "Wait once for the file to differ from its previously observed base. Use 'missing' for a file that does not yet exist.",
-            json!({"path":string,"base":string}),
+            "Wait for a change from the file's observed base ('missing' for an absent file). If the user set a deadline, pass the remaining seconds as timeout. Expiry blocks the task without polling or continuing.",
+            json!({"path":string,"base":string,"timeout":{"type":"integer","minimum":1,"maximum":1800}}),
             vec!["path", "base"],
         ),
         _ => unreachable!("unknown built-in tool"),

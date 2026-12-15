@@ -62,6 +62,11 @@ def trial(binary, baseline, names, case):
                 return call('no-write', 'edit', path='b', base='missing', text='not authorized')
             return say(f"report:{name}:{data['evidence'][0]['text']}")
         results = {i['call_id']: json.loads(i['output']) for i in items if i.get('type') == 'function_call_output'}
+        if case == 'retry-write':
+            if 'write' not in results:
+                return call('write', 'run', argv=['/bin/sh', '-c', 'echo done >> effects'])
+            assert results['write']['exit_code'] == 0
+            return say('finished')
         if case == 'root-write':
             if 'write' in results:
                 joins['write'] = results['write']
@@ -105,7 +110,25 @@ def trial(binary, baseline, names, case):
         def do_POST(self):
             try:
                 assert self.path == '/v1/responses'
-                item = decide(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+                body = self.rfile.read(int(self.headers['Content-Length']))
+                item = decide(json.loads(body))
+                if case == 'retry-write' and item['type'] == 'message':
+                    assert joins.setdefault('request', body) == body
+                    counts['attempts'] += 1
+                    if counts['attempts'] == 1:
+                        self.send_response(503)
+                        self.send_header('Retry-After', '0')
+                        self.end_headers()
+                        return
+                    if counts['attempts'] == 2:
+                        self.send_response(200)
+                        self.send_header('Content-Type', 'text/event-stream')
+                        self.send_header('Retry-After', '0')
+                        self.end_headers()
+                        partial = call('partial', 'run', argv=['/bin/sh', '-c', 'echo partial >> effects'])
+                        event = {'type': 'response.output_item.done', 'item': partial}
+                        self.wfile.write(f'data: {json.dumps(event)}\n\n'.encode())
+                        return
                 status, payload = 200, {'status': 'completed', 'model': 'fixture', 'output': [item],
                                         'usage': {'total_tokens': 20}}
             except Exception as e:
@@ -185,6 +208,15 @@ def trial(binary, baseline, names, case):
             done = subprocess.run(args, cwd=work, env=env, text=True, capture_output=True, timeout=12)
             if failures:
                 raise failures[0]
+            if case == 'retry-write':
+                assert done.returncode == 0 and done.stdout.strip() == 'finished', done
+                assert counts['attempts'] == 3 and (work / 'effects').read_text() == 'done\n'
+                db, = (root / 'state').rglob('session.db')
+                with sqlite3.connect(db) as conn:
+                    events = dict(conn.execute('SELECT kind, count(*) FROM events GROUP BY kind'))
+                assert events['Reserve'] == 4 and events['Response'] == 2 and events['Intent'] == 1, events
+                print('retry-write append count=1 after HTTP 503 and an interrupted tool stream')
+                return
             if case == 'root-write':
                 assert done.returncode == 0 and 'unknown' in joins['write']['error'].lower(), done
                 assert (work / 'effects').read_text() == 'done\n'
@@ -237,7 +269,7 @@ if __name__ == '__main__':
     opts = parser.parse_args()
     scenarios = [('a', 'clean'), ('ab', 'clean'), ('abc', 'clean'), ('ab', 'crash'), ('', 'root-write')]
     if not opts.baseline:
-        scenarios += [('a', 'swarm-one'), ('c', 'swarm-seq'), ('ab', 'partial'), ('ab', 'swarm-retry'),
+        scenarios += [('', 'retry-write'), ('a', 'swarm-one'), ('c', 'swarm-seq'), ('ab', 'partial'), ('ab', 'swarm-retry'),
                       ('ab', 'stale'), ('a', 'deny-write'), ('a', 'omit-role'), ('a', 'manual'), ('a', 'deny-read')]
     for names, case in scenarios:
         trial(opts.binary.resolve(), opts.baseline, names, case)

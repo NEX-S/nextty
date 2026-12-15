@@ -23,3 +23,8 @@ history_limit_bytes = 1_073_741_824
 # agent_key_file = "/absolute/path/to/private/llmux.key"
 # agent_model = "deepseek-flash"
 # agent_profile = "dev"
+# Extra attempts after transient errors or output truncation (0 disables retries, maximum 10).
+agent_max_retries = 3
+
+# Compact older exchanges at this estimated context size (tokens, not cumulative usage).
+agent_auto_compact_tokens = 800_000
