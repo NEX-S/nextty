@@ -75,7 +75,7 @@ pub async fn cli(options: Options, task: String, effort: Option<String>) -> Resu
         !task.trim().is_empty() || options.resume.is_some(),
         "nextty agent requires a task or resume SESSION"
     );
-    let (events, mut rx) = mpsc::unbounded_channel();
+    let (events, mut rx) = mpsc::channel(16);
     let log = tokio::spawn(async move {
         while let Some(event) = rx.recv().await {
             eprintln!("{event}");

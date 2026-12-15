@@ -129,7 +129,7 @@ pub(crate) struct Csi {
     pub(crate) prefix: u8,
     pub(crate) intermediate: u8,
     ignored: bool,
-    started: bool,
+    at_start: bool,
 }
 
 impl Csi {
@@ -138,46 +138,41 @@ impl Csi {
         *self = Self {
             values: self.values,
             count: 1,
+            at_start: true,
             ..Self::default()
         };
         self.values[0] = 0;
     }
 
-    fn byte(&mut self, byte: u8) {
-        match byte {
-            b'0'..=b'9' if self.intermediate == 0 => {
-                self.started = true;
-                let value = &mut self.values[self.count - 1];
-                let next = u32::from(*value) * 10 + u32::from(byte - b'0');
-                if next <= u32::from(u16::MAX) {
-                    *value = next as u16;
-                } else {
-                    self.ignored = true;
+    // Consume through the final byte, but leave embedded controls to the parser.
+    fn parse(&mut self, bytes: &[u8]) -> (usize, Option<u8>) {
+        for (i, &byte) in bytes.iter().enumerate() {
+            match byte {
+                0x40..=0x7e => return (i + 1, Some(byte)),
+                0..=0x1f | 0x7f => return (i, None),
+                b'0'..=b'9' if self.intermediate == 0 => {
+                    let value = &mut self.values[self.count - 1];
+                    let next = u32::from(*value) * 10 + u32::from(byte - b'0');
+                    if next <= u32::from(u16::MAX) {
+                        *value = next as u16;
+                    } else {
+                        self.ignored = true;
+                    }
                 }
-            }
-            b';' | b':' if self.intermediate == 0 => {
-                self.started = true;
-                if self.count == self.values.len() {
-                    self.ignored = true;
-                } else {
+                b';' | b':' if self.intermediate == 0 && self.count < self.values.len() => {
                     if byte == b':' {
                         self.colons |= 1 << self.count;
                     }
                     self.values[self.count] = 0;
                     self.count += 1;
                 }
+                b'<'..=b'?' if self.at_start => self.prefix = byte,
+                0x20..=0x2f if self.intermediate == 0 => self.intermediate = byte,
+                _ => self.ignored = true,
             }
-            b'<'..=b'?'
-                if self.count == 1
-                    && !self.started
-                    && self.prefix == 0
-                    && self.intermediate == 0 =>
-            {
-                self.prefix = byte
-            }
-            0x20..=0x2f if self.intermediate == 0 => self.intermediate = byte,
-            _ => self.ignored = true,
+            self.at_start = false;
         }
+        (bytes.len(), None)
     }
 
     pub(crate) fn params(&self) -> &[u16] {
@@ -210,26 +205,24 @@ pub struct Parser {
 #[inline]
 fn text_prefix(bytes: &[u8]) -> usize {
     // The caller classified the first byte; short styled text often ends right after it.
-    if bytes.get(1).is_none_or(|b| *b < 0x20 || *b == 0x7f) {
+    if bytes.get(1).is_none_or(u8::is_ascii_control) {
         return 1;
     }
+    // A whole block can vectorize; only the final block needs an exact index.
     let mut rest = bytes;
-    while let Some((word, tail)) = rest.split_first_chunk::<8>() {
-        let word = u64::from_ne_bytes(*word);
-        let c0 = word.wrapping_sub(0x2020_2020_2020_2020) & !word;
-        let del = word ^ 0x7f7f_7f7f_7f7f_7f7f;
-        let controls =
-            (c0 | (del.wrapping_sub(0x0101_0101_0101_0101) & !del)) & 0x8080_8080_8080_8080;
-        if controls != 0 {
+    while let Some((block, tail)) = rest.split_first_chunk::<16>() {
+        if block
+            .iter()
+            .fold(false, |control, b| control | b.is_ascii_control())
+        {
             break;
         }
         rest = tail;
     }
-    // Borrowing can mark neighbouring bytes; locate the exact boundary below.
     bytes.len() - rest.len()
         + rest
             .iter()
-            .position(|b| *b < 0x20 || *b == 0x7f)
+            .position(u8::is_ascii_control)
             .unwrap_or(rest.len())
 }
 
@@ -243,19 +236,21 @@ impl Parser {
     pub fn advance(&mut self, core: &mut Core, bytes: &[u8]) -> (usize, bool) {
         let mut position = 0;
         // Backpressure is checked per slice; a slice scrolls at most one row per byte.
-        while position < bytes.len() && core.history_read_ready() {
-            let slice = &bytes[position..bytes.len().min(position + 512)];
-            let mut taken = 0;
-            while taken < slice.len() {
-                if self.state == State::Ground && slice[taken] >= 0x20 && slice[taken] != 0x7f {
-                    let length = text_prefix(&slice[taken..]);
-                    self.text(core, &slice[taken..taken + length]);
-                    taken += length;
-                } else {
-                    taken += self.step(core, &slice[taken..]);
-                }
+        for mut slice in bytes.chunks(512) {
+            if !core.history_read_ready() {
+                break;
             }
-            position += taken;
+            position += slice.len();
+            while let Some(byte) = slice.first() {
+                let taken = if self.state == State::Ground && !byte.is_ascii_control() {
+                    let length = text_prefix(slice);
+                    self.text(core, &slice[..length]);
+                    length
+                } else {
+                    self.step(core, slice)
+                };
+                slice = &slice[taken..];
+            }
         }
         (
             position,
@@ -264,6 +259,10 @@ impl Parser {
     }
 
     fn text(&mut self, core: &mut Core, mut bytes: &[u8]) {
+        if self.utf8_len == 0 && bytes.is_ascii() {
+            core.input_ascii(bytes);
+            return;
+        }
         // Consume just the continuation bytes of a split scalar.
         while self.utf8_len != 0
             && let Some((&byte, rest)) = bytes.split_first()
@@ -353,7 +352,7 @@ impl Parser {
                     self.state = State::Escape;
                     return self.step(core, bytes);
                 }
-                _ if self.state == State::Osc && byte >= 0x20 && byte != 0x7f => {
+                _ if self.state == State::Osc && !byte.is_ascii_control() => {
                     let length = text_prefix(bytes);
                     self.osc.extend_from_slice(&bytes[..length]);
                     return length;
@@ -362,7 +361,7 @@ impl Parser {
             }
             return 1;
         }
-        if byte < 0x20 || byte == 0x7f {
+        if byte.is_ascii_control() {
             if self.utf8_len != 0 {
                 core.input_text("\u{fffd}");
                 self.utf8_len = 0;
@@ -404,13 +403,16 @@ impl Parser {
                     self.state = State::EscapeIntermediate(0xff);
                 }
             }
-            State::Csi if (0x40..=0x7e).contains(&byte) => {
-                self.state = State::Ground;
-                if !self.csi.ignored {
-                    core.csi(&self.csi, byte);
+            State::Csi => {
+                let (taken, final_byte) = self.csi.parse(bytes);
+                if let Some(byte) = final_byte {
+                    self.state = State::Ground;
+                    if !self.csi.ignored {
+                        core.csi(&self.csi, byte);
+                    }
                 }
+                return taken;
             }
-            State::Csi => self.csi.byte(byte),
             _ => (),
         }
         1

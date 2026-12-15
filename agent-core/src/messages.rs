@@ -196,10 +196,10 @@ pub(super) struct Stream {
 }
 
 impl Stream {
-    pub(super) fn event(
+    pub(super) async fn event(
         &mut self,
         mut event: Value,
-        publish: &mut impl FnMut(&str),
+        publish: &mut impl AsyncFnMut(&str),
     ) -> Result<Option<Value>> {
         match event["type"].as_str() {
             Some("message_start") => {
@@ -251,7 +251,7 @@ impl Stream {
                         };
                         full.push_str(part);
                         if field == "text" {
-                            publish(part);
+                            publish(part).await;
                         }
                     }
                     _ => {
@@ -320,8 +320,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn signed_thinking_and_parallel_tool_results_survive_the_next_request() -> Result<()> {
+    #[tokio::test]
+    async fn signed_thinking_and_parallel_tool_results_survive_the_next_request() -> Result<()> {
         let content = json!([
             {"type":"thinking","thinking":"","signature":"signed"},
             {"type":"tool_use","id":"a","name":"read","input":{"path":"a"}},
@@ -343,12 +343,13 @@ mod tests {
             ]);
         }
         events.push(json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":19}}));
-        let mut publish = |_: &str| panic!("private thinking or tool input leaked as text");
+        let mut publish = async |_: &str| panic!("private thinking or tool input leaked as text");
         for event in events {
-            assert!(message.event(event, &mut publish)?.is_none());
+            assert!(message.event(event, &mut publish).await?.is_none());
         }
         let complete = message
-            .event(json!({"type":"message_stop"}), &mut publish)?
+            .event(json!({"type":"message_stop"}), &mut publish)
+            .await?
             .unwrap();
         assert_eq!(
             complete["usage"],

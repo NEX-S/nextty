@@ -154,6 +154,8 @@ fn bulk_writes_match_character_writes() {
             "\x1b[?7h\x1b[0m",
             "\x1b[?7h\x1b[0m\x1b]133;A\x07",
             "\x1b[?7l\x1b[0m",
+            "\x1b[4h",
+            "\x1b(0",
         ] {
             let (mut bulk, mut bulk_parser) = terminal(columns, 3);
             let (mut scalar, mut scalar_parser) = terminal(columns, 3);
@@ -174,7 +176,7 @@ fn bulk_writes_match_character_writes() {
                 let snapshot = bulk.row(0).clone();
                 let old_cells = snapshot.cells.clone();
                 let old_extras = snapshot.extras().to_vec();
-                bulk.input_text(&text);
+                bulk_parser.advance(&mut bulk, text.as_bytes());
                 for ch in text.chars() {
                     scalar.input(ch);
                 }

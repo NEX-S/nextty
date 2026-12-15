@@ -289,7 +289,7 @@ impl SystemStats {
             ("\u{f0a0}", disk),
             ("\u{f0ec}", values[4]),
         ]
-        .map(|(icon, value)| format!("{icon} {}", percent(value)))
+        .map(|(icon, value)| format!("{icon} {:>3}", percent(value)))
     }
 
     /// Usage of the filesystem holding the directory, unless the sample is for another one.

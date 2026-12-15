@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/NEX-S/nextty"
-description = "A Linux terminal, editor and coding agent"
+description = "A Linux terminal with a built-in coding agent"
 
 [workspace]
 members = ["agent-core"]

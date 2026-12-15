@@ -69,9 +69,6 @@ pub struct FileNav {
     focus: FileFocus,
     pub(crate) preview_path: Option<PathBuf>,
     pub(crate) preview: Preview,
-    pub(crate) preview_scroll: usize,
-    pub(crate) preview_left: usize,
-    drafts: HashMap<PathBuf, crate::editor::Document>,
     previews: Option<Worker<(u64, PathBuf), (u64, Preview)>>,
     pub(crate) preview_generation: u64,
     pub(crate) preview_pending: bool,
@@ -80,19 +77,30 @@ pub struct FileNav {
 #[derive(Default)]
 pub(crate) struct Preview {
     pub lines: Vec<String>,
-    pub doc: Option<crate::editor::Document>,
+    pub longest: usize,
+    pub top: usize,
+    pub left: usize,
     pub error: Option<io::Error>,
     pub truncated: bool,
 }
 
 impl Preview {
-    pub fn rows(&self) -> &[String] {
-        self.doc.as_ref().map_or(&self.lines, |doc| doc.lines())
-    }
-
-    fn message(text: &str) -> Self {
+    pub(crate) fn text(text: &str, truncated: bool) -> Self {
+        let mut rows = text.lines();
+        let lines: Vec<_> = rows
+            .by_ref()
+            .take(PREVIEW_LINE_LIMIT)
+            .map(str::to_owned)
+            .collect();
+        let longest = lines
+            .iter()
+            .map(|line| crate::width::line_width(line))
+            .max()
+            .unwrap_or(0);
         Self {
-            lines: vec![text.into()],
+            lines,
+            longest,
+            truncated: truncated || rows.next().is_some(),
             ..Self::default()
         }
     }
@@ -145,9 +153,6 @@ impl FileNav {
             focus: FileFocus::List,
             preview_path: None,
             preview: Preview::default(),
-            preview_scroll: 0,
-            preview_left: 0,
-            drafts: HashMap::new(),
             previews: None,
             preview_generation: 0,
             preview_pending: false,
@@ -196,43 +201,31 @@ impl FileNav {
     }
 
     pub fn focus_preview(&mut self) -> io::Result<()> {
-        if self.selected().is_some_and(|entry| !entry.is_dir) {
-            if self.previews.is_none() {
-                let wake = self.scans.notification.clone();
-                self.previews = Some(Worker::new(
-                    "nextty-preview",
-                    wake,
-                    |(id, path): (u64, PathBuf), publish| {
-                        let preview = read_preview(&path).unwrap_or_else(|error| Preview {
-                            error: Some(error),
-                            ..Preview::default()
-                        });
-                        publish((id, preview));
-                    },
-                )?);
-            }
-            let path = self.selected().unwrap().path.clone();
-            if self.preview_path.as_ref() == Some(&path)
-                && self.preview.doc.as_ref().is_some_and(|d| d.dirty())
-            {
-                self.focus_document();
-                return Ok(());
-            }
-            self.close_preview();
-            self.focus_document();
-            self.preview_scroll = 0;
-            self.preview_left = 0;
-            if let Some(doc) = self.drafts.remove(&path) {
-                self.preview.doc = Some(doc);
-            } else {
-                self.preview_pending = true;
-                self.previews
-                    .as_ref()
-                    .unwrap()
-                    .submit((self.preview_generation, path.clone()));
-            }
-            self.preview_path = Some(path);
+        let Some(entry) = self.selected().filter(|entry| !entry.is_dir) else {
+            return Ok(());
+        };
+        let path = entry.path.clone();
+        if self.previews.is_none() {
+            self.previews = Some(Worker::new(
+                "nextty-preview",
+                self.scans.notification.clone(),
+                |(id, path): (u64, PathBuf), publish| {
+                    let preview = read_preview(&path).unwrap_or_else(|error| Preview {
+                        error: Some(error),
+                        ..Preview::default()
+                    });
+                    publish((id, preview));
+                },
+            )?);
         }
+        self.close_preview();
+        self.focus_document();
+        self.preview_pending = true;
+        self.previews
+            .as_ref()
+            .unwrap()
+            .submit((self.preview_generation, path.clone()));
+        self.preview_path = Some(path);
         Ok(())
     }
 
@@ -244,46 +237,10 @@ impl FileNav {
         self.focus = FileFocus::Preview;
     }
 
-    pub fn has_unsaved(&self) -> bool {
-        !self.drafts.is_empty() || self.preview.doc.as_ref().is_some_and(|doc| doc.dirty())
-    }
-
-    pub fn unsaved_paths(&self) -> Vec<PathBuf> {
-        let mut paths: Vec<_> = self.drafts.keys().cloned().collect();
-        paths.sort();
-        if self.preview.doc.as_ref().is_some_and(|d| d.dirty()) {
-            paths.insert(0, self.preview_path.clone().unwrap());
-        }
-        paths
-    }
-
-    pub fn show_draft(&mut self, path: PathBuf) {
-        if self.preview_path.as_ref() != Some(&path) {
-            self.close_preview();
-            self.preview.doc = self.drafts.remove(&path);
-            self.preview_path = Some(path);
-            self.preview_scroll = 0;
-            self.preview_left = 0;
-        }
-        self.focus_document();
-    }
-
-    pub fn save_drafts(&mut self) -> io::Result<()> {
-        for path in self.unsaved_paths() {
-            self.show_draft(path.clone());
-            self.preview.doc.as_mut().unwrap().save(&path)?;
-        }
-        Ok(())
-    }
-
     pub fn close_preview(&mut self) {
         self.preview_generation += 1;
         self.focus_list();
-        if let (Some(path), Some(doc)) = (self.preview_path.take(), self.preview.doc.take())
-            && doc.dirty()
-        {
-            self.drafts.insert(path, doc);
-        }
+        self.preview_path = None;
         self.preview = Preview::default();
         self.preview_pending = false;
     }
@@ -294,34 +251,6 @@ impl FileNav {
             .saturating_add_signed(delta)
             .min(self.scan.entries.len().saturating_sub(1));
         self.restore_selection = None;
-    }
-
-    pub(crate) fn scroll(&mut self, delta: isize, visible_rows: usize) {
-        match self.focus {
-            FileFocus::List => self.move_selection(delta),
-            FileFocus::Preview => self.scroll_preview(delta, visible_rows),
-        }
-    }
-
-    pub(crate) fn scroll_preview(&mut self, delta: isize, visible_rows: usize) {
-        self.preview_scroll = self.preview_scroll.saturating_add_signed(delta).min(
-            self.preview
-                .rows()
-                .len()
-                .saturating_sub(visible_rows.max(1)),
-        );
-    }
-
-    pub fn follow_cursor(&mut self, rows: usize, cols: usize) {
-        if let Some(doc) = &self.preview.doc {
-            let (row, col) = doc.cursor();
-            self.preview_scroll = self
-                .preview_scroll
-                .clamp(row.saturating_sub(rows.saturating_sub(1)), row);
-            self.preview_left = self
-                .preview_left
-                .clamp(col.saturating_sub(cols.saturating_sub(1)), col);
-        }
     }
 
     /// Applies `edit` to the query, starting a search if there is none, and rescans on change.
@@ -445,9 +374,10 @@ impl FileNav {
             "\u{f054} "
         };
         let available = width.saturating_sub(text_width(marker) as u16);
-        let name = entry.short_name(available);
         let depth = relative.components().count() - usize::from(entry.is_dir);
-        let indent = (2 * depth).min(usize::from(available).saturating_sub(text_width(&name)));
+        // Reserve the same indent for siblings, leaving room for a name like "a…b.txt".
+        let indent = (2 * depth).min(usize::from(available.saturating_sub(7)));
+        let name = entry.short_name(available - indent as u16);
         format!("{:indent$}{marker}{name}", "")
     }
 
@@ -521,7 +451,7 @@ fn read_preview(path: &Path) -> io::Result<Preview> {
         .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(path)?;
     if !file.metadata()?.is_file() {
-        return Ok(Preview::message("Special file; preview unavailable"));
+        return Ok(Preview::text("Special file; preview unavailable", false));
     }
     let mut bytes = Vec::new();
     file.by_ref()
@@ -538,39 +468,12 @@ fn read_preview(path: &Path) -> io::Result<Preview> {
         _ => None,
     };
     let Some(text) = text.filter(|text| !text.contains('\0')) else {
-        return Ok(Preview::message(
+        return Ok(Preview::text(
             "Binary or non-UTF-8 file; preview unavailable",
+            false,
         ));
     };
-    if !truncated && text.split('\n').nth(PREVIEW_LINE_LIMIT).is_none() {
-        return Ok(Preview {
-            doc: Some(crate::editor::Document::new(text)),
-            ..Preview::default()
-        });
-    }
-    let lines = text
-        .split_terminator('\n')
-        .take(PREVIEW_LINE_LIMIT)
-        .map(|line| escape_controls(line.strip_suffix('\r').unwrap_or(line)))
-        .collect();
-    Ok(Preview {
-        lines,
-        truncated: true,
-        error: None,
-        doc: None,
-    })
-}
-
-fn escape_controls(line: &str) -> String {
-    let mut result = String::with_capacity(line.len());
-    for ch in line.chars() {
-        match ch {
-            '\t' => result.push_str("    "),
-            ch if ch.is_control() => result.extend(ch.escape_unicode()),
-            ch => result.push(ch),
-        }
-    }
-    result
+    Ok(Preview::text(text, truncated))
 }
 
 /// The value of `result`, or None after keeping its error unless an earlier one was kept.
@@ -578,20 +481,20 @@ fn keep_error<T>(result: io::Result<T>, error: &mut Option<io::Error>) -> Option
     result.map_err(|e| error.get_or_insert(e)).ok()
 }
 
-/// An entry's path, whether it is a directory (following symlinks) and whether it is a symlink.
+/// Whether an entry is a directory (following symlinks) and whether it is a symlink.
 /// Unreadable entries are skipped or, for a dangling symlink, listed as files.
 fn entry_info(
     entry: io::Result<fs::DirEntry>,
     error: &mut Option<io::Error>,
-) -> Option<(PathBuf, bool, bool)> {
-    let entry = entry.and_then(|entry| Ok((entry.path(), entry.file_type()?)));
-    let (path, kind) = keep_error(entry, error)?;
+) -> Option<(fs::DirEntry, bool, bool)> {
+    let entry = keep_error(entry, error)?;
+    let kind = keep_error(entry.file_type(), error)?;
     let is_dir = if kind.is_symlink() {
-        keep_error(fs::metadata(&path), error).is_some_and(|metadata| metadata.is_dir())
+        keep_error(fs::metadata(entry.path()), error).is_some_and(|metadata| metadata.is_dir())
     } else {
         kind.is_dir()
     };
-    Some((path, is_dir, kind.is_symlink()))
+    Some((entry, is_dir, kind.is_symlink()))
 }
 
 /// Lists `directory` with the subdirectories in `expanded` listed in place below their parent.
@@ -609,9 +512,9 @@ fn browse(
         if cancelled() {
             return;
         }
-        if let Some((path, is_dir, _)) = entry_info(entry, &mut scan.error) {
+        if let Some((entry, is_dir, _)) = entry_info(entry, &mut scan.error) {
             entries.push(FileEntry {
-                path,
+                path: entry.path(),
                 is_dir,
                 shared_tail: 0,
             });
@@ -620,6 +523,10 @@ fn browse(
     entries.sort_unstable_by(|a, b| {
         (!a.is_dir, a.path.as_os_str()).cmp(&(!b.is_dir, b.path.as_os_str()))
     });
+    if expanded.is_empty() {
+        scan.entries = entries;
+        return;
+    }
     for entry in entries {
         let children = (entry.is_dir && expanded.contains(&entry.path)).then(|| entry.path.clone());
         scan.entries.push(entry);
@@ -629,11 +536,15 @@ fn browse(
     }
 }
 
-fn search_results(matches: Vec<(Reverse<i64>, PathBuf)>, error: Option<io::Error>) -> Scan {
+fn search_results(
+    directory: &Path,
+    matches: &[(Reverse<i64>, PathBuf)],
+    error: Option<io::Error>,
+) -> Scan {
     let mut entries: Vec<_> = matches
-        .into_iter()
+        .iter()
         .map(|(_, path)| FileEntry {
-            path,
+            path: directory.join(path),
             is_dir: false,
             shared_tail: 1,
         })
@@ -676,6 +587,7 @@ fn search(
     let mut last_update = Instant::now();
     let mut dirty = false;
     while let Some(current) = directories.pop() {
+        let mut relative = current.strip_prefix(directory).unwrap().to_owned();
         let Some(listing) = keep_error(fs::read_dir(current), &mut error) else {
             continue;
         };
@@ -683,39 +595,47 @@ fn search(
             if cancelled() {
                 return Scan::default();
             }
-            let Some((path, is_dir, symlink)) = entry_info(entry, &mut error) else {
+            let Some((entry, is_dir, symlink)) = entry_info(entry, &mut error) else {
                 continue;
             };
             if is_dir {
                 if !symlink {
-                    directories.push(path);
+                    directories.push(entry.path());
                 }
                 continue;
             }
-            let relative = path.strip_prefix(directory).unwrap().to_string_lossy();
-            if let Some(score) = fuzzy_score(&pattern, &relative) {
-                let candidate = (Reverse(score), path);
-                if matches.len() < SEARCH_LIMIT || candidate < matches[SEARCH_LIMIT - 1] {
-                    let position = matches.partition_point(|current| *current < candidate);
-                    matches.insert(position, candidate);
+            relative.push(entry.file_name());
+            if let Some(score) = fuzzy_score(&pattern, &relative.to_string_lossy()) {
+                let better = |(rank, path): &(Reverse<i64>, PathBuf)| {
+                    (*rank, path) < (Reverse(score), &relative)
+                };
+                if matches.len() < SEARCH_LIMIT || !better(&matches[SEARCH_LIMIT - 1]) {
+                    let position = matches.partition_point(better);
+                    matches.insert(position, (Reverse(score), relative.clone()));
                     matches.truncate(SEARCH_LIMIT);
                     dirty = true;
                 }
             }
+            relative.pop();
             if dirty && last_update.elapsed() >= Duration::from_millis(40) {
-                publish(search_results(matches.clone(), None));
+                publish(search_results(directory, &matches, None));
                 dirty = false;
                 last_update = Instant::now();
             }
         }
     }
-    search_results(matches, error)
+    search_results(directory, &matches, error)
 }
 
 /// Matches the lowercase `pattern` characters in order, scoring early, word-start and
 /// consecutive matches higher and longer candidates lower.
 fn fuzzy_score(pattern: &[char], candidate: &str) -> Option<i64> {
-    let candidate = candidate.to_lowercase();
+    // Unicode lowercasing can expand or depend on surrounding characters.
+    let candidate = if candidate.is_ascii() {
+        Cow::Borrowed(candidate)
+    } else {
+        Cow::Owned(candidate.to_lowercase())
+    };
     let mut needle = pattern;
     let mut score = 0;
     let mut previous_match = None;
@@ -724,7 +644,7 @@ fn fuzzy_score(pattern: &[char], candidate: &str) -> Option<i64> {
         let Some((&wanted, rest)) = needle.split_first() else {
             break;
         };
-        if wanted == ch {
+        if wanted == ch.to_ascii_lowercase() {
             needle = rest;
             score += 32 - index as i64;
             if matches!(previous, '/' | '_' | '-' | '.' | ' ') {
@@ -832,6 +752,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn long_tree_names_keep_their_siblings_indent() {
+        let fixture = Fixture::new();
+        fixture.file("src/long_directory/file");
+        fixture.file("src/a.rs");
+        fixture.file("src/very_long_module_name.rs");
+        fixture.file("src/测试文件名称很长.rs");
+        let mut nav = FileNav::new(fixture.0.clone()).unwrap();
+        finish(&mut nav);
+        assert!(nav.enter_selected());
+        finish(&mut nav);
+        let label = |i| nav.entry_label(&nav.scan.entries[i], 16);
+        assert_eq!(label(1), "  \u{f054} long_…ectory");
+        assert_eq!(label(2), "    a.rs");
+        assert_eq!(label(3), "    very…name.rs");
+        assert_eq!(label(4), "    测试…很长.rs");
+    }
+
+    #[test]
     fn narrow_search_keeps_the_differing_directory_and_extension() {
         let fixture = Fixture::new();
         for directory in ["client", "服务", "worker"] {
@@ -873,6 +811,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn fuzzy_search_keeps_case_expansions_and_raw_path_bytes() {
+        let fixture = Fixture::new();
+        let mut name = "src/ΟΣ/İ".as_bytes().to_vec();
+        name.push(0xff);
+        let path = fixture.file(OsString::from_vec(name));
+        let scan = search(&fixture.0, "ος/i\u{307}�", &|| false, &|_| {});
+        assert!(scan.error.is_none());
+        assert_eq!(scan.entries.len(), 1);
+        assert_eq!(scan.entries[0].path, path);
+    }
+
+    #[test]
     fn rapid_query_changes_only_publish_the_latest_search() {
         let fixture = Fixture::new();
         for index in 0..250 {
@@ -909,13 +859,15 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn preview_is_bounded_by_bytes_and_lines_and_escapes_terminal_controls() {
+    fn preview_reads_complete_utf8_lines_within_both_limits() {
         let fixture = Fixture::new();
         let path = fixture.file("preview");
         fs::write(&path, "\t你好\u{85}\x1b[31m\r\nline\n").unwrap();
         let preview = read_preview(&path).unwrap();
-        assert_eq!(preview.rows(), ["\t你好\u{85}\x1b[31m\r", "line", ""]);
+        assert_eq!(preview.lines, ["\t你好\u{85}\x1b[31m", "line"]);
         assert!(!preview.truncated);
+        fs::write(&path, "line\n".repeat(PREVIEW_LINE_LIMIT)).unwrap();
+        assert!(!read_preview(&path).unwrap().truncated);
         let many_lines = "line\n".repeat(PREVIEW_LINE_LIMIT + 1);
         fs::write(&path, many_lines).unwrap();
         let preview = read_preview(&path).unwrap();
@@ -985,7 +937,7 @@ pub(crate) mod tests {
         assert!(nav.preview_pending);
         next_read.send(()).unwrap();
         finish(&mut nav);
-        assert_eq!(nav.preview.rows(), ["after"]);
+        assert_eq!(nav.preview.lines, ["after"]);
     }
 
     #[test]
@@ -1008,6 +960,6 @@ pub(crate) mod tests {
         assert_eq!(nav.preview.lines.len(), PREVIEW_LINE_LIMIT);
         nav.focus_preview().unwrap();
         finish(&mut nav);
-        assert_eq!(nav.preview.rows(), ["new contents", ""]);
+        assert_eq!(nav.preview.lines, ["new contents"]);
     }
 }

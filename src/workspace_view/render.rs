@@ -213,7 +213,7 @@ impl WorkspaceView {
         self.painter
             .rect(0., layout.footer, layout.width, 1., BORDER);
         let summary_y = layout.height - self.cell.1 - 6.;
-        let (area, column, row, _) = self.locate(self.pointer);
+        let (area, column, row, _) = self.locate(layout, self.pointer);
         if self.ui.resources.open {
             let pointer = (area == Area::Monitor).then_some((column, row));
             self.draw_resources(layout, summary_y, pointer);
@@ -295,27 +295,27 @@ impl WorkspaceView {
     }
 
     pub(super) fn draw_files(&mut self, layout: GuiLayout) {
-        let list = self.file_rect(layout);
-        let preview = self.file_preview_layout(layout);
-        let (preedit, config) = (&self.preedit, &self.config);
-        let (list, preview) = self.ui.file_grids(list, preview, preedit, config);
-        if let Some(list) = list {
-            self.draw_panel(&list);
-        }
-        if let Some(preview) = preview {
-            self.draw_panel(&preview);
+        let left = layout.panels.file_width;
+        let list = rect(0, 1, left, layout.body_rows);
+        let width = ((layout.side / self.cell.0) as u16).saturating_sub(left);
+        let preview = rect(left, 1, width, layout.document_rows);
+        for grid in self
+            .ui
+            .file_grids(list, preview, &self.preedit, &self.config)
+        {
+            self.draw_panel(&grid);
         }
     }
 
     pub(super) fn draw_agent(&mut self, layout: GuiLayout) -> Result<()> {
-        if layout.side == layout.width || layout.body_rows(self.cell) == 0 {
+        if layout.side == layout.width || layout.body_rows == 0 {
             return Ok(());
         }
         let side = rect(
             (layout.side / self.cell.0) as u16,
             1,
             ((layout.width - layout.side) / self.cell.0) as u16,
-            layout.body_rows(self.cell),
+            layout.body_rows,
         );
         let canvas = layout.canvas(self.cell);
         let pointer = Some(self.cell());

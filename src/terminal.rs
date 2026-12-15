@@ -6,7 +6,7 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus};
+use std::process::{Child, Command};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -16,6 +16,7 @@ use crate::sys::{check, owned_fd};
 
 pub(crate) const INPUT_CAPACITY: usize = 256 * 1024;
 const PTY_CHUNK: usize = 8192;
+const HANGUP_GRACE: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Shell {
@@ -63,12 +64,19 @@ pub struct Terminal {
     read_buffer: [u8; PTY_CHUNK],
     read_pos: usize,
     read_len: usize,
-    read_open: bool,
-    child_exited: bool,
+    child_state: ChildState,
     process_deadline: Option<Instant>,
     process_sampled: Option<Instant>,
-    closing: Option<Instant>,
     _integration: Option<crate::shell_integration::Integration>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChildState {
+    Running,
+    // The child exited, but there can still be buffered output on the PTY.
+    Draining,
+    // Once SIGKILL has been sent, only pidfd readiness can make progress.
+    Closing { kill_at: Option<Instant> },
 }
 
 #[derive(Clone, Copy, Default)]
@@ -126,9 +134,13 @@ impl Terminal {
             .chain(command.get_args())
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
-        let child = command.spawn()?;
+        let mut child = command.spawn()?;
         let child_pid = child.id();
-        let pidfd = owned_fd(unsafe { libc::syscall(libc::SYS_pidfd_open, child_pid, 0) as i32 })?;
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child_pid, 0) as i32 };
+        let pidfd = owned_fd(fd).inspect_err(|_| {
+            let _ = child.kill();
+            let _ = child.wait();
+        })?;
         Ok(Self {
             core,
             master: Some(master),
@@ -150,17 +162,18 @@ impl Terminal {
             read_buffer: [0; PTY_CHUNK],
             read_pos: 0,
             read_len: 0,
-            read_open: true,
-            child_exited: false,
+            child_state: ChildState::Running,
             process_deadline: Some(Instant::now()),
             process_sampled: None,
-            closing: None,
             _integration: integration,
         })
     }
 
     pub fn pollfds(&self) -> [libc::pollfd; 2] {
-        let pty = self.master.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+        let pty = match self.child_state {
+            ChildState::Closing { .. } => -1,
+            _ => self.master.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+        };
         let events = if self.reading() { libc::POLLIN } else { 0 }
             | if self.input.is_empty() {
                 0
@@ -168,13 +181,22 @@ impl Terminal {
                 libc::POLLOUT
             };
         // A pidfd stays readable after exit, including while history backpressure pauses the PTY.
-        let exit = if self.child_exited { 0 } else { libc::POLLIN };
+        let exit = if self.child_state == ChildState::Draining {
+            0
+        } else {
+            libc::POLLIN
+        };
         [
             crate::sys::watch(pty, events),
             crate::sys::watch(self.pidfd.as_raw_fd(), exit),
         ]
     }
     pub fn deadline(&self) -> Option<Instant> {
+        match self.child_state {
+            ChildState::Closing { kill_at } => return kill_at,
+            ChildState::Draining if self.core.history_read_ready() => return Some(Instant::now()),
+            _ => (),
+        }
         self.core
             .sync_deadline()
             .into_iter()
@@ -182,15 +204,10 @@ impl Terminal {
                 self.process_deadline
                     .filter(|_| self.process_results.is_none()),
             )
-            .chain(self.closing)
-            .chain(
-                (self.child_exited && self.read_open && self.core.history_read_ready())
-                    .then(Instant::now),
-            )
             .min()
     }
     fn reading(&self) -> bool {
-        self.read_open && self.read_pos == self.read_len && self.core.history_read_ready()
+        self.read_pos == self.read_len && self.core.history_read_ready()
     }
     pub fn input_pending_bytes(&self) -> usize {
         self.input.len()
@@ -284,12 +301,16 @@ impl Terminal {
         Some(self)
     }
     fn begin_shutdown(&mut self) {
-        if self.closing.is_none() {
-            if let Err(error) = hang_up(&self.child) {
-                self.core.events.push(Event::Error(error));
-            }
-            self.closing = Some(Instant::now() + Duration::from_millis(100));
+        if matches!(self.child_state, ChildState::Closing { .. }) {
+            return;
         }
+        self.close_input();
+        if let Err(error) = hang_up(&self.child) {
+            self.core.events.push(Event::Error(error));
+        }
+        self.child_state = ChildState::Closing {
+            kill_at: Some(Instant::now() + HANGUP_GRACE),
+        };
     }
 
     pub fn step(
@@ -299,6 +320,16 @@ impl Terminal {
         focused: bool,
     ) -> io::Result<Step> {
         let mut step = Step::default();
+        if let ChildState::Closing { kill_at } = &mut self.child_state {
+            if pidfd_revents & libc::POLLIN != 0 {
+                self.finish()?;
+                step.done = true;
+            } else if kill_at.is_some_and(|deadline| Instant::now() >= deadline) {
+                self.child.kill()?;
+                *kill_at = None;
+            }
+            return Ok(step);
+        }
         if let Some(result) = self
             .process_results
             .as_ref()
@@ -318,15 +349,13 @@ impl Terminal {
             self.flush_input()?;
         }
         if pidfd_revents & libc::POLLIN != 0 {
-            self.child_exited = true;
+            self.child_state = ChildState::Draining;
         }
         step.changed |= self.core.poll_history();
-        if self.reading()
-            && (self.child_exited
+        let eof = self.reading()
+            && (self.child_state == ChildState::Draining
                 || pty_revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0)
-        {
-            self.read_pty(focused)?;
-        }
+            && self.read_pty(focused)?;
         if self.read_pos < self.read_len {
             let (taken, parsed) = self.parser.advance(
                 &mut self.core,
@@ -335,11 +364,11 @@ impl Terminal {
             self.read_pos += taken;
             step.changed |= parsed;
         }
-        if self
-            .core
-            .sync_deadline()
-            .is_some_and(|deadline| deadline <= Instant::now())
-            || (!self.read_open && self.read_pos == self.read_len)
+        if eof
+            || self
+                .core
+                .sync_deadline()
+                .is_some_and(|deadline| deadline <= Instant::now())
         {
             step.changed |= self.core.finish_sync();
         }
@@ -349,15 +378,8 @@ impl Terminal {
                 event => self.core.events.push(event),
             }
         }
-        let now = Instant::now();
-        if self.closing.is_some_and(|deadline| deadline <= now) {
-            self.child.kill()?;
-            self.finish()?;
-            step.done = true;
-            return Ok(step);
-        }
-        if !self.read_open && self.read_pos == self.read_len {
-            if self.child_exited {
+        if eof {
+            if self.child_state == ChildState::Draining {
                 self.finish()?;
                 step.done = true;
             } else {
@@ -368,45 +390,40 @@ impl Terminal {
         if self.process_results.is_none()
             && self
                 .process_deadline
-                .is_some_and(|deadline| deadline <= now)
+                .is_some_and(|deadline| deadline <= Instant::now())
         {
             self.start_process_sample();
         }
         Ok(step)
     }
 
-    fn read_pty(&mut self, focused: bool) -> io::Result<()> {
+    /// True only at EOF. The PTY can report readiness and still return EAGAIN.
+    fn read_pty(&mut self, focused: bool) -> io::Result<bool> {
         // Bound background parsing before the reactor can service the next key.
         let buffer = if focused {
             &mut self.read_buffer[..]
         } else {
             &mut self.read_buffer[..2048]
         };
-        let count = unsafe {
-            libc::read(
-                self.master.as_ref().unwrap().as_raw_fd(),
-                buffer.as_mut_ptr().cast(),
-                buffer.len(),
-            )
-        };
-        if count > 0 {
-            self.note_activity();
-            (self.read_pos, self.read_len) = (0, count as usize);
-            return Ok(());
-        }
-        if count < 0 {
+        let fd = self.master.as_ref().unwrap().as_raw_fd();
+        loop {
+            let count = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+            if count > 0 {
+                self.note_activity();
+                (self.read_pos, self.read_len) = (0, count as usize);
+                return Ok(false);
+            }
+            if count == 0 {
+                return Ok(true);
+            }
             let error = io::Error::last_os_error();
             match error.kind() {
-                io::ErrorKind::Interrupted => return Ok(()),
-                io::ErrorKind::WouldBlock if !self.child_exited => return Ok(()),
-                io::ErrorKind::WouldBlock => (),
-                _ if error.raw_os_error() == Some(libc::EIO) => (),
+                io::ErrorKind::Interrupted => continue,
+                io::ErrorKind::WouldBlock => return Ok(self.child_state == ChildState::Draining),
+                _ if error.raw_os_error() == Some(libc::EIO) => return Ok(true),
                 _ => return Err(error),
             }
         }
-        self.read_open = false;
-        self.close_input();
-        Ok(())
     }
 
     fn finish(&mut self) -> io::Result<()> {
@@ -415,6 +432,22 @@ impl Terminal {
         let status = self.child.wait()?;
         self.core.events.push(Event::Exit(status));
         Ok(())
+    }
+
+    // Only for callers dropping a live terminal outside the daemon's poll loop.
+    fn wait_for_shutdown(&mut self) -> io::Result<()> {
+        self.begin_shutdown();
+        self.master = None;
+        let mut exit = crate::sys::watch(self.pidfd.as_raw_fd(), libc::POLLIN);
+        loop {
+            let timeout = self
+                .deadline()
+                .map_or(-1, |at| crate::sys::timeout_until(-1, at));
+            crate::sys::poll(std::slice::from_mut(&mut exit), timeout)?;
+            if self.step(0, exit.revents, false)?.done {
+                return Ok(());
+            }
+        }
     }
 
     /// Samples the foreground process soon after I/O, but at most once a second.
@@ -444,8 +477,9 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        self.master = None;
-        if let Err(error) = terminate_child(&mut self.child, self.pidfd.as_raw_fd()) {
+        if self.master.is_some()
+            && let Err(error) = self.wait_for_shutdown()
+        {
             eprintln!("cannot reap terminal child: {error}");
         }
     }
@@ -520,23 +554,6 @@ fn hang_up(child: &Child) -> io::Result<()> {
     Ok(())
 }
 
-fn terminate_child(child: &mut Child, pidfd: RawFd) -> io::Result<ExitStatus> {
-    if let Some(status) = child.try_wait()? {
-        return Ok(status);
-    }
-    hang_up(child)?;
-    let mut pfd = libc::pollfd {
-        fd: pidfd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    crate::sys::poll(std::slice::from_mut(&mut pfd), 100)?;
-    if pfd.revents == 0 {
-        child.kill()?;
-    }
-    child.wait()
-}
-
 fn winsize(size: WindowSize) -> libc::winsize {
     libc::winsize {
         ws_row: size.num_lines,
@@ -590,6 +607,7 @@ fn default_shell() -> io::Result<OsString> {
 pub(crate) mod tests {
     use crate::core::Flags;
     use std::os::unix::ffi::OsStringExt;
+    use std::process::ExitStatus;
 
     use super::*;
 

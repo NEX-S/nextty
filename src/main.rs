@@ -280,7 +280,7 @@ fn help() {
     );
 
     println!(
-        "Alt+f            Files: open in center to edit, Ctrl+S saves; drag a file into Agent chat"
+        "Alt+f            Browse local files; Enter previews read-only, Tab switches focus, Esc closes the preview"
     );
     println!("\nCompiled features: gui={}", cfg!(feature = "gui"));
 }

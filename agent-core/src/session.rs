@@ -2,7 +2,7 @@ use crate::{
     Options, WorkspaceTools, files,
     model::{Call, ContextFull, Model, ModelSettings, OUTPUT, Progress, PromptSize, Reply},
     profile::Profile,
-    store::{End, Event, History, Store},
+    store::{End, Event, Store},
     tools,
     worker::Workspace,
 };
@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     fs,
     os::unix::fs::MetadataExt,
     path::PathBuf,
@@ -128,12 +128,13 @@ impl std::fmt::Display for Update {
 pub struct Session {
     pub id: String,
     root: PathBuf,
+    archived: bool,
     store: Store,
     model: Model,
     auto_compact_tokens: u64,
     profile: Profile,
     workspace: Option<WorkspaceTools>,
-    events: mpsc::UnboundedSender<Update>,
+    events: mpsc::Sender<Update>,
     replay: Arc<Mutex<Option<Replay>>>,
 }
 
@@ -178,10 +179,14 @@ enum CheckOutcome {
 }
 
 impl Call {
-    fn check_subject(&self) -> Option<String> {
-        if self.args["check"] != true {
-            return None;
-        }
+    fn run_label(&self) -> String {
+        let Some(argv) = self.args["argv"].as_array() else {
+            return "run".into();
+        };
+        shlex::try_join(argv.iter().filter_map(Value::as_str)).unwrap_or_else(|_| "run".into())
+    }
+
+    fn subject(&self) -> Option<String> {
         match self.name.as_str() {
             "run" => Some(format!("run {}", self.args["argv"])),
             "shell" => Some(format!(
@@ -200,6 +205,7 @@ struct Evidence {
     edited: BTreeMap<String, EditedFile>,
     unknown_write: bool,
     revision: u64,
+    required: BTreeSet<String>,
     checks: BTreeMap<String, Check>,
     correction: Option<String>,
     swarm_required: bool,
@@ -207,6 +213,17 @@ struct Evidence {
     unmerged: BTreeMap<String, String>,
 }
 impl Evidence {
+    fn check_subject(&self, call: &Call) -> Option<String> {
+        if call.args["check"] == true {
+            return call.subject();
+        }
+        if self.required.is_empty() || call.name != "run" {
+            return None;
+        }
+        call.subject()
+            .filter(|subject| self.required.contains(subject))
+    }
+
     fn swarm_ready(&self) -> bool {
         !self.swarm_required || (self.branches.len() >= 2 && self.branches.values().all(|ok| *ok))
     }
@@ -229,7 +246,7 @@ impl Evidence {
                 .unwrap_or_else(|| format!("pane {pane} / command #{id}"));
             return format!("monitor {subject}");
         }
-        match call.name.as_str() {
+        let label = match call.name.as_str() {
             "delegate" => {
                 let keys = args["tasks"]
                     .as_array()
@@ -247,18 +264,20 @@ impl Evidence {
                 .trim_end()
                 .into(),
             "shell" => args["command"].as_str().unwrap_or("shell").into(),
-            "run" => args["argv"].as_array().map_or_else(
-                || "run".into(),
-                |argv| {
-                    argv.iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                },
-            ),
+            "run" => call.run_label(),
             "edit_file" | "edit" => "write".into(),
             "read_file" => "read".into(),
             name => name.into(),
+        };
+        if let Some(subject) = self.check_subject(call) {
+            let kind = if self.required.contains(&subject) {
+                "required"
+            } else {
+                "check"
+            };
+            format!("{kind} · r{} · {label}", self.revision)
+        } else {
+            label
         }
     }
 
@@ -305,7 +324,7 @@ impl Evidence {
             self.commands.insert(key, text.into());
         }
         let exit = result["exit_code"].as_i64();
-        if let Some(subject) = call.check_subject() {
+        if let Some(subject) = self.check_subject(call) {
             let outcome = match (exit, command) {
                 (Some(code), _) => CheckOutcome::Exited(code),
                 (None, Some((pane, id))) => CheckOutcome::Pending(pane, id),
@@ -333,7 +352,10 @@ impl Evidence {
     }
 
     fn pending_check(&self, call: &Call) -> Option<(u64, u64)> {
-        match self.checks.get(&call.check_subject()?)?.outcome {
+        if self.checks.is_empty() || call.name != "shell" {
+            return None;
+        }
+        match self.checks.get(&call.subject()?)?.outcome {
             CheckOutcome::Pending(pane, id) => Some((pane, id)),
             _ => None,
         }
@@ -391,6 +413,12 @@ impl Evidence {
                 .collect::<Vec<_>>()
                 .join(", ")
         );
+        for subject in &self.required {
+            ensure!(
+                self.checks.contains_key(subject),
+                "Required check missing: {subject}. Run the exact argv at the session root"
+            );
+        }
         for (subject, check) in &self.checks {
             let id = &check.id;
             match check.outcome {
@@ -628,27 +656,50 @@ struct Resume {
     header: Option<Value>,
     settings: Option<Value>,
     read_skills: BTreeMap<String, String>,
+    replay: Replay,
 }
 
 impl Resume {
-    fn apply(&mut self, event: Event<'_>) -> Result<()> {
+    async fn load(store: &Store, root: PathBuf) -> Result<Self> {
+        store
+            .events(move |state: &mut Self, event| state.apply(&root, event))
+            .await
+    }
+
+    fn apply(&mut self, root: &std::path::Path, event: Event<'_>) -> Result<()> {
+        let state = &mut self.replay;
         match event.kind {
             "Session" => self.header = Some(serde_json::from_str(event.body)?),
             "ModelSettings" => self.settings = Some(serde_json::from_str(event.body)?),
-            "Result"
-                if let Some(skills) = self
-                    .header
-                    .as_ref()
-                    .and_then(|h| h["profile"]["skills"].as_array())
-                    .filter(|skills| !skills.is_empty()) =>
-            {
+            "Input" => state.submit(serde_json::from_str(event.body)?)?,
+            "Window" => state.window(serde_json::from_str(event.body)?)?,
+            "End" => state.end = Some(serde_json::from_str(event.body)?),
+            "Acceptance" => state.correction(serde_json::from_str(event.body)?),
+            "Response" => state.response(serde_json::from_str(event.body)?),
+            "Intent" => {
+                let id = event.key.context("missing event key")?;
+                state
+                    .intents
+                    .insert(id.into(), serde_json::from_str(event.body)?);
+            }
+            "Result" => {
+                let id = event.key.context("missing event key")?;
                 let body: Value = serde_json::from_str(event.body)?;
-                if let (Some(path), Some(base)) = (body["path"].as_str(), body["base"].as_str())
+                if state
+                    .intents
+                    .get(id)
+                    .is_some_and(|intent| intent["name"] == "read")
+                    && let Some(skills) = self
+                        .header
+                        .as_ref()
+                        .and_then(|h| h["profile"]["skills"].as_array())
+                    && let (Some(path), Some(base)) = (body["path"].as_str(), body["base"].as_str())
                     && base != "missing"
                     && skills.iter().any(|skill| skill["path"] == path)
                 {
                     self.read_skills.insert(path.into(), base.into());
                 }
+                state.result(root, id, body, event.body.to_owned())?;
             }
             _ => {}
         }
@@ -686,7 +737,7 @@ async fn resume_pins_only_versions_read_from_active_skill_manuals() -> Result<()
             .record("root", "Result", Some(id), json!({"path":path,"base":base}))
             .await?;
     }
-    let resume = store.events(History::Resume, Resume::apply).await?;
+    let resume = Resume::load(&store, dir.path().to_owned()).await?;
     assert_eq!(
         resume.read_skills,
         BTreeMap::from([("read-guide".into(), "old".into())])
@@ -746,6 +797,11 @@ impl Replay {
         self.final_deliveries = None;
         self.evidence.correction = None;
         self.evidence.swarm_required |= body["swarm"] == true;
+        if let Some(argv) = body.get("check") {
+            let subject = format!("run {argv}");
+            self.evidence.checks.remove(&subject);
+            self.evidence.required.insert(subject);
+        }
         let text = body
             .as_str()
             .or(body["text"].as_str())
@@ -920,29 +976,6 @@ impl Replay {
         self.input.splice(..cut, prefix);
         Ok(())
     }
-
-    fn apply(&mut self, root: &std::path::Path, event: Event<'_>) -> Result<()> {
-        match event.kind {
-            "Input" => self.submit(serde_json::from_str(event.body)?)?,
-            "Window" => self.window(serde_json::from_str(event.body)?)?,
-            "End" => self.end = Some(serde_json::from_str(event.body)?),
-            "Acceptance" => self.correction(serde_json::from_str(event.body)?),
-            "Response" => self.response(serde_json::from_str(event.body)?),
-            "Intent" => {
-                let id = event.key.context("missing event key")?;
-                self.intents
-                    .insert(id.into(), serde_json::from_str(event.body)?);
-            }
-            "Result" => self.result(
-                root,
-                event.key.context("missing event key")?,
-                serde_json::from_str(event.body)?,
-                event.body.to_owned(),
-            )?,
-            _ => {}
-        }
-        Ok(())
-    }
 }
 
 #[test]
@@ -962,14 +995,7 @@ fn history_windows_keep_the_goal_latest_instruction_and_whole_tool_batches() -> 
         state.result(root, id, json!({"path":id,"base":"version"}), id.into())?;
     }
     for _ in 0..2 {
-        state.apply(
-            root,
-            Event {
-                kind: "Window",
-                key: None,
-                body: "1",
-            },
-        )?;
+        state.window(1)?;
     }
     assert_eq!(state.input[0]["role"], "developer");
     assert_eq!(state.input[1]["content"], "original goal");
@@ -1042,9 +1068,9 @@ fn large_consecutive_inputs_can_drop_old_screens_without_any_reply() -> Result<(
 
 #[test]
 fn replay_defers_new_input_until_the_interrupted_batch_is_closed() -> Result<()> {
-    let mut state = Replay::default();
+    let mut history = Resume::default();
     let mut apply =
-        |kind, key, body| state.apply(std::path::Path::new("."), Event { kind, key, body });
+        |kind, key, body| history.apply(std::path::Path::new("."), Event { kind, key, body });
     apply("Input", None, r#""first""#)?;
     apply(
         "Response",
@@ -1058,9 +1084,10 @@ fn replay_defers_new_input_until_the_interrupted_batch_is_closed() -> Result<()>
     apply("Result", Some("a"), r#"{"path":"file","base":"v1"}"#)?;
     apply("Intent", Some("b"), r#"{"name":"edit"}"#)?;
     apply("Input", None, r#""next""#)?;
+    let state = &history.replay;
     assert!(state.superseded && state.intents.contains_key("b"));
     assert_eq!(state.input.last().unwrap()["call_id"], "a");
-    state.apply(
+    history.apply(
         std::path::Path::new("."),
         Event {
             kind: "Result",
@@ -1068,6 +1095,7 @@ fn replay_defers_new_input_until_the_interrupted_batch_is_closed() -> Result<()>
             body: r#"{"error":"unknown"}"#,
         },
     )?;
+    let state = history.replay;
     assert_eq!(state.input[4]["call_id"], "b");
     assert_eq!(state.input[5], json!({"role":"user","content":"next"}));
     assert_eq!(state.evidence.observed["file"], "v1");
@@ -1103,7 +1131,7 @@ async fn followup_keeps_the_committed_join_but_not_its_verdict() -> Result<()> {
 }
 
 impl Session {
-    pub async fn open(options: Options, events: mpsc::UnboundedSender<Update>) -> Result<Self> {
+    pub async fn open(options: Options, events: mpsc::Sender<Update>) -> Result<Self> {
         let Options {
             root,
             remote,
@@ -1138,7 +1166,7 @@ impl Session {
         let sessions = crate::xdg("XDG_STATE_HOME", ".local/state")?.join("agent/sessions");
         let store = Store::open(&sessions, resume.as_deref()).await?;
         let history = if resume.is_some() {
-            store.events(History::Resume, Resume::apply).await?
+            Resume::load(&store, root.clone()).await?
         } else {
             Resume::default()
         };
@@ -1175,6 +1203,15 @@ impl Session {
                 h["protocol"].as_str().unwrap_or("responses") == protocol,
                 "resume with the original session API protocol (changing protocols requires a new session)"
             );
+            ensure!(
+                h.get("endpoint")
+                    .is_none_or(|saved| *saved == model.endpoint_id()),
+                "resume with the original model endpoint or start a new session"
+            );
+            ensure!(
+                workspace.is_none(),
+                "cannot attach a new terminal to a saved session"
+            );
         }
         let profile = if remote.is_some() {
             Profile::default()
@@ -1209,7 +1246,11 @@ impl Session {
             }
         }
         if header.is_none() {
-            let state = json!({"workspace":identity,"name":name,"profile":profile.identity(),"model":model.settings.model,"effort":model.settings.effort,"protocol":protocol});
+            let state = json!({
+                "workspace":identity, "pane_session":workspace.is_some(),
+                "name":name, "profile":profile.identity(), "model":model.settings.model,
+                "effort":model.settings.effort, "protocol":protocol, "endpoint":model.endpoint_id()
+            });
             store.record("root", "Session", None, state).await?;
         }
         let id = store
@@ -1218,25 +1259,37 @@ impl Session {
             .unwrap()
             .to_string_lossy()
             .into_owned();
-        let _ = events.send(Update::Session {
-            id: id.clone(),
-            root: root.clone(),
-            profile: name.into(),
-            model: model.settings.model.clone(),
-        });
+        let _ = events
+            .send(Update::Session {
+                id: id.clone(),
+                root: root.clone(),
+                profile: name.into(),
+                model: model.settings.model.clone(),
+            })
+            .await;
         Ok(Self {
             id,
             root,
+            archived: header.is_some_and(|h| h["pane_session"] == true),
             store,
             profile,
             workspace,
             model,
             auto_compact_tokens: auto_compact_tokens.unwrap_or(crate::DEFAULT_AUTO_COMPACT_TOKENS),
             events,
-            replay: Arc::new(Mutex::new(resume.is_none().then(Replay::default))),
+            replay: Arc::new(Mutex::new(Some(history.replay))),
         })
     }
+    fn ensure_active(&self) -> Result<()> {
+        ensure!(
+            !self.archived,
+            "use the original workspace owner for this terminal session or start a new session"
+        );
+        Ok(())
+    }
+
     pub async fn set_model_settings(&mut self, settings: ModelSettings) -> Result<()> {
+        self.ensure_active()?;
         // A rewind branches user turns, not the user's model choice.
         self.store
             .record("session", "ModelSettings", None, json!(settings))
@@ -1281,9 +1334,28 @@ impl Session {
         rewind: Option<u64>,
         steering: bool,
     ) -> Result<()> {
+        self.ensure_active()?;
         ensure!(!text.trim().is_empty(), "empty message");
-        let swarm = requests_swarm(text) || self.model.settings.effort.as_deref() == Some("swarm");
-        let body = json!({"text":text,"swarm":swarm,"observation":observation});
+        let mut body = json!({"text":text,"observation":observation});
+        let (first, task) = text.split_once('\n').unwrap_or((text, ""));
+        let request = if let Some(args) = first.trim_end().strip_prefix("/check")
+            && (args.is_empty() || args.starts_with(char::is_whitespace))
+        {
+            ensure!(
+                self.profile.tools.iter().any(|name| name == "run"),
+                "/check requires local run access"
+            );
+            let argv = shlex::split(args)
+                .filter(|a| a.first().is_some_and(|s| !s.is_empty()) && !args.contains('\0'))
+                .context("/check requires a command with balanced quotes")?;
+            body["check"] = json!(argv);
+            task
+        } else {
+            text
+        };
+        body["swarm"] = json!(
+            requests_swarm(request) || self.model.settings.effort.as_deref() == Some("swarm")
+        );
         // A cancelled write may still commit; don't retain a stale in-memory copy.
         let mut replay = self.replay.lock().await;
         let current = replay.take();
@@ -1362,14 +1434,7 @@ impl Session {
         let cached = self.replay.lock().await.take();
         let mut state = match cached {
             Some(state) => state,
-            None => {
-                let root = self.root.clone();
-                self.store
-                    .events(History::Replay, move |state: &mut Replay, event| {
-                        state.apply(&root, event)
-                    })
-                    .await?
-            }
+            None => Resume::load(&self.store, self.root.clone()).await?.replay,
         };
         ensure!(
             state.goal.is_some(),
@@ -1390,7 +1455,7 @@ impl Session {
                     can_check,
                 ));
             }
-            None => {}
+            None => self.ensure_active()?,
         }
         if state.evidence.swarm_required {
             ensure!(
@@ -1398,6 +1463,9 @@ impl Session {
                 "Swarm requires a local profile with read access; delegation is unavailable in this session"
             );
             instructions.push_str("\nThe current user turn requires multiple agents. Obtain and integrate at least two distinct worker deliveries; use a later batch when one depends on an earlier result.");
+        }
+        if !state.evidence.required.is_empty() {
+            instructions.push_str("\nUser /check lines require run with the exact argv after the final edit. Mark check=true.");
         }
         if let Some(deliveries) = &state.final_deliveries {
             verify_deliveries(deliveries).await?;
@@ -1480,19 +1548,27 @@ impl Session {
                             .body
                     };
                     started = Some(std::time::Instant::now());
-                    let _ = self.events.send(Update::Working {
-                        id: call.id.clone(),
-                        name: call.name.clone(),
-                        label: state.evidence.label(call).replace(['\r', '\n', '\t'], " "),
-                        timed: matches!(call.name.as_str(), "run" | "monitor")
-                            || monitored_command(call).is_some(),
-                    });
+                    let _ = self
+                        .events
+                        .send(Update::Working {
+                            id: call.id.clone(),
+                            name: call.name.clone(),
+                            label: state.evidence.label(call).replace(['\r', '\n', '\t'], " "),
+                            timed: matches!(call.name.as_str(), "run" | "monitor")
+                                || monitored_command(call).is_some(),
+                        })
+                        .await;
                     if let Some((pane, id)) = monitored_command(call) {
                         let wait = &call.args["wait"];
-                        let _ = self.events.send(Update::ToolDetail {
-                            id: call.id.clone(),
-                            text: format!("Pane {pane} / command #{id} · waiting up to {wait}s"),
-                        });
+                        let _ = self
+                            .events
+                            .send(Update::ToolDetail {
+                                id: call.id.clone(),
+                                text: format!(
+                                    "Pane {pane} / command #{id} · waiting up to {wait}s"
+                                ),
+                            })
+                            .await;
                     }
                     let answer = self
                         .execute(call, &state.evidence, schema.as_slice(), prior, &intent)
@@ -1513,7 +1589,7 @@ impl Session {
                             call: call.id.clone(),
                         })
                         .await?;
-                    self.trace_result(call, &result, started, false);
+                    self.trace_result(call, &result, started, false).await;
                     bail!("{}", blocked_message(call)?);
                 }
                 let event = self
@@ -1521,7 +1597,8 @@ impl Session {
                     .record("root", "Result", Some(&call.id), result)
                     .await?;
                 if !state.superseded {
-                    self.trace_result(call, &event.body, started, interrupted);
+                    self.trace_result(call, &event.body, started, interrupted)
+                        .await;
                 }
                 let id = call.id.clone();
                 state.result(&self.root, &id, event.body, event.json)?;
@@ -1535,6 +1612,15 @@ impl Session {
             state.response(reply);
         }
     }
+    async fn publish_text(&self, mut text: &str) {
+        // One SSE event or an unstreamed reply can span the whole response.
+        while !text.is_empty() {
+            let (piece, rest) = text.split_at(text.floor_char_boundary(16 * 1024));
+            let _ = self.events.send(Update::ReplyText(piece.to_owned())).await;
+            text = rest;
+        }
+    }
+
     async fn request(
         &self,
         state: &mut Replay,
@@ -1548,19 +1634,19 @@ impl Session {
             && evidence.swarm_ready()
             && evidence.unmerged.is_empty()
             && evidence.edited.is_empty()
+            && evidence.required.is_empty()
             && !evidence.unknown_write
             && evidence.checks.is_empty();
-        let events = &self.events;
         let mut sent = String::new();
-        let mut publish = |progress: Progress<'_>| match progress {
+        let mut publish = async |progress: Progress<'_>| match progress {
             Progress::Text(piece) if live => {
                 sent.push_str(piece);
-                let _ = events.send(Update::ReplyText(piece.to_owned()));
+                self.publish_text(piece).await;
             }
             Progress::Text(_) => (),
             Progress::Retry(text) => {
                 sent.clear();
-                let _ = events.send(Update::Retry(text));
+                let _ = self.events.send(Update::Retry(text)).await;
             }
         };
         let reply = loop {
@@ -1583,7 +1669,8 @@ impl Session {
                     self.compact(state, skip).await?;
                     publish(Progress::Retry(
                         "Context full; retrying with shorter history".into(),
-                    ));
+                    ))
+                    .await;
                 }
                 Err(error) => return Err(error),
             }
@@ -1613,7 +1700,7 @@ impl Session {
             && !reply.calls.is_empty()
             && let Some(tail) = reply.text.strip_prefix(&sent).filter(|s| !s.is_empty())
         {
-            let _ = events.send(Update::ReplyText(tail.to_owned()));
+            self.publish_text(tail).await;
         }
 
         Ok(reply)
@@ -1683,7 +1770,7 @@ impl Session {
         Ok(json!({"outcome":"timeout"}))
     }
 
-    fn trace_result(
+    async fn trace_result(
         &self,
         call: &Call,
         r: &Value,
@@ -1742,13 +1829,7 @@ impl Session {
         } else if call.name == "monitor" && status == ToolStatus::TimedOut {
             "wait timed out; no change confirmed".into()
         } else if call.name == "run" {
-            let command = call.args["argv"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter_map(|v| v.as_str())
-                .collect::<Vec<_>>()
-                .join(" ");
+            let command = call.run_label();
             if let Some(signal) = r["signal"].as_i64() {
                 format!("{command} → signal {signal}")
             } else {
@@ -1763,24 +1844,27 @@ impl Session {
         } else {
             "returned".into()
         };
-        let _ = self.events.send(Update::Receipt {
-            id: call.id.clone(),
-            text: if monitor.is_some() {
-                detail
-            } else {
-                format!("{}: {detail}", call.name)
-            },
-            status,
-            exit_code,
-            elapsed_ms: match call.name.as_str() {
-                "shell" => r["elapsed_ms"].as_u64(),
-                _ if matches!(call.name.as_str(), "run" | "monitor") || monitor.is_some() => {
-                    started.map(|s| s.elapsed().as_millis() as u64)
-                }
-                _ => None,
-            },
-            shell,
-        });
+        let _ = self
+            .events
+            .send(Update::Receipt {
+                id: call.id.clone(),
+                text: if monitor.is_some() {
+                    detail
+                } else {
+                    format!("{}: {detail}", call.name)
+                },
+                status,
+                exit_code,
+                elapsed_ms: match call.name.as_str() {
+                    "shell" => r["elapsed_ms"].as_u64(),
+                    _ if matches!(call.name.as_str(), "run" | "monitor") || monitor.is_some() => {
+                        started.map(|s| s.elapsed().as_millis() as u64)
+                    }
+                    _ => None,
+                },
+                shell,
+            })
+            .await;
     }
     async fn delegate(&self, call: &Call, resume: bool) -> Result<Value> {
         let tasks: Vec<Assignment> = serde_json::from_value(call.args["tasks"].clone())
@@ -1844,13 +1928,16 @@ impl Session {
             })
             .collect();
         let mut detail: Vec<_> = labels.iter().map(|label| format!("○ {label}")).collect();
-        let publish = |detail: &[String]| {
-            let _ = self.events.send(Update::ToolDetail {
-                id: call.id.clone(),
-                text: detail.join("\n\n"),
-            });
+        let publish = async |detail: &[String]| {
+            let _ = self
+                .events
+                .send(Update::ToolDetail {
+                    id: call.id.clone(),
+                    text: detail.join("\n\n"),
+                })
+                .await;
         };
-        publish(&detail);
+        publish(&detail).await;
         let mut pending = stream::iter(tasks.iter().enumerate())
             .map(|(i, t)| async move {
                 let id = format!("{}/{i}", call.id);
@@ -1880,7 +1967,7 @@ impl Session {
                 result = json!({"error":format!("{e:#}")});
             }
             detail[i] = child_detail(&labels[i], &result, &self.root);
-            publish(&detail);
+            publish(&detail).await;
             results[i] = result;
         }
         let mut completed = BTreeMap::new();
@@ -1893,7 +1980,7 @@ impl Session {
             {
                 r = json!({"error":format!("{e:#}")});
                 detail[i] = child_detail(&labels[i], &r, &self.root);
-                publish(&detail);
+                publish(&detail).await;
             }
             let key = &tasks[i].key;
             if let Some(error) = r["error"].as_str() {
@@ -1965,7 +2052,7 @@ impl Session {
             json!({"role":"user","content":json!({"question":task.question,"evidence":context,"writes":task.writes,"check":task.check}).to_string()}),
         ];
         let scope = if staged {
-            "Work only in your private copy of the assigned relative paths. edit replaces an assigned write target. If check is provided, run that exact argv after your final edit. The parent decides whether to apply your patch."
+            "Work only in your private copy of the assigned relative paths. Only edit assigned write targets. If check is provided, run that exact argv after your final edit. The parent decides whether to apply your patch."
         } else {
             "Read-only coding investigation. Additional read is available for missing references."
         };
@@ -1982,7 +2069,7 @@ impl Session {
             let build = |output| self.model.body(&inst, &input, &schema, output);
             let mut reply = self
                 .model
-                .request(id, build(OUTPUT)?, build, |_| {})
+                .request(id, build(OUTPUT)?, build, async |_| {})
                 .await?;
             if reply.calls.is_empty() {
                 let mut delivery = json!({"answer":reply.text,"sources":refs});

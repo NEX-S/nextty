@@ -158,6 +158,7 @@ pub fn run(client: Client, config: Config) -> io::Result<()> {
                 timeout = Some(Duration::ZERO);
             }
             frontend.client.flush()?;
+            // Keep watching for stdout hangups even when no writes are pending.
             let watch = |fd, events| libc::pollfd {
                 fd,
                 events,
@@ -281,6 +282,7 @@ fn terminal_size(fd: RawFd) -> io::Result<WindowSize> {
 }
 
 /// Where the TUI places each region on the host terminal.
+#[derive(Clone, Copy)]
 struct Layout {
     /// The panes' size; they start below the tab row, right of the file panel.
     view: WindowSize,
@@ -400,7 +402,6 @@ impl Frontend {
             KeyResult::Unhandled => return Ok(()),
             KeyResult::Copy(text) => self.copy_text(text),
             KeyResult::Paste => self.message(PASTE_HINT),
-            KeyResult::Quit => self.running = false,
             KeyResult::Handled => (),
         }
         self.dirty = true;
@@ -442,13 +443,11 @@ impl Frontend {
         Ok(())
     }
 
-    fn draw_resources(&mut self, grid: &mut Grid) {
+    fn draw_resources(&mut self, grid: &mut Grid, top: u16, hover: Option<(Area, u16, u16)>) {
         use crate::panel::BACKGROUND;
         let (columns, rows) = (self.size.num_cols, self.size.num_lines);
-        let top = self.layout().files.rows + 1;
         let last = rows - 1;
         let focused = self.ui.focus == Focus::Monitor;
-        let hover = self.pointer.map(|(column, row)| self.locate(column, row));
         for row in top..rows {
             grid.text(0, row, columns, "", MUTED, BACKGROUND);
         }
@@ -481,7 +480,7 @@ impl Frontend {
                             .map_or(0, |cell| u32::from(cell.c).wrapping_sub(0x2800));
                         let bits = u32::from(bits) | if old < 0x100 { old } else { 0 };
                         let braille = char::from_u32(0x2800 + bits).unwrap();
-                        grid.text(x, y, 1, &braille.to_string(), color, BACKGROUND);
+                        grid.text(x, y, 1, braille.encode_utf8(&mut [0; 4]), color, BACKGROUND);
                     }
                 }
             }
@@ -578,7 +577,6 @@ impl Frontend {
             Effect::Input(pane, data) => self.send_input(pane, &data)?,
             Effect::Copy(text) => self.copy_text(text),
             Effect::Paste(..) => self.message(PASTE_HINT),
-            Effect::Quit => self.running = false,
             // The host terminal keeps the primary selection.
             Effect::None | Effect::Primary(_) | Effect::Selected(_) => (),
         }
@@ -586,11 +584,7 @@ impl Frontend {
     }
 
     /// Shows the focused pane's cursor, else `panel_cursor`, the caret of the focused panel.
-    fn draw_cursor(
-        &self,
-        output: &mut Vec<u8>,
-        panel_cursor: Option<(u16, u16)>,
-    ) -> io::Result<()> {
+    fn draw_cursor(&self, output: &mut Vec<u8>, layout: Layout) -> io::Result<()> {
         let pane = (self.client.snapshot())
             .filter(|snapshot| snapshot.controller && self.ui.terminal_input())
             .and_then(Snapshot::focused_pane);
@@ -600,7 +594,6 @@ impl Frontend {
         output.extend_from_slice(if keypad { b"\x1b=" } else { b"\x1b>" });
         if let (Some(pane), Some(screen)) = (pane, screen) {
             let (point, shape) = screen.cursor();
-            let layout = self.layout();
             let row = point.line + screen.display_offset() as i32;
             let x = u32::from(pane.rect.x) + point.column as u32;
             let y = i32::from(pane.rect.y) + row;
@@ -623,7 +616,7 @@ impl Frontend {
                 );
             }
         }
-        if let Some((column, row)) = panel_cursor {
+        if let Some((column, row)) = self.panel_cursor {
             write!(output, "\x1b[{};{}H\x1b[?25h", row + 1, column + 1)
         } else {
             output.write_all(b"\x1b[?25l")
@@ -671,27 +664,25 @@ impl Frontend {
     }
 
     fn input(&mut self, event: Input) -> io::Result<()> {
-        let view = self.layout().view;
+        let layout = self.layout();
         match event {
             Input::Mouse(pointer) => self.mouse(pointer)?,
-            event => self.dispatch(event)?,
+            event => self.dispatch(event, layout.panels)?,
         }
         self.uncover_focus();
-        if view != self.layout().view {
+        if layout.view != self.layout().view {
             self.resize()?;
         }
         Ok(())
     }
 
-    fn dispatch(&mut self, event: Input) -> io::Result<()> {
+    fn dispatch(&mut self, event: Input, panels: crate::ui::PanelLayout) -> io::Result<()> {
         let modal = self.ui.modal();
         if !modal && let Input::Alt(key) = event {
             if key == b'q' {
-                self.running = !self.ui.request_detach();
-                self.dirty = true;
+                self.running = false;
                 return Ok(());
             }
-            let panels = self.layout().panels;
             if self.ui.alt(&mut self.client, char::from(key), panels)? {
                 self.dirty = true;
                 return Ok(());
@@ -747,17 +738,6 @@ impl Frontend {
         Ok(())
     }
 
-    /// The pane cell under the pointer, which hover highlights.
-    fn hovered(&self) -> Option<(PaneId, Point)> {
-        let (column, row) = self.pointer?;
-        let (area, column, row) = self.locate(column, row);
-        if area != Area::Terminal {
-            return None;
-        }
-        let (pane, point, _) = pane_point(&self.client, column, row, Side::Left, None)?;
-        Some((pane, point))
-    }
-
     fn draw(&mut self, output: &mut Vec<u8>) -> io::Result<()> {
         let Some(snapshot) = self.client.snapshot() else {
             self.frame = None;
@@ -765,21 +745,28 @@ impl Frontend {
             return Ok(());
         };
         output.write_all(b"\x1b[?2026h")?;
+        let layout = self.layout();
         let Layout {
             view: size,
             preview,
             files,
             agent,
             ..
-        } = self.layout();
+        } = layout;
         let left = files.cols;
         let host_columns = size.num_cols + left;
         let screen = rect(0, 0, self.size.num_cols, self.size.num_lines);
         let (foreground, background) = (self.config.foreground, self.config.background);
-        let pointer = self.hovered();
+        let hover = self.pointer.map(|(column, row)| self.locate(column, row));
+        let pointer = match hover {
+            Some((Area::Terminal, column, row)) => {
+                pane_point(&self.client, column, row, Side::Left, None)
+            }
+            _ => None,
+        };
         let hovered =
-            pointer.and_then(|(pane, point)| crate::ui::block_at(&self.client, pane, point));
-        let object = pointer.and_then(|(pane, point)| {
+            pointer.and_then(|(pane, point, _)| crate::ui::block_at(&self.client, pane, point));
+        let object = pointer.and_then(|(pane, point, _)| {
             crate::context::object_at(self.client.screens().get(&pane)?, point)
                 .map(|object| (pane, object.range))
         });
@@ -908,12 +895,14 @@ impl Frontend {
                     background,
                 );
             }
-            self.draw_resources(&mut frame);
+            self.draw_resources(&mut frame, files.rows + 1, hover);
             if files.rows != 0 && (files.cols != 0 || preview.rows != 0) {
-                self.draw_files(&mut frame);
+                for grid in self.ui.file_grids(files, preview, "", &self.config) {
+                    frame.blit(&grid);
+                }
             }
             if agent.cols != 0 && agent.rows != 0 {
-                self.panel_cursor = self.draw_agent(&mut frame)?;
+                self.panel_cursor = self.draw_agent(&mut frame, layout)?;
             }
             if self.ui.search.open {
                 let columns = self.size.num_cols;
@@ -940,26 +929,13 @@ impl Frontend {
         for screen in screens.values_mut() {
             screen.reset_damage();
         }
-        self.draw_cursor(output, self.panel_cursor)?;
+        self.draw_cursor(output, layout)?;
         self.spare = previous;
         self.frame = Some(frame);
         output.write_all(b"\x1b[?2026l")
     }
 
-    fn draw_files(&mut self, grid: &mut Grid) {
-        let layout = self.layout();
-        let config = &self.config;
-        let (list, preview) = self.ui.file_grids(layout.files, layout.preview, "", config);
-        if let Some(list) = list {
-            grid.blit(&list);
-        }
-        if let Some(preview) = preview {
-            grid.blit(&preview);
-        }
-    }
-
-    fn draw_agent(&mut self, frame: &mut Grid) -> io::Result<Option<(u16, u16)>> {
-        let layout = self.layout();
+    fn draw_agent(&mut self, frame: &mut Grid, layout: Layout) -> io::Result<Option<(u16, u16)>> {
         let (config, pointer) = (&self.config, self.pointer);
         let panel = crate::agent::panel::draw(
             &mut self.ui,
@@ -1066,41 +1042,35 @@ fn paint_row(
     } else {
         physical_columns
     };
-    for column in 0..painted {
-        let index = start + column;
-        let hide = {
-            let cell = &mut target.cells[index];
-            let selected = object.is_some_and(|range| range.contains(Point { line, column }))
-                || !cell.flags.contains(Flags::PROMPT)
-                    && selection
-                        .is_some_and(|selection| selection.contains(Point { line, column }));
-            let default_background = cell.bg == Color::Named(NamedColor::Background);
-            let inverse = cell.flags.contains(Flags::INVERSE);
-            let mut fg = screen.color(cell.fg);
-            let mut bg = screen.color(cell.bg);
-            if inverse {
-                std::mem::swap(&mut fg, &mut bg);
-            }
-            cell.fg = Color::Spec(fg);
-            cell.bg = Color::Spec(bg);
+    let first = target.extras.partition_point(|(column, _)| *column < start);
+    let mut extras = target.extras[first..].iter_mut().peekable();
+    for (column, cell) in target.cells[start..start + painted].iter_mut().enumerate() {
+        let point = Point { line, column };
+        let selected = object.is_some_and(|range| range.contains(point))
+            || !cell.flags.contains(Flags::PROMPT)
+                && selection.is_some_and(|range| range.contains(point));
+        let inverse = cell.flags.contains(Flags::INVERSE);
+        if inverse {
+            std::mem::swap(&mut cell.fg, &mut cell.bg);
             cell.flags.remove(Flags::INVERSE);
-            if selected {
-                cell.bg = rgb(0x373737);
-            } else if highlight && default_background && !inverse {
-                cell.bg = rgb(crate::panel::BLOCK_HOVER);
-            }
-            let hide = column >= columns
-                || cell.flags.contains(Flags::HIDDEN)
-                || cell.c.is_control()
-                || cell.flags.contains(Flags::WIDE_CHAR) && column + 1 >= columns;
-            if hide {
-                cell.c = ' ';
-                cell.flags.remove(Flags::HIDDEN);
-            }
-            hide
+        }
+        cell.fg = Color::Spec(screen.color(cell.fg));
+        cell.bg = if selected {
+            rgb(0x373737)
+        } else if highlight && !inverse && cell.bg == Color::Named(NamedColor::Background) {
+            rgb(crate::panel::BLOCK_HOVER)
+        } else {
+            Color::Spec(screen.color(cell.bg))
         };
-        if target.extra(index).is_some() {
-            let extra = target.extra_mut(index);
+        let hide = column >= columns
+            || cell.flags.contains(Flags::HIDDEN)
+            || cell.c.is_control()
+            || cell.flags.contains(Flags::WIDE_CHAR) && column + 1 >= columns;
+        if hide {
+            cell.c = ' ';
+            cell.flags.remove(Flags::HIDDEN);
+        }
+        if let Some((_, extra)) = extras.next_if(|(index, _)| *index == start + column) {
             if hide {
                 extra.zerowidth.clear();
             }

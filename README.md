@@ -22,7 +22,7 @@ A test just failed. Press <kbd>Alt</kbd> + <kbd>a</kbd> and ask **“The limit i
 
 - **Stay at the breakpoint.** The agent can open a visible tab in the same directory to run tests. Your debugger keeps its pane, and your active tab, scroll position and selection stay put.
 - **Switch windows, keep the shell.** Start in an existing terminal and pick up the same running processes in a Wayland window, locally or over SSH. The latest client controls input and size; earlier clients stay connected as read-only viewers.
-- **Use it without AI.** Tabs, nested splits, searchable history, a local editor and a system monitor work without a model. In Bash and Zsh you can jump between prompts and copy one command’s output.
+- **Use it without AI.** Tabs, nested splits, searchable history, read-only file previews and a system monitor work without a model. In Bash and Zsh you can jump between prompts and copy one command’s output.
 
 ## Quick start
 
@@ -131,7 +131,7 @@ nextty attach devbox dev --gui
 | --- | --- |
 | Shells, programs, terminal history and the agent’s workspace file operations | Display, model connection and system monitor readings (marked `local`) |
 
-Tabs, splits, selection and clipboard transfer work over SSH. The file tree, central file editor and drag-and-drop are local-only. SSH workspaces do not start local agent tools, workers, Skills or MCP services. Running `ssh` **inside** a local pane does not redirect file tools to the remote machine.
+Tabs, splits, selection and clipboard transfer work over SSH. The file tree, file previews and drag-and-drop are local-only. SSH workspaces do not start local agent tools, workers, Skills or MCP services. Running `ssh` **inside** a local pane does not redirect file tools to the remote machine.
 
 ## Agent
 
@@ -165,7 +165,16 @@ nextty agent 'Run the project tests and explain any failures'
 nextty agent resume SESSION_ID 'Recheck the failing test'
 ```
 
-The answer goes to stdout; progress and the session ID go to stderr. Replace `SESSION_ID` with that ID and resume from the original project directory. The SQLite journal preserves completed tool results, not running shells. Interrupted writes with unknown outcomes are not automatically replayed. After a stop, blocked request or expired file monitor, include a message to continue. Without one, reopening only reports the recorded outcome.
+The answer goes to stdout; progress and the session ID go to stderr. Replace `SESSION_ID` with that ID and resume from the original project directory with the same model endpoint. For a panel session, the CLI can show a recorded outcome; continue working in the original workspace. The SQLite journal preserves completed tool results, not running shells. Interrupted writes with unknown outcomes are not automatically replayed. After a stop, blocked request or expired file monitor, include a message to continue. Without one, reopening only reports the recorded outcome.
+
+**Require a specific check.** Start a local panel or CLI task with `/check COMMAND ARG...` on its own first line:
+
+```sh
+nextty agent '/check cargo test --locked
+Fix blank-line handling without changing integer parsing.'
+```
+
+The agent must use `run` with those exact arguments at the session root and get exit 0 after the latest tracked edit. Quoting is supported; put pipelines or multiple steps in a project test script. The requirement survives steering, compaction and resume. This needs a local profile with command access.
 
 <details>
 <summary><strong>Follow a run, review a write or interrupt the agent</strong></summary>
@@ -208,20 +217,22 @@ The built-in local profile is `dev`. Create [a review profile](docs/agent/profil
 | `Alt+h/j/k/l` | Focus left / down / up / right |
 | `Alt+/` | Search retained output. `Enter` / `Shift+Enter` moves between matches; `Esc` restores your view and selection |
 | `Alt+p` / `Alt+n` · `Alt+c` | Previous / next prompt · copy selection or command output |
-| `Alt+f` · `Ctrl+S` | Open local files · save the current file |
+| `Alt+f` | Toggle the local file browser |
 | `Alt+a` · `Alt+m` | Toggle the agent · open the system monitor |
 | `Alt+q` | Detach and keep programs running |
 
 <details>
 <summary><strong>Files, tabs and closing a window</strong></summary>
 
-In the local file tree, `/` starts fuzzy search. Click, `Enter` or `l` opens a file or expands a directory; `h` collapses it. `Shift+Enter` inserts the selected path without executing it if the host distinguishes that key. Edit UTF-8 text above the terminal. Switching files preserves drafts; binary files and truncated text are read-only.
+In the local file tree, `/` starts fuzzy search. Click, `Enter` or `l` previews a file or expands a directory; `h` collapses it. `Shift+Enter` inserts the selected path without executing it if the host distinguishes that key.
+
+Files open **read-only** above the terminal. Use the arrow keys or `h/j/k/l` to scroll, `Page Up` / `Page Down` to page, `Tab` to switch between the list and preview, and `Esc` to close the preview. Previews show up to 256 KiB or 4,096 lines of UTF-8 text. Open the file again to see changes made in the terminal or by the agent.
 
 Drop a file into the agent composer to insert a quoted `@` path where needed. Dropping does not send, upload or execute anything. The agent can read the saved file after you send. On narrow screens, `Alt+f` and `Alt+a` bring hidden panels back without losing drafts.
 
-Tabs are numbered when there are several. A dot turns orange while running and red on failure. Closing a running tab or one with unknown state asks for confirmation. The split divider points toward the active pane. The status bar shows focus, SSH destination, read-only mode (`RO`), directory and local Git branch, selected path or editor position. A tab dot and `Edit *` mark unsaved edits.
+Tabs show the directory name. A dot turns orange while running and red on failure. Closing a running tab or one with unknown state asks for confirmation. The split divider points toward the active pane. The bottom left keeps the active pane’s directory and local Git branch visible, even when you focus the Agent composer or output. The selected file path appears on the right. The bar also identifies an SSH destination or read-only mode (`RO`) when applicable.
 
-Closing the desktop window or pressing `Alt+q` detaches immediately unless there are unsaved files. With edits, either action or closing the last tab asks first. `Enter` or `Esc` returns to editing. Saving or discarding and closing only detaches. Files save one at a time; a conflict stops there without rolling back earlier saves.
+Closing the desktop window or pressing `Alt+q` detaches from the workspace and leaves its programs running.
 
 </details>
 
@@ -234,7 +245,9 @@ On desktop, `Ctrl+Shift+C/V` copies/pastes, middle-click pastes the primary sele
 
 Click a resource reading or press `Alt+m`. A vertical mark identifies the active page. The six-row panel shows current readings on the left and their trend on the right. Drag the top edge **up** to reveal details, scroll through them, and drag it back down to return to the summary. Use arrows or `j/k` to select controls, `l` to enter and `h` to return. `Esc` restores focus. Trend ranges are 60s, 5m, 15m and 1h.
 
-Expanded CPU shows a horizontal usage bar for each logical core. Bars fit into columns by width; the readings and trend stay visible while you scroll the details. Swap adds paging rates, disk adds per-device throughput and filesystem capacity, and network breaks total traffic down by interface. In the process list, `/` filters and numeric headings sort; the expanded panel shows the selected process's directory and command. For a process, 100% CPU means one core.
+Expanded CPU shows a horizontal usage bar for each logical core. Bars fit into columns by width; the readings and trend stay visible while you scroll the details. Swap adds paging rates, disk adds per-device throughput and filesystem capacity, and network breaks total traffic down by interface.
+
+The process page shows counts on the left. **Filter** replaces the time ranges at the bottom right. Click it or press `/` to search by name, PID or UID. Click any visible heading to sort and again to reverse the arrow. Expand the panel to see the selected process's directory and command. For a process, 100% CPU means one core.
 
 </details>
 

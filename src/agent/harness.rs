@@ -12,7 +12,7 @@ use std::{
     },
     thread,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 pub(crate) const TOOL_OUTPUT_LIMIT: usize = 64 * 1024;
 pub(crate) const MAX_READ_WAIT: u64 = 30 * 60;
@@ -102,20 +102,42 @@ impl ToolRequest {
     }
 }
 
+#[derive(Default)]
+struct Pending {
+    events: Vec<Event>,
+    bytes: usize,
+}
+
+impl Pending {
+    fn full(&self) -> bool {
+        self.events.len() >= 64 || self.bytes >= 64 * 1024
+    }
+}
+
 struct Events {
     fd: OwnedFd,
-    queue: Mutex<Vec<Event>>,
+    queue: Mutex<Pending>,
+    drained: Notify,
 }
 impl Events {
     fn push(&self, event: Event) {
         let mut queue = self.queue.lock().unwrap();
-        if let (Event::ReplyText(piece), Some(Event::ReplyText(text))) = (&event, queue.last_mut())
+        queue.bytes += match &event {
+            Event::ReplyText(text) | Event::Message(_, text) | Event::Rejected(text) => text.len(),
+            Event::Tool { id, tool } => id.len() + tool.name.len() + tool.label.len(),
+            Event::Receipt { id, text, .. } | Event::ToolDetail { id, text } => {
+                id.len() + text.len()
+            }
+            _ => 0,
+        };
+        if let (Event::ReplyText(piece), Some(Event::ReplyText(text))) =
+            (&event, queue.events.last_mut())
         {
             text.push_str(piece);
             return;
         }
-        let wake = queue.is_empty();
-        queue.push(event);
+        let wake = queue.events.is_empty();
+        queue.events.push(event);
         drop(queue);
         if wake {
             crate::sys::notify(self.fd.as_raw_fd());
@@ -214,6 +236,7 @@ impl Harness {
         let events = Arc::new(Events {
             fd: crate::sys::new()?,
             queue: Mutex::default(),
+            drained: Notify::new(),
         });
         let canceled = Arc::new(AtomicBool::new(false));
         let out = events.clone();
@@ -240,7 +263,11 @@ impl Harness {
         self.events.fd.as_raw_fd()
     }
     pub fn poll(&self) -> Vec<Event> {
-        std::mem::take(&mut *self.events.queue.lock().unwrap())
+        let pending = std::mem::take(&mut *self.events.queue.lock().unwrap());
+        if pending.full() {
+            self.events.drained.notify_one();
+        }
+        pending.events
     }
     fn command(&self, command: Command) -> io::Result<()> {
         self.commands
@@ -311,7 +338,7 @@ async fn work(
     mut calls: mpsc::UnboundedReceiver<ToolCall>,
     events: &Events,
 ) -> anyhow::Result<()> {
-    let (tx, mut updates) = mpsc::unbounded_channel();
+    let (tx, mut updates) = mpsc::channel(1);
     let mut command = commands.recv().await;
     if command.is_none() {
         return Ok(());
@@ -359,6 +386,9 @@ async fn work(
                         command = Some(next);
                         continue 'commands;
                     }
+                    // Pause only the producer. A pending action must reach its durable receipt
+                    // even when the owner stopped polling, and commands must stay runnable.
+                    let paused = !waiting_for_receipt && events.queue.lock().unwrap().full();
                     tokio::select! {biased;
                         Some(update) = updates.recv() => {
                             match &update {
@@ -394,7 +424,8 @@ async fn work(
                             waiting_for_receipt = call.name != "file_version";
                             dispatch(call,pane,events,&canceled);
                         }
-                        result = &mut drive => {
+                        _ = events.drained.notified(), if paused => {}
+                        result = &mut drive, if !paused => {
                             while let Ok(update) = updates.try_recv() {events.update(update);}
                             if waiting_for_receipt {
                                 // A journal failure before Receipt must also return any queued draft.

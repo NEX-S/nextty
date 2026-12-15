@@ -84,7 +84,7 @@ def trial(binary, wait, stop):
             cleanup.callback(latency.stop_app, terminal.process, binary, 'steer', env)
             terminal.expect(b'fixture-ready')
             terminal.send(b'\x1ba')
-            terminal.expect(b'Agent draft')
+            terminal.expect(b'New chat')
             terminal.send((GOAL + '\r').encode())
             terminal.expect({'stream': b'stream-open', 'monitor': b'monitor /', 'screen': b'terminal_read'}[wait])
             terminal.send(b'\x03' if stop else (EXTRA + '\r').encode())
@@ -121,6 +121,11 @@ def trial(binary, wait, stop):
             resumed = subprocess.run([binary, 'agent', 'resume', db.parent.name], cwd=work, env=env,
                                      text=True, capture_output=True, timeout=5)
             assert resumed.returncode and 'Stopped' in resumed.stderr and not resumed.stdout, resumed
+            detached = subprocess.run([binary, 'agent', 'resume', db.parent.name, 'continue'],
+                                      cwd=work, env=env, text=True, capture_output=True, timeout=5)
+            assert detached.returncode and 'original workspace owner' in detached.stderr, detached
+            with closing(sqlite3.connect(db)) as conn:
+                assert conn.execute("SELECT count(*) FROM events WHERE kind='Input'").fetchone() == (1,)
         else:
             items = requests[-1]
             users = [i['content'] for i in items if i.get('role') == 'user']

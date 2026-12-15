@@ -73,6 +73,40 @@ def run_contracts(binary):
                      'content': [{'type': 'text', 'text': 'accepted'}], 'stop_reason': 'end_turn',
                      'usage': {'input_tokens': 8, 'output_tokens': 3}}
 
+    def required_check():
+        nonlocal script
+        task = '/check python3 "check file.py"\nWrite result.txt and verify it.'
+        run('/check python3 "broken\nTask', error='balanced quotes')
+        assert not requests
+        (work / 'check file.py').write_text("from pathlib import Path\nassert Path('result.txt').read_bytes() == b'42'")
+        before = set(Path(env['XDG_STATE_HOME']).rglob('session.db'))
+        script = lambda body: reply(call('pause', 'blocked', reason='Pending decision', need='Choose value'))
+        run(task, error='Choose value')
+        db, = set(Path(env['XDG_STATE_HOME']).rglob('session.db')) - before
+        stages = iter([
+            reply(call('wrong', 'edit', path='result.txt', base='missing', text='0')),
+            reply(call('other', 'run', argv=['/bin/true'], check=True)),
+            say('done'), say('done'),
+        ])
+        script = lambda body: next(stages)
+        run('resume', db.parent.name, 'Use 42', error='Required check missing')
+        assert 'check file.py' in requests[-1]['input'][-1]['content']
+        assert (work / 'result.txt').read_bytes() == b'0'
+        script = lambda body: say('new answer')
+        assert run('resume', db.parent.name, 'New question').strip() == 'new answer'
+        assert len(requests) == 1
+
+        stages = iter([
+            reply(call('read', 'read', path='result.txt')),
+            reply(call('fix', 'edit', path='result.txt', base=hashlib.sha256(b'0').hexdigest(), old_text='0', text='42')),
+            reply(call('verify', 'run', argv=['python3', 'check file.py'])),
+            say('done'),
+        ])
+        script = lambda body: next(stages)
+        assert run(task).strip() == 'done' and len(requests) == 4
+        assert (work / 'result.txt').read_bytes() == b'42'
+        assert json.loads(requests[-1]['input'][-1]['output'])['exit_code'] == 0
+
     def continuation(messages):
         # Several restarts, then enough large reads to cross the context threshold repeatedly.
         nonlocal script
@@ -189,7 +223,7 @@ def run_contracts(binary):
                 rendezvous.wait(timeout=8)
                 if scenario == 'changed' and name == names[0]:
                     (work / name).write_text('user edit\n')
-                return reply(call('child-edit', 'edit', path=name, base=base, text=change(name)))
+                return reply(call('child-edit', 'edit', path=name, base=base, old_text=original, text=change(name)))
             assert 'error' not in results['child-edit'], results
             if 'child-run' not in results:
                 return reply(call('child-run', 'run', argv=task['check'], check=True))
@@ -232,7 +266,7 @@ def run_contracts(binary):
                 assert patch == {'path': n, 'base': base, 'text': change(n)}, patch
                 assert delivery['answer'] == 'candidate checked'
                 assert delivery['check']['exit_code'] == 0, delivery
-                edits.append(call('merge-' + n, 'edit', **patch))
+                edits.append(call('merge-' + n, 'edit', old_text=original, **patch))
             return reply(*edits)
         assert all((work / n).read_text() == change(n) for n in names)
         if 'integrate' not in results:
@@ -257,6 +291,10 @@ def run_contracts(binary):
                 before = set((Path(tmp) / 'state').rglob('session.db'))
                 assert run('--effort', level, 'Reply accepted').strip() == 'accepted' and len(requests) == 1
             last, = set((Path(tmp) / 'state').rglob('session.db')) - before
+            env['LLMUX_BASE_URL'] = origin + '/other/v1/messages'
+            run('resume', last.parent.name, 'Keep this history private', error='original model endpoint')
+            assert not requests
+            env['LLMUX_BASE_URL'] = origin + '/anthropic/v1/messages/'
             assert run('resume', last.parent.name, 'Confirm the last effort').strip() == 'accepted' and len(requests) == 1
             level = 'auto'
             continuation(True)
@@ -275,6 +313,7 @@ def run_contracts(binary):
                 assert requests[0].get('reasoning') == (None if level == 'auto' else {'effort': level})
             continuation(False)
             limits(False)
+            required_check()
             script = lambda body: reply(call('wait', 'blocked', reason='missing', need='choice'),
                                         call('write', 'edit', path='unexpected', base='missing', text='bad'))
             run('Ask before writing', error='blocked must be the only call')
@@ -296,6 +335,8 @@ def run_contracts(binary):
             profile = Path(env['XDG_CONFIG_HOME']) / 'agent/profiles/no-read'
             profile.mkdir(parents=True)
             (profile / 'profile.toml').write_text('instructions="No delegated files"\ntools=[]\n')
+            run('--profile', 'no-read', '/check true\nTask', error='requires local run access')
+            assert not requests
             run('--profile', 'no-read', '--effort', 'swarm', 'Repair both modules', error='requires a local profile with read')
             assert not requests
             for name, config in [('coder', 'instructions="Implement the assigned module"\ntools=["read","edit","run"]'),

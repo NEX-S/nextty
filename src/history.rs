@@ -21,11 +21,13 @@ pub(crate) const HOT_ROWS: usize = 512;
 pub(crate) const BATCH: usize = 64;
 const SEGMENT_BYTES: u64 = 64 * 1024;
 const MAX_PENDING_APPENDS: usize = 4;
+const MAX_SNAPSHOTS: usize = 64;
 
 /// Segment files of every pane of one workspace share this byte capacity.
 pub struct HistoryBudget {
     directory: PathBuf,
     capacity: u64,
+    snapshots: Arc<tokio::sync::Semaphore>,
     pub(crate) notification: Arc<OwnedFd>,
 }
 impl HistoryBudget {
@@ -34,11 +36,15 @@ impl HistoryBudget {
         Ok(Arc::new(Self {
             directory,
             capacity,
+            snapshots: Arc::new(tokio::sync::Semaphore::new(MAX_SNAPSHOTS)),
             notification: Arc::new(crate::sys::new()?),
         }))
     }
     pub fn fd(&self) -> RawFd {
         self.notification.as_raw_fd()
+    }
+    pub(crate) fn snapshots_full(&self) -> bool {
+        self.snapshots.available_permits() == 0
     }
     /// Wakes the reactor that owns this workspace's panes.
     pub(crate) fn notify(&self) {
@@ -322,6 +328,7 @@ pub(crate) fn flush() {
 /// A pane's handle on the writer thread. Nothing here blocks.
 pub(crate) struct History {
     id: u64,
+    snapshots: Arc<tokio::sync::Semaphore>,
     replies: mpsc::Receiver<Reply>,
     pending: usize,
 }
@@ -331,6 +338,7 @@ impl History {
         let (replies, receiver) = mpsc::channel();
         let history = Self {
             id,
+            snapshots: budget.snapshots.clone(),
             replies: receiver,
             pending: 0,
         };
@@ -395,40 +403,67 @@ impl History {
     /// Snapshot only segments reachable from this request, in writer order.
     fn snapshot<T: Send + 'static>(
         &self,
-        first: u64,
+        rows: RangeInclusive<u64>,
+        cancelled: Option<Arc<AtomicBool>>,
         sender: mpsc::Sender<io::Result<T>>,
         run: impl FnOnce(&Path, &[Segment]) -> io::Result<T> + Send + 'static,
     ) {
+        // The daemon defers new requests before either I/O queue can overflow.
+        let Ok(slot) = self.snapshots.clone().try_acquire_owned() else {
+            let _ = sender.send(Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "too many pending history requests",
+            )));
+            return;
+        };
         self.with_pane(move |pane| {
+            if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                let _ = sender.send(Err(io::ErrorKind::Interrupted.into()));
+                drop(slot);
+                pane.budget.notify();
+                return;
+            }
             let skip = pane
                 .segments
-                .partition_point(|segment| segment.end <= first);
-            let segments: Vec<_> = pane.segments.range(skip..).cloned().collect();
+                .partition_point(|segment| segment.end <= *rows.start());
+            let segments: Vec<_> = pane
+                .segments
+                .range(skip..)
+                .take_while(|segment| segment.start <= *rows.end())
+                .cloned()
+                .collect();
             let budget = pane.budget.clone();
             crate::worker::background(budget.notification.clone(), sender, move || {
+                let _slot = slot;
                 run(&budget.directory, &segments)
             });
         });
     }
     pub fn search(&self, search: HistorySearch, sender: mpsc::Sender<io::Result<SearchResult>>) {
-        self.snapshot(0, sender, move |directory, segments| {
-            search_archive(directory, segments, &search)
-        });
+        self.snapshot(
+            0..=u64::MAX,
+            Some(search.cancelled.clone()),
+            sender,
+            move |directory, segments| search_archive(directory, segments, &search),
+        );
     }
     pub fn copy(&self, request: HistoryCopyRequest, sender: mpsc::Sender<io::Result<HistoryCopy>>) {
         // A word or logical line may extend back into earlier segments.
-        let first = match request.kind {
-            None | Some(SelectionType::Simple) => request.start.0,
-            _ => 0,
+        let rows = match request.kind {
+            None | Some(SelectionType::Simple) => request.start.0..=request.end.0,
+            _ => 0..=u64::MAX,
         };
-        self.snapshot(first, sender, move |directory, segments| {
+        self.snapshot(rows, None, sender, move |directory, segments| {
             copy_archive(directory, segments, request)
         });
     }
     pub fn read(&self, read: HistoryRead, sender: mpsc::Sender<io::Result<HistoryPage>>) {
-        self.snapshot(read.cursor.row, sender, move |directory, segments| {
-            read_archive(directory, segments, &read)
-        });
+        self.snapshot(
+            read.cursor.row..=read.end.0,
+            Some(read.cancelled.clone()),
+            sender,
+            move |directory, segments| read_archive(directory, segments, &read),
+        );
     }
 }
 impl Drop for History {
@@ -812,85 +847,65 @@ impl ReadText<'_> {
             offset: offset as u64,
             ..self.cursor
         };
-        if self.finder.is_none() {
+        let Some(finder) = &self.finder else {
             return Ok(self.append(cursor, input));
-        }
+        };
         if self.found {
             let clipped = self.append(cursor, input);
             // Keep one following row of context. Empty trailing rows are still EOF.
             self.remaining = 0;
             return Ok(clipped);
         }
-        self.advance(cursor, input.len(), input.len());
+
+        let query_len = finder.needle().len();
+        let overlap = query_len.saturating_sub(1);
+        let start = self.pending_text.len().saturating_sub(overlap);
         self.pending_text.push_str(input);
         self.pending.push_back(ReadLine {
             cursor,
             length: input.len(),
         });
-        let finder = self.finder.as_ref().unwrap();
-        let query_length = finder.needle().len();
-        // Search new bytes plus the old suffix that could begin a cross-row match.
-        let search_start = self
-            .pending_text
-            .len()
-            .saturating_sub(input.len() + query_length.saturating_sub(1));
-        if let Some(found) = finder.find(&self.pending_text.as_bytes()[search_start..]) {
-            let found = search_start + found;
-            let pending = std::mem::take(&mut self.pending_text);
-            self.found = true;
-            let mut row_start = 0;
-            let mut previous_start = 0;
-            let mut excerpt_start = 0;
-            for line in &self.pending {
-                if found < row_start + line.length {
-                    excerpt_start = previous_start;
-                    break;
-                }
-                previous_start = row_start;
-                row_start += line.length;
+        let found = finder
+            .find(&self.pending_text.as_bytes()[start..])
+            .map(|i| start + i);
+        if found.is_none() {
+            self.advance(cursor, input.len(), input.len());
+            // Compact in batches, not once per row of a long query.
+            if self.pending_text.len() < 2 * query_len.max(4096) && self.pending.len() < 1024 {
+                return Ok(false);
             }
-            // Preserve the match before spending the byte budget on preceding context.
-            let excerpt_start = pending.ceil_char_boundary(
-                excerpt_start.max(found.saturating_sub(READ_LIMIT.saturating_sub(query_length))),
-            );
-            let mut skipped = 0;
-            while let Some(line) = self.pending.pop_front() {
-                if skipped + line.length <= excerpt_start {
-                    skipped += line.length;
-                    continue;
-                }
-                let from = excerpt_start.saturating_sub(skipped);
-                let full = self.append(
-                    HistoryCursor {
-                        offset: line.cursor.offset + from as u64,
-                        ..line.cursor
-                    },
-                    &pending[skipped + from..skipped + line.length],
-                );
-                skipped += line.length;
-                if full {
+        }
+
+        // Retain the previous row before the match (or the next possible match).
+        let keep = found.unwrap_or_else(|| self.pending_text.len().saturating_sub(overlap));
+        let mut skipped = 0;
+        while self.pending.len() >= 2
+            && skipped + self.pending[0].length + self.pending[1].length <= keep
+        {
+            skipped += self.pending.pop_front().unwrap().length;
+        }
+        let Some(found) = found else {
+            self.pending_text.drain(..skipped);
+            return Ok(false);
+        };
+
+        self.found = true;
+        let pending = std::mem::take(&mut self.pending_text);
+        // Preserve the match before spending the byte budget on preceding context.
+        let excerpt = pending.ceil_char_boundary(
+            skipped.max(found.saturating_sub(READ_LIMIT.saturating_sub(query_len))),
+        );
+        while let Some(line) = self.pending.pop_front() {
+            let end = skipped + line.length;
+            let from = skipped.max(excerpt);
+            if from < end {
+                let mut cursor = line.cursor;
+                cursor.offset += (from - skipped) as u64;
+                if self.append(cursor, &pending[from..end]) {
                     return Ok(true);
                 }
             }
-        } else {
-            let suffix_start = self
-                .pending_text
-                .len()
-                .saturating_sub(query_length.saturating_sub(1));
-            let mut removed = 0;
-            let mut skipped = 0;
-            let mut rows = 0usize;
-            for line in &self.pending {
-                if skipped + line.length > suffix_start {
-                    break;
-                }
-                // Keep the last complete row before the query suffix as context.
-                removed = skipped;
-                skipped += line.length;
-                rows += 1;
-            }
-            self.pending.drain(..rows.saturating_sub(1));
-            self.pending_text.drain(..removed);
+            skipped = end;
         }
         Ok(false)
     }

@@ -171,13 +171,7 @@ pub(crate) fn execute(
                 if text.contains('\0') {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "binary file"));
                 }
-                let Some(start) = memchr::memmem::find(text.as_bytes(), old_text.as_bytes()) else {
-                    return Err(io::Error::other("old_text was not found"));
-                };
-                if memchr::memmem::rfind(text.as_bytes(), old_text.as_bytes()) != Some(start) {
-                    return Err(io::Error::other("old_text occurs more than once"));
-                }
-                let pieces = [&text[..start], &new_text, &text[start + old_text.len()..]];
+                let pieces = nextty_agent_core::files::replacement(text, &old_text, &new_text)?;
                 let (staged, base) =
                     stage(&target, &pieces, Some(metadata.permissions()), canceled)?;
                 check_unchanged(&path, &target, &metadata, &bytes, canceled)?;

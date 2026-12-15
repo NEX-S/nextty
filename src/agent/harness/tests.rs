@@ -35,6 +35,128 @@ fn result(receiver: oneshot::Receiver<anyhow::Result<Value>>) -> Value {
     receiver.blocking_recv().unwrap().unwrap()
 }
 
+#[test]
+fn slow_owner_can_resume_a_burst_or_abort_with_a_receipt_outstanding() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    // Keep the HTTP route, dummy key and session journal private to this test.
+    if std::env::var_os("NEXTTY_BURST_TEST").is_none() {
+        let dir = std::env::temp_dir().join(format!("nextty-burst-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let result = std::process::Command::new("/proc/self/exe")
+            .args(["--exact", thread::current().name().unwrap()])
+            .env_clear()
+            .env("NEXTTY_BURST_TEST", "1")
+            .env("LLMUX_API_KEY", "fixture")
+            .env("XDG_STATE_HOME", &dir)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(result.status.success(), "{result:?}");
+        return;
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = Config {
+        agent_base_url: format!("http://{}", listener.local_addr().unwrap()),
+        agent_max_retries: 0,
+        ..Config::default()
+    };
+    let root = std::env::current_dir().unwrap();
+    let send = crate::workspace::AgentSend {
+        session: 1,
+        pane: 7,
+        input: "test".into(),
+        rewind: None,
+        basket: vec![],
+    };
+    let text = "界".repeat(40_000);
+    let delta = json!({"type":"response.output_text.delta","delta":text});
+    let calls = ["first", "second"].map(|id| {
+        json!({
+            "type":"function_call","call_id":id,"name":"shell",
+            "arguments":json!({"pane":7,"command":"x".repeat(64 * 1024)}).to_string()
+        })
+    });
+    let complete =
+        json!({"type":"response.completed","response":{"status":"completed","output":calls}});
+    for stop_during_stream in [true, false] {
+        let mut harness =
+            Harness::start(&config, &root, Some("fixture"), ModelSettings::default()).unwrap();
+        harness.send(1, &send, json!({}), &root, false).unwrap();
+        let mut fd = [crate::sys::watch(listener.as_raw_fd(), libc::POLLIN)];
+        crate::sys::poll(&mut fd, 5000).unwrap();
+        assert_ne!(fd[0].revents, 0);
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = BufReader::new(&stream);
+        let mut len = 0;
+        for line in request.by_ref().lines() {
+            let line = line.unwrap();
+            if line.is_empty() {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                len = value.parse().unwrap();
+            }
+        }
+        request.read_exact(&mut vec![0; len]).unwrap();
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {delta}\n\n").unwrap();
+        let wait = |ready: fn(&Pending) -> bool| {
+            let start = Instant::now();
+            while !ready(&harness.events.queue.lock().unwrap()) {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        wait(Pending::full);
+        if stop_during_stream {
+            harness.abort();
+            wait(|q| matches!(q.events.last(), Some(Event::Aborted)));
+            assert!(matches!(harness.poll().as_slice(),
+                [Event::Accepted, Event::ReplyText(prefix), Event::Aborted] if prefix.len() < text.len()));
+            continue;
+        }
+        let first = harness.poll();
+        let [Event::Accepted, Event::ReplyText(prefix)] = first.as_slice() else {
+            panic!()
+        };
+        writeln!(stream, "data: {complete}\n").unwrap();
+        wait(|q| matches!(q.events.last(), Some(Event::Request(_))));
+        // Take only the request. Leave the large tool label queued until after the receipt.
+        let Some(Event::Request(request)) = harness.events.queue.lock().unwrap().events.pop()
+        else {
+            panic!()
+        };
+        request.check().unwrap();
+        assert!(harness.events.queue.lock().unwrap().full());
+        harness.abort();
+        assert!(request.check().is_err());
+        wait(|q| matches!(q.events.last(), Some(Event::Message("Context", _))));
+        request.respond(Ok(json!({"command":37})), None);
+        wait(|q| matches!(q.events.last(), Some(Event::Aborted)));
+        let rest = harness.poll();
+        let [
+            Event::ReplyText(tail),
+            Event::Tool { id, .. },
+            Event::Message("Context", _),
+            Event::Receipt {
+                id: receipt,
+                shell: Some((7, 37)),
+                ..
+            },
+            Event::Aborted,
+        ] = rest.as_slice()
+        else {
+            panic!()
+        };
+        assert_eq!(prefix.clone() + tail, text);
+        assert_eq!(id, "first");
+        assert_eq!(receipt, id);
+    }
+}
+
 /// Answers the client's frame request with pane 7, optionally at an idle shell prompt.
 fn terminal_frame(
     client: &mut crate::workspace::Client,

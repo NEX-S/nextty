@@ -13,6 +13,17 @@ pub fn version(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+pub fn replacement<'a>(text: &'a str, old: &str, new: &'a str) -> std::io::Result<[&'a str; 3]> {
+    let Some(start) = memchr::memmem::find(text.as_bytes(), old.as_bytes()) else {
+        return Err(std::io::Error::other("old_text was not found"));
+    };
+    // A second occurrence can overlap the first one (e.g. "aa" in "aaa").
+    if memchr::memmem::rfind(text.as_bytes(), old.as_bytes()) != Some(start) {
+        return Err(std::io::Error::other("old_text occurs more than once"));
+    }
+    Ok([&text[..start], new, &text[start + old.len()..]])
+}
+
 /// Hash and select the excerpt from the same stream, including the bytes outside the view.
 pub fn observe(path: &Path, offset: u64, limit: usize) -> Result<(String, u64, Vec<u8>)> {
     let mut file = match OpenOptions::new()

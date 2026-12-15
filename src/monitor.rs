@@ -1,9 +1,9 @@
 use crate::input::keysym;
-use crate::panel::{ACCENT as GREEN, INK, MUTED};
+use crate::panel::{ACCENT as GREEN, BORDER, INK, MUTED};
 use crate::system_stats::{MIB, Process, ResourceTrend, SystemStats, Usage, dash, gib, percent};
 use crate::ui::TextField;
 use crate::width::{fit_label, scalar_width, text_width};
-use std::io;
+use std::{cmp::Ordering, io};
 
 const RANGES: [(u32, &str); 4] = [(60, "60s"), (300, "5m"), (900, "15m"), (3600, "1h")];
 
@@ -50,7 +50,8 @@ const PAGES: [(Page, &str, &str); 6] = [
     (Page::Processes, "PROCESS", "PROC"),
 ];
 const MIN_ROWS: u16 = PAGES.len() as u16;
-const PROCESS_HEADER: i32 = 2;
+const PROCESS_HEADER: i32 = 1;
+pub(crate) const MIN_FILTER_WIDTH: u16 = 10;
 
 impl Page {
     fn index(self) -> usize {
@@ -68,9 +69,75 @@ pub(crate) enum Action {
     Close,
     Tab(Page),
     Range(u32),
-    Sort(u8),
+    Sort(ProcessField),
     Search,
+    ClearSearch,
     Process(u32),
+}
+
+/// Declaration order is the left-to-right order of the table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ProcessField {
+    Pid,
+    Command,
+    Parent,
+    State,
+    Cpu,
+    Rss,
+    Io,
+    Read,
+    Write,
+    Threads,
+    Uid,
+}
+
+impl ProcessField {
+    fn descending(self) -> bool {
+        matches!(
+            self,
+            Self::Cpu | Self::Rss | Self::Io | Self::Read | Self::Write | Self::Threads
+        )
+    }
+
+    fn measurement(self, p: &Process) -> Option<f64> {
+        match self {
+            Self::Cpu => p.cpu.map(f64::from),
+            Self::Rss => Some(p.rss as f64 / MIB),
+            Self::Io => Some((p.read? + p.write?) / MIB),
+            Self::Read => Some(p.read? / MIB),
+            Self::Write => Some(p.write? / MIB),
+            _ => None,
+        }
+    }
+
+    fn compare(self, a: &Process, b: &Process, descending: bool) -> Ordering {
+        let order = match self {
+            Self::Pid => a.pid.cmp(&b.pid),
+            Self::Command => a.name.cmp(&b.name),
+            Self::Parent => a.parent.cmp(&b.parent),
+            Self::State => a.state.cmp(&b.state),
+            Self::Threads => a.threads.cmp(&b.threads),
+            Self::Uid => a.uid.cmp(&b.uid),
+            _ => match (self.measurement(a), self.measurement(b)) {
+                (Some(a), Some(b)) => a.total_cmp(&b),
+                // A missing sample is not zero, and comes last in either direction.
+                (a, b) => return a.is_none().cmp(&b.is_none()),
+            },
+        };
+        if descending { order.reverse() } else { order }
+    }
+
+    fn value(self, p: &Process) -> String {
+        match self {
+            Self::Pid => p.pid.to_string(),
+            Self::Command => p.name.clone(),
+            Self::Parent => p.parent.to_string(),
+            Self::State => p.state.to_string(),
+            Self::Threads => p.threads.to_string(),
+            Self::Uid => p.uid.to_string(),
+            _ => dash(self.measurement(p), |v| format!("{v:.1}")),
+        }
+    }
 }
 
 pub(crate) struct Text {
@@ -144,20 +211,18 @@ impl View {
             return;
         };
         let (x, y, width) = (hit.x, hit.y, hit.width);
-        let process = matches!(hit.action, Action::Process(_));
-        if let Some(text) = self
+        for text in self
             .texts
             .iter_mut()
-            .find(|text| text.x == x && text.y == y && text.width == width)
+            .filter(|t| t.y == y && t.x >= x && t.x + t.width <= x + width)
         {
-            if text.emphasis != Emphasis::Selected {
+            if text.emphasis == Emphasis::Selected {
+                continue;
+            }
+            if !matches!(hit.action, Action::Sort(_)) || text.color != GREEN {
                 text.color = INK;
             }
-            text.emphasis = if process {
-                Emphasis::Selected
-            } else {
-                Emphasis::Highlighted
-            };
+            text.emphasis = Emphasis::Highlighted;
         }
     }
 
@@ -173,7 +238,7 @@ impl View {
         });
     }
     fn button(&mut self, x: u16, y: i32, width: u16, text: &str, action: Action, selected: bool) {
-        let label = [" ", fit_label(text, width.saturating_sub(2)).as_ref(), " "].concat();
+        let label = format!(" {}", fit_label(text, width.saturating_sub(1)));
         self.texts.push(Text {
             x,
             y,
@@ -340,7 +405,7 @@ pub(crate) struct Monitor {
     tab: Page,
     pub scroll: usize,
     pub range: u32,
-    sort: u8,
+    sort: ProcessField,
     descending: bool,
     query: TextField,
     selected: Option<(u32, u64)>,
@@ -366,7 +431,7 @@ impl Monitor {
             tab: Page::Cpu,
             scroll: 0,
             range: 60,
-            sort: 0,
+            sort: ProcessField::Cpu,
             descending: true,
             query: TextField::default(),
             selected: None,
@@ -410,11 +475,13 @@ impl Monitor {
                 false,
             );
             let local = if remote { 6 } else { 0 };
+            let room = (available - 4).saturating_sub(local);
             let mut x = arrow;
             if !self.open {
+                const METRIC_WIDTH: u16 = 7; // One leading space, an icon and " 100%".
                 let pages = [Page::Cpu, Page::Memory, Page::Disk, Page::Swap];
-                let count = ((available - 4).saturating_sub(local) / 8).min(pages.len() as u16);
-                x -= count * 8;
+                let count = (room / METRIC_WIDTH).min(pages.len() as u16);
+                x -= count * METRIC_WIDTH;
                 for (i, (label, page)) in self
                     .stats
                     .summary
@@ -423,9 +490,18 @@ impl Monitor {
                     .take(usize::from(count))
                     .enumerate()
                 {
-                    view.button(x + i as u16 * 8, 0, 8, label, Action::Tab(page), false);
+                    view.button(
+                        x + i as u16 * METRIC_WIDTH,
+                        0,
+                        METRIC_WIDTH,
+                        label,
+                        Action::Tab(page),
+                        false,
+                    );
                 }
-            } else if self.tab != Page::Processes && available >= 25 + local {
+            } else if self.tab == Page::Processes {
+                x = self.process_footer(&mut view, arrow, room);
+            } else if available >= 25 + local {
                 x = width - 25;
                 let mut column = x;
                 for (seconds, label) in RANGES {
@@ -458,6 +534,9 @@ impl Monitor {
         self.process_revision = None;
         self.scroll = 0;
         self.anchor = None;
+        if self.selected.take().is_some() {
+            self.stats.set_sampling(self.showing_processes(), None);
+        }
     }
     pub fn toggle(&mut self) {
         self.open = !self.open;
@@ -507,12 +586,23 @@ impl Monitor {
             }
             Action::Range(range) => self.range = range,
             Action::Sort(sort) => {
-                self.descending = self.sort != sort || !self.descending;
+                self.descending = if self.sort == sort {
+                    !self.descending
+                } else {
+                    sort.descending()
+                };
                 self.sort = sort;
                 self.process_revision = None;
+                self.scroll = 0;
                 self.anchor = None;
             }
             Action::Search => self.searching = true,
+            Action::ClearSearch => {
+                self.query = TextField::default();
+                self.query_changed();
+                self.focus = Action::Search;
+                self.searching = true;
+            }
             Action::Process(pid) => {
                 self.selected = if self.selected.is_some_and(|selected| selected.0 == pid) {
                     None
@@ -527,9 +617,12 @@ impl Monitor {
         }
         self.sync_stats();
     }
+    pub fn showing_processes(&self) -> bool {
+        self.open && self.tab == Page::Processes
+    }
     /// Scans processes and reads the selected one's details only while the process page is visible.
     fn sync_stats(&mut self) {
-        let visible = self.open && self.tab == Page::Processes;
+        let visible = self.showing_processes();
         if visible {
             self.rebuild_processes();
         }
@@ -548,25 +641,23 @@ impl Monitor {
         self.selected = self
             .selected
             .filter(|identity| processes.iter().any(|p| (p.pid, p.start) == *identity));
-        let query = self.query.text.to_lowercase();
+        let query = self.query.text.trim().to_lowercase();
         let numeric = query.bytes().all(|byte| byte.is_ascii_digit());
         let id_matches = |id: u32| numeric && id.to_string().contains(&query);
         self.process_order = (0..processes.len())
             .filter(|&i| {
                 let p = &processes[i];
-                p.name.to_lowercase().contains(&query) || id_matches(p.pid) || id_matches(p.uid)
+                query.is_empty()
+                    || p.name.to_lowercase().contains(&query)
+                    || id_matches(p.pid)
+                    || id_matches(p.uid)
             })
             .collect();
-        let value = |p: &Process| match self.sort {
-            1 => p.rss as f64,
-            2 => p.read.unwrap_or(0.) + p.write.unwrap_or(0.),
-            _ => f64::from(p.cpu.unwrap_or(0.)),
-        };
         self.process_order.sort_unstable_by(|&a, &b| {
             let (a, b) = (&processes[a], &processes[b]);
-            let (low, high) = if self.descending { (b, a) } else { (a, b) };
-            let order = value(low).total_cmp(&value(high));
-            order.then_with(|| a.pid.cmp(&b.pid))
+            self.sort
+                .compare(a, b, self.descending)
+                .then_with(|| a.pid.cmp(&b.pid))
         });
         self.process_revision = Some(revision);
     }
@@ -578,19 +669,20 @@ impl Monitor {
     /// The controls Tab and j/k cycle through; a list is one stop, at its focused row.
     fn controls(&mut self) -> Vec<Action> {
         let mut controls: Vec<_> = PAGES.iter().map(|&(page, ..)| Action::Tab(page)).collect();
-        if self.hits[1]
-            .iter()
-            .any(|hit| matches!(hit.action, Action::Range(_)))
+        if self.tab != Page::Processes
+            && self.hits[1]
+                .iter()
+                .any(|hit| matches!(hit.action, Action::Range(_)))
         {
             controls.extend(RANGES.map(|(seconds, _)| Action::Range(seconds)));
         }
         if self.tab == Page::Processes {
             controls.push(Action::Search);
-            let (_, body_width) = body_span(self.width);
-            if body_width >= 26 {
-                let sorts = process_columns(body_width, self.sort).len() as u8 - 2;
-                controls.extend((0..sorts).map(Action::Sort));
+            let (_, columns) = process_layout(body_span(self.width).1, self.sort);
+            if columns.is_empty() {
+                return controls;
             }
+            controls.extend(columns.iter().map(|column| Action::Sort(column.field)));
             self.rebuild_processes();
             let rows = self.processes();
             let listed = |pid: &u32| rows.clone().any(|p| p.pid == *pid);
@@ -838,11 +930,23 @@ impl Monitor {
             return view;
         }
         self.width = width;
-        if self.tab == Page::Processes {
-            self.rebuild_processes();
-        }
         let (x, w) = body_span(width);
         view.body_x = x;
+        let (brief, columns) = if self.tab == Page::Processes {
+            self.rebuild_processes();
+            process_layout(w, self.sort)
+        } else {
+            (0, Vec::new())
+        };
+        if let Action::Sort(field) = self.focus
+            && !columns.iter().any(|c| c.field == field)
+        {
+            self.focus = if columns.is_empty() {
+                Action::Search
+            } else {
+                Action::Sort(self.sort)
+            };
+        }
         let sample = &self.stats.sample;
         let visible = usize::from(height);
         let active = match self.focus {
@@ -983,7 +1087,16 @@ impl Monitor {
                     }
                 }
             }
-            Page::Processes => self.process_view(&mut body, x, w, expanded),
+            Page::Processes => {
+                self.process_brief(&mut view, x, brief, height);
+                if !columns.is_empty() {
+                    for y in 0..height {
+                        view.text(x + brief + 1, i32::from(y), 1, "│", BORDER);
+                    }
+                    let inset = brief + 3;
+                    self.process_view(&mut body, x + inset, w - inset, &columns, expanded);
+                }
+            }
         }
         let content_height = body
             .texts
@@ -993,6 +1106,7 @@ impl Monitor {
             .fold(0, i32::max);
         // A focused process that exited or no longer matches gives the focus to the filter.
         if let Action::Process(pid) = self.focus
+            && !columns.is_empty()
             && !body.hits.iter().any(|hit| hit.action == self.focus)
         {
             self.focus = Action::Search;
@@ -1067,26 +1181,35 @@ impl Monitor {
         }
         // Every process hit is kept for focus anchoring; text is built only for visible rows.
         if self.tab == Page::Processes {
-            let columns = process_columns(w, self.sort);
             let processes = &self.stats.sample.processes;
             for hit in &view.hits {
                 if let Action::Process(pid) = hit.action {
                     let process =
                         &processes[processes.binary_search_by_key(&pid, |p| p.pid).unwrap()];
                     let selected = self.selected.is_some_and(|selected| selected.0 == pid);
-                    view.texts.push(Text {
-                        x: hit.x,
-                        y: hit.y,
-                        width: hit.width,
-                        text: process_row(process, &columns),
-                        color: if selected { GREEN } else { INK },
-                        emphasis: if selected {
-                            Emphasis::Selected
-                        } else {
-                            Emphasis::None
-                        },
-                        focused: self.focus == hit.action,
-                    });
+                    let mut x = hit.x;
+                    for column in &columns {
+                        use ProcessField::*;
+                        let color = match column.field {
+                            Command if selected => GREEN,
+                            Pid | Uid | Parent | State => MUTED,
+                            _ => INK,
+                        };
+                        view.texts.push(Text {
+                            x,
+                            y: hit.y,
+                            width: column.width,
+                            text: column.align(column.field.value(process)),
+                            color,
+                            emphasis: if selected {
+                                Emphasis::Selected
+                            } else {
+                                Emphasis::None
+                            },
+                            focused: self.focus == hit.action,
+                        });
+                        x += column.width;
+                    }
                 }
             }
         }
@@ -1094,77 +1217,113 @@ impl Monitor {
         self.hits[0] = std::mem::take(&mut view.hits);
         view
     }
-    fn process_view(&self, body: &mut View, x: u16, width: u16, expanded: bool) {
-        let all = &self.stats.sample.processes;
-        let filter_width = (width / 4).clamp(14, 26).min(width);
-        let summary_width = width - filter_width;
-        let mut summary = if summary_width >= 16 {
-            format!("Processes {}", all.len())
-        } else {
-            format!("{} procs", all.len())
-        };
-        if width >= 64 && !all.is_empty() {
-            let running = all.iter().filter(|p| p.state == 'R').count();
-            let sleeping = all.iter().filter(|p| matches!(p.state, 'S' | 'D')).count();
-            let threads: u32 = all.iter().map(|p| p.threads).sum();
-            let counts = format!("  Run {running}  Sleep {sleeping}  Threads {threads}");
-            if summary.len() + counts.len() < usize::from(summary_width) {
-                summary.push_str(&counts);
-            }
+    fn process_footer(&self, view: &mut View, right: u16, room: u16) -> u16 {
+        if room < 4 {
+            return right;
         }
-        if summary_width >= 10 {
-            body.text(x, 0, summary_width, summary, INK);
-        }
+        let width = room.min(21);
+        let x = right - width;
+        let clear = !self.query.text.is_empty() && width >= MIN_FILTER_WIDTH;
+        let field = if clear { width - 3 } else { width };
         let filter = if self.searching {
-            self.query
-                .label("", usize::from(filter_width.saturating_sub(2)))
-                .0
-        } else if self.query.text.is_empty() {
+            self.query.label("", usize::from(field - 1)).0
+        } else if !self.query.text.is_empty() {
+            format!("⌕ {}", self.query.text)
+        } else if field >= 9 {
             "⌕ Filter".into()
         } else {
-            format!("⌕ {}", self.query.text)
+            "⌕".into()
         };
-        body.button(
-            x + summary_width,
-            0,
-            filter_width,
-            &filter,
-            Action::Search,
-            self.searching,
-        );
-        if width < 26 {
-            body.text(x, 1, width, "Widen for process list", MUTED);
-            return;
+        view.button(x, 0, field, &filter, Action::Search, self.searching);
+        if clear {
+            view.button(x + field, 0, 3, "×", Action::ClearSearch, false);
         }
-        let columns = process_columns(width, self.sort);
-        let mut column = x + 1;
-        for (id, &(label, cells)) in columns.iter().enumerate() {
-            if id < 2 {
-                let label = if id == 1 && cells < 7 { "NAME" } else { label };
-                body.text(column, 1, cells, label, MUTED);
+        x
+    }
+    fn process_brief(&self, view: &mut View, x: u16, width: u16, height: u16) {
+        let all = &self.stats.sample.processes;
+        let (mut running, mut sleeping, mut blocked, mut threads) = (0, 0, 0, 0);
+        for p in all {
+            running += u32::from(p.state == 'R');
+            sleeping += u32::from(p.state == 'S');
+            blocked += u32::from(p.state == 'D');
+            threads += p.threads;
+        }
+        let total = if self.query.text.trim().is_empty() {
+            ("Processes", "Proc", all.len().to_string())
+        } else {
+            let matches = self.process_order.len();
+            let ratio = format!("{matches}/{}", all.len());
+            let short = "Hits";
+            let count = if short.len() + ratio.len() < usize::from(width) {
+                ratio
             } else {
-                let sort = id as u8 - 2;
-                let label = match (self.sort == sort, self.descending) {
-                    (false, _) => label.to_owned(),
-                    (true, true) => format!("{label}▾"),
-                    (true, false) => format!("{label}▴"),
-                };
-                let len = (text_width(&label) as u16).min(cells);
-                let selected = self.sort == sort;
-                body.button(
-                    column + cells - len - 1,
-                    1,
-                    len + 2,
-                    &label,
-                    Action::Sort(sort),
-                    selected,
-                );
-            }
-            column += cells + 1;
+                matches.to_string()
+            };
+            ("Matches", short, count)
+        };
+        let readings = [
+            total,
+            ("Running", "Run", running.to_string()),
+            ("Sleeping", "Slp", sleeping.to_string()),
+            ("Threads", "Thr", threads.to_string()),
+            ("Blocked", "Blk", blocked.to_string()),
+        ];
+        for (y, (label, short, value)) in readings.into_iter().take(usize::from(height)).enumerate()
+        {
+            let key = if label.len() + value.len() < usize::from(width) {
+                label
+            } else {
+                short
+            };
+            view.reading(
+                x,
+                y as i32,
+                width,
+                key,
+                &value,
+                if y == 0 { GREEN } else { INK },
+            );
+        }
+    }
+    fn process_view(
+        &self,
+        body: &mut View,
+        x: u16,
+        width: u16,
+        columns: &[ProcessColumn],
+        expanded: bool,
+    ) {
+        let mut left = x;
+        for column in columns {
+            let action = Action::Sort(column.field);
+            let sorted = self.sort == column.field;
+            let label = if sorted {
+                let arrow = if self.descending { '↓' } else { '↑' };
+                format!("{arrow} {}", column.label)
+            } else {
+                column.label.to_owned()
+            };
+            body.texts.push(Text {
+                x: left,
+                y: 0,
+                width: column.width,
+                text: column.align(label),
+                color: if sorted { GREEN } else { MUTED },
+                emphasis: Emphasis::None,
+                focused: self.selecting_control && self.focus == action,
+            });
+            body.hits.push(Hit {
+                x: left,
+                y: 0,
+                width: column.width,
+                action,
+            });
+            left += column.width;
         }
         let processes = self.processes();
         if processes.len() == 0 {
-            let empty = if all.is_empty() {
+            let empty = if self.stats.sample.processes.is_empty() {
                 "Waiting for process sample"
             } else {
                 "No matching processes"
@@ -1206,11 +1365,9 @@ impl Monitor {
                 ("Command", p.command.clone()),
             ];
             y = body.details(x, y, inner, &rows);
-            if columns.len() < 5 {
-                let io = |rate: Option<f64>| dash(rate, |rate| format!("{:.2}", rate / MIB));
-                let text = format!("I/O read/write: {} / {} MiB/s", io(p.read), io(p.write));
-                y = body.lines(x, y, inner, &text, MUTED);
-            }
+            let io = |rate: Option<f64>| dash(rate, |rate| format!("{:.2}", rate / MIB));
+            let text = format!("I/O read/write: {} / {} MiB/s", io(p.read), io(p.write));
+            y = body.lines(x, y, inner, &text, MUTED);
             y += 1;
         }
     }
@@ -1225,48 +1382,82 @@ fn body_span(width: u16) -> (u16, u16) {
     (x, width - x - 2)
 }
 
-/// Visible columns as (label, cells) in the order PID, COMMAND, CPU%, RSS, I/O; the last two are optional.
-fn process_columns(width: u16, sort: u8) -> Vec<(&'static str, u16)> {
-    let inner = width.saturating_sub(2);
-    let show_rss = inner >= 32;
-    let show_io = inner >= 46 && (width >= 64 || sort == 2);
-    let name_width = inner
-        .saturating_sub(7 + 6 + 2 + if show_rss { 9 } else { 0 } + if show_io { 11 } else { 0 });
-    let mut columns = vec![("PID", 7), ("COMMAND", name_width), ("CPU%", 6)];
-    if show_rss {
-        columns.push(("RSS MiB", 8));
-    }
-    if show_io {
-        columns.push(("I/O MiB/s", 10));
-    }
-    columns
+struct ProcessColumn {
+    field: ProcessField,
+    label: &'static str,
+    /// Includes the trailing gutter, so adjoining fields share a continuous row background.
+    width: u16,
 }
 
-/// A process list row, each field padded to its column.
-fn process_row(p: &Process, columns: &[(&str, u16)]) -> String {
-    let mut row = String::new();
-    for (index, &(_, cells)) in columns.iter().enumerate() {
-        let field = match index {
-            0 => p.pid.to_string(),
-            1 => p.name.clone(),
-            2 => dash(p.cpu, |cpu| format!("{cpu:.1}")),
-            3 => format!("{:.1}", p.rss as f64 / MIB),
-            _ => dash(p.read.zip(p.write), |(read, write)| {
-                format!("{:.2}", (read + write) / MIB)
-            }),
-        };
-        let value = fit_label(&field, cells);
-        row.push(' ');
-        let padding = usize::from(cells).saturating_sub(text_width(&value));
-        if index >= 2 {
-            row.extend(std::iter::repeat_n(' ', padding));
+impl ProcessColumn {
+    fn align(&self, value: String) -> String {
+        let cells = self.width - 1;
+        if text_width(&value) > usize::from(cells) {
+            return format!("{}…", fit_label(&value, cells - 1));
         }
-        row.push_str(&value);
-        if index < 2 {
-            row.extend(std::iter::repeat_n(' ', padding));
+        if matches!(self.field, ProcessField::Pid | ProcessField::Command) {
+            value
+        } else {
+            format!("{value:>width$}", width = usize::from(cells))
         }
     }
-    row
+}
+
+fn process_layout(width: u16, sort: ProcessField) -> (u16, Vec<ProcessColumn>) {
+    use ProcessField::*;
+    if width < 26 {
+        return (width, Vec::new());
+    }
+    // Share the narrowest layouts between an eight-cell brief and a shorter CMD.
+    let brief = (width / 4).clamp(12, 18).min((width - 21).max(8));
+    let mut room = width - brief - 3;
+    const PRIMARY: u16 = 77; // The eight primary columns with full headings.
+    let compact = room < PRIMARY;
+    // Give a 15-character process name room before adding PPID, then both I/O rates.
+    let parent = room >= PRIMARY + 4 + 8;
+    let split_io = room >= PRIMARY + 4 + 8 + 14 + 15;
+    let mut columns: Vec<ProcessColumn> = Vec::new();
+    // Reserve the command and current sort key before adding columns by priority.
+    for field in [
+        Command, sort, Cpu, Rss, Io, Pid, Threads, State, Uid, Parent, Read, Write,
+    ] {
+        if columns.iter().any(|c| c.field == field) {
+            continue;
+        }
+        let (label, width) = match field {
+            Pid => ("PID", 8),
+            Command if compact => ("CMD", (room - 9).min(9)),
+            Command => ("COMMAND", 12),
+            Parent if !parent && sort != Parent => continue,
+            Parent => ("PPID", 8),
+            State if compact => ("ST", 6),
+            State => ("STATE", 9),
+            Cpu if compact => ("CPU%", 8),
+            Cpu => ("CPU %", 9),
+            Rss if compact => ("RSS", 8),
+            Rss => ("RSS MiB", 11),
+            Io if compact => ("I/O", 7),
+            Io => ("I/O MiB/s", 13),
+            Read | Write if !split_io && field != sort => continue,
+            Read if compact => ("READ", 8),
+            Read => ("READ MiB/s", 14),
+            Write if compact => ("WRITE", 9),
+            Write => ("WRITE MiB/s", 15),
+            Threads => ("THR", 7),
+            Uid => ("UID", 8),
+        };
+        if width <= room {
+            columns.push(ProcessColumn {
+                field,
+                label,
+                width,
+            });
+            room -= width;
+        }
+    }
+    columns[0].width += room;
+    columns.sort_unstable_by_key(|column| column.field);
+    (brief, columns)
 }
 
 #[cfg(test)]
@@ -1331,27 +1522,39 @@ mod tests {
         assert_eq!(monitor.query.text, "中rust");
         monitor.key(keysym::TAB, "", false);
         assert!(!monitor.searching);
-        assert_eq!(monitor.focus, Action::Sort(0));
+        assert_eq!(monitor.focus, Action::Sort(ProcessField::Pid));
         monitor.key(keysym::RETURN, "", false);
         assert!(!monitor.descending);
         monitor.view(60, 12, None);
         assert!(
             !monitor.hits[0]
                 .iter()
-                .any(|hit| hit.action == Action::Sort(2))
+                .any(|hit| hit.action == Action::Sort(ProcessField::Io))
         );
         monitor.footer(80, 80, false, None);
-        assert!(
-            monitor.hits[1]
-                .iter()
-                .all(|hit| hit.action == Action::Close)
-        );
+        assert!(monitor.hits[1].iter().all(|hit| matches!(
+            hit.action,
+            Action::Close | Action::Search | Action::ClearSearch
+        )));
         monitor.action(Action::Search);
         monitor.key(keysym::ESCAPE, "", false);
         assert!(!monitor.searching && monitor.open);
         monitor.key(keysym::ESCAPE, "", false);
         monitor.key(u32::from('/'), "/", false);
         assert!(!monitor.open && monitor.query.text == "中rust");
+    }
+
+    #[test]
+    fn compact_footer_keeps_full_percentages_and_matching_click_targets() {
+        let mut monitor = Monitor::new().unwrap();
+        monitor.stats.summary[3] = "\u{f0ec} 100%".into();
+        let view = monitor.footer(46, 32, false, None);
+        assert!(view.texts.iter().any(|t| t.text == " \u{f0ec} 100%"));
+        assert_eq!(monitor.hit(true, 35, 0), Some(Action::Tab(Page::Swap)));
+        assert_eq!(monitor.hit(true, 41, 0), Some(Action::Tab(Page::Swap)));
+        assert_eq!(monitor.hit(true, 42, 0), Some(Action::Tab(Page::Cpu)));
+        monitor.footer(39, 25, false, None);
+        assert_eq!(monitor.hit(true, 34, 0), Some(Action::Tab(Page::Disk)));
     }
 
     #[test]
@@ -1563,6 +1766,185 @@ mod tests {
         }
     }
 
+    #[test]
+    fn process_footer_replaces_ranges_and_keeps_filter_out_of_the_list() {
+        let mut monitor = Monitor::new().unwrap();
+        monitor.stats.sample.processes = (1..=8).map(|n| process(n, "worker")).collect();
+        for (p, state) in monitor
+            .stats
+            .sample
+            .processes
+            .iter_mut()
+            .zip("RSSDDDDD".chars())
+        {
+            p.state = state;
+            p.threads = 2;
+        }
+        monitor.action(Action::Tab(Page::Processes));
+        let body = monitor.view(120, 6, None);
+        let pid = body
+            .texts
+            .iter()
+            .find(|t| t.text == "PID" && t.y == 0)
+            .unwrap();
+        assert_eq!(monitor.hit(false, pid.x, 5), Some(Action::Process(5)));
+        for (y, (label, count)) in [
+            ("Processes", "8"),
+            ("Running", "1"),
+            ("Sleeping", "2"),
+            ("Threads", "16"),
+            ("Blocked", "5"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut row = body
+                .texts
+                .iter()
+                .filter(|t| t.y == y as i32 && t.x >= body.body_x && t.x < pid.x);
+            assert_eq!(row.next().unwrap().text, label);
+            assert_eq!(row.next().unwrap().text, count);
+        }
+        let footer = monitor.footer(120, 119, false, None);
+        assert_eq!(footer.texts.len(), 2);
+        let filter = footer
+            .texts
+            .iter()
+            .find(|t| t.text.contains("Filter"))
+            .unwrap();
+        assert_eq!(monitor.hit(true, filter.x, 0), Some(Action::Search));
+        monitor.action(Action::Search);
+        monitor.insert_query(" 8 ");
+        let filtered = monitor.view(120, 6, None);
+        assert!(filtered.texts.iter().any(|t| t.text == "Matches"));
+        assert!(filtered.texts.iter().any(|t| t.text == "1/8"));
+        assert_eq!(monitor.hit(false, pid.x, 1), Some(Action::Process(8)));
+        monitor.insert_query("中文长文件名 worker");
+        let narrow = monitor.footer(40, 25, true, None);
+        assert!(narrow.texts.iter().any(|t| t.text.contains('▏')));
+        assert!(narrow.texts.iter().any(|t| t.text == "Local"));
+        assert!(
+            narrow
+                .texts
+                .iter()
+                .all(|t| t.x >= 15 && t.x + t.width <= 40)
+        );
+        let clear = narrow.texts.iter().find(|t| t.text.contains('×')).unwrap();
+        monitor.action(monitor.hit(true, clear.x, 0).unwrap());
+        assert!(monitor.searching && monitor.query.text.is_empty());
+        assert_eq!(pids(&mut monitor).len(), 8);
+    }
+
+    #[test]
+    fn narrow_filter_count_never_splits_the_hits_label() {
+        let mut monitor = Monitor::new().unwrap();
+        monitor.stats.sample.processes = (1..=100).map(|n| process(n, "worker")).collect();
+        monitor.action(Action::Tab(Page::Processes));
+        monitor.insert_query("99");
+        let view = monitor.view(36, 6, None);
+        let hits = view.texts.iter().find(|t| t.text == "Hits").unwrap();
+        assert!(hits.width >= 4);
+        assert!(view.texts.iter().any(|t| t.y == 0 && t.text == "1"));
+    }
+
+    #[test]
+    fn process_headings_sort_both_ways_and_keep_unknown_samples_last() {
+        let mut monitor = Monitor::new().unwrap();
+        let mut a = process(1, "zed");
+        let mut b = process(2, "alpha");
+        (a.uid, b.uid) = (1000, 9);
+        (a.parent, b.parent) = (10, 20);
+        (a.state, b.state) = ('R', 'D');
+        (a.threads, b.threads) = (11, 8);
+        (a.cpu, b.cpu) = (None, Some(0.));
+        (a.read, b.read) = (Some(MIB), Some(2. * MIB));
+        (a.write, b.write) = (Some(3. * MIB), Some(0.));
+        monitor.stats.sample.processes = vec![a, b];
+        monitor.action(Action::Tab(Page::Processes));
+        for (label, first, arrow) in [
+            ("CPU %", 2, '↑'),
+            ("COMMAND", 2, '↑'),
+            ("PID", 1, '↑'),
+            ("STATE", 2, '↑'),
+            ("RSS MiB", 2, '↓'),
+            ("I/O MiB/s", 1, '↓'),
+            ("THR", 1, '↓'),
+            ("UID", 2, '↑'),
+            ("PPID", 1, '↑'),
+            ("READ MiB/s", 2, '↓'),
+            ("WRITE MiB/s", 1, '↓'),
+        ] {
+            let view = monitor.view(160, 6, None);
+            let heading = view
+                .texts
+                .iter()
+                .find(|t| t.y == 0 && t.text.ends_with(label))
+                .unwrap();
+            let x = heading.x;
+            let action = monitor.hit(false, x, 0).unwrap();
+            assert_eq!(monitor.hit(false, x + heading.width - 1, 0), Some(action));
+            monitor.action(action);
+            let sorted = monitor.view(160, 6, None);
+            let marker = sorted.texts.iter().find(|t| t.y == 0 && t.x == x).unwrap();
+            assert_eq!(marker.text.trim(), format!("{arrow} {label}"));
+            assert_eq!(marker.color, GREEN);
+            assert_eq!(marker.background(true), None);
+            assert_eq!(
+                monitor.hit(false, x, 1),
+                Some(Action::Process(first)),
+                "{label}"
+            );
+            monitor.key(keysym::RETURN, "", false);
+            monitor.view(160, 6, None);
+            let reversed = if label == "CPU %" { 2 } else { 3 - first };
+            assert_eq!(
+                monitor.hit(false, x, 1),
+                Some(Action::Process(reversed)),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn process_brief_and_active_column_stay_pinned_on_scroll_and_resize() {
+        let mut monitor = Monitor::new().unwrap();
+        monitor.stats.sample.processes = (1..=10).map(|n| process(n, "很长的进程名称")).collect();
+        monitor.action(Action::Tab(Page::Processes));
+        monitor.action(Action::Sort(ProcessField::Uid));
+        monitor.scroll = 3;
+        let view = monitor.view(40, 6, None);
+        let key = view
+            .texts
+            .iter()
+            .find(|t| t.text.trim() == "↑ UID")
+            .unwrap();
+        assert_eq!(
+            monitor.hit(false, key.x, 0),
+            Some(Action::Sort(ProcessField::Uid))
+        );
+        assert_eq!(monitor.hit(false, key.x, 1), Some(Action::Process(4)));
+        assert!(view.texts.iter().any(|t| t.y == 1 && t.text == "Running"));
+        assert!(view.texts.iter().any(|t| t.y == 1 && t.text.ends_with('…')));
+        let hovered = monitor.view(40, 6, Some((key.x, 1)));
+        let row = |view: &View| {
+            view.texts
+                .iter()
+                .filter(|t| t.y == 1 && t.background(false).is_some())
+                .map(|t| (t.color, t.background(false)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(row(&hovered), [(INK, Some(crate::panel::HOVER)); 2]);
+        monitor.action(Action::Process(4));
+        let selected = monitor.view(40, 6, None);
+        assert_eq!(
+            row(&selected),
+            [
+                (GREEN, Some(crate::panel::SELECTED)),
+                (MUTED, Some(crate::panel::SELECTED))
+            ]
+        );
+    }
+
     fn pids(monitor: &mut Monitor) -> Vec<u32> {
         monitor.view(80, 20, None);
         monitor.hits[0]
@@ -1588,7 +1970,7 @@ mod tests {
             assert!(pids(&mut monitor).contains(&pid), "{query}");
         }
         monitor.key(u32::from('u'), "", true);
-        monitor.action(Action::Sort(1));
+        monitor.action(Action::Sort(ProcessField::Rss));
         assert_eq!(pids(&mut monitor), [3, 2, 1]);
         monitor.action(Action::Process(2));
         // A new sample reorders the rows and replaces process 2 by a new process with the same pid.

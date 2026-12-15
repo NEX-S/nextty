@@ -26,10 +26,18 @@
 | [ZCode](https://zcode.z.ai/cn/docs/goal) · [动态工作流](https://zcode.z.ai/cn/docs/workflow) | 目标进度可见，编排脚本可在执行前查看阶段、角色及并发数并批准 | 区分上一轮结束与交付完成。只有大量固定步骤且可复演时才考虑脚本，普通任务没有第二个模式 |
 | [Kimi Code](https://github.com/MoonshotAI/kimi-code/blob/b9e1259e70bfaec992027899292df42e273f8690/packages/agent-core-v2/src/agent/loop/toolSelectPolicy.ts) · [目录变化](https://github.com/MoonshotAI/kimi-code/blob/b9e1259e70bfaec992027899292df42e273f8690/.changeset/tool-select-compaction-catalog.md) | 发请求前选择可见工具、整理历史；压缩后按工具目录净变化披露 | 固定 profile 下优先稳定前缀；不要重放已经撤回的能力。该 TypeScript 版本不是早期 Python CLI |
 | [Hermes Agent](https://github.com/NousResearch/hermes-agent/blob/9ec9c1c49ebb172cbb1e837f26de5dc3c83e09e9/website/docs/developer-guide/session-storage.md) · [检索实现](https://github.com/NousResearch/hermes-agent/blob/9ec9c1c49ebb172cbb1e837f26de5dc3c83e09e9/tools/session_search_tool.py) | 网关独占与运行代次保护写权，检索可返回截断标记和定位点 | nextty 只需每会话独占写入；可检索文本不是事实账本，不能据记忆认定命令成功 |
-| [Pi](https://github.com/earendil-works/pi/blob/1901df0ad8221e85eb9694b3383c0d478267d28f/packages/agent/src/agent-loop.ts#L184) | 慢速准备之后再检查 steering，跟进与打断分开 | 压缩、等槽位、重试后到真正派发前仍要检查停止与新输入，不让一次过时写入漏过去 |
+| [Pi](https://github.com/earendil-works/pi/blob/1901df0ad8221e85eb9694b3383c0d478267d28f/packages/agent/src/agent-loop.ts#L210-L215) | 慢速准备前未取到追加时才再查 steering，跟进与打断分开 | 压缩、等槽位、重试后到真正派发前仍要检查停止与新输入，不让一次过时写入漏过去 |
 | [MiniMax Code](https://github.com/MiniMax-AI/minimax-code/blob/eccd4e06eef3dac11878fecdc33c034ef215b9f3/docs/architecture.md) | 运行时管理队列、上下文与长期工作，工具层提供批量调用，Bunny 预览版另存工作状态 | 取局部筛选、减少往返和按需检索；不用再加一套状态数据库、JS 运行时或多项目指挥台。见[论文复算](efficiency.zh-CN.md) |
 
 产品文档说明外部行为，固定源码只说明那个版本的路径。上述比较未运行厂商客户端、没有同题竞技，不据此给产品排优劣。原件、版本和校验方法见[参考目录](../../../references/agents/README.md)。
+
+## 同一句追加，应影响哪一步？
+
+用户在构建期间补充“空白字符也算空行”。如果这是另一个独立任务，[ZCode 目标队列](https://zcode.z.ai/cn/docs/goal)等当前任务结束再触发就合理；[Grok 提示队列](https://docs.grok.com/build/features/background-tasks.md#prompt-queue)还允许编辑、重排、删除或发送。若它改变的是**当前**交付，等旧答案发完才处理就晚了。
+
+[Pi 的两次取信](https://github.com/earendil-works/pi/blob/1901df0ad8221e85eb9694b3383c0d478267d28f/packages/agent/src/agent-loop.ts#L184-L215)解决准备期间的时间差：第一次取到就不再取，避免本应逐条送达的两条消息挤进同一轮。[DeepSeek 的认领和归还](https://github.com/deepseek-ai/deepseek-harness/blob/841f76d3c51966375ebed9b25512ebce4ac02079/packages/core/agent-loop/src/agent.ts#L286-L410)解决另一件事：取走的消息没有走到提交点，队列未被清空时还有机会退回。它们分别回答“哪一轮看见”和“谁还负责这条输入”。
+
+nextty 选择让面板忙时提交直接改变当前任务。用一条时间线验收：用户已提交 → `Input` 入账 → 旧工具的结果或未执行原因进入模型上下文 → 新要求出现在下一次决策中 → 新用例通过。前四步都不能替代最后一步；日志中的提交顺序可以与模型收到的消息顺序不同。需要独立任务时另开会话。
 
 ## 从产品功能回到三件可观察的事
 

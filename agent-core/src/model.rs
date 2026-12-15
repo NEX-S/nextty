@@ -273,7 +273,7 @@ impl Reply {
 async fn response_json(
     mut response: reqwest::Response,
     messages: bool,
-    delta: &mut impl FnMut(&str),
+    delta: &mut impl AsyncFnMut(&str),
 ) -> Result<Value> {
     let event_stream = response
         .headers()
@@ -323,14 +323,14 @@ async fn response_json(
                     });
                 }
                 if messages {
-                    if let Some(completed) = message.event(event, delta)? {
+                    if let Some(completed) = message.event(event, delta).await? {
                         return Ok(completed);
                     }
                     continue;
                 }
                 match event["type"].as_str() {
                     Some("response.output_text.delta" | "response.refusal.delta") => {
-                        delta(event["delta"].as_str().context("missing text delta")?)
+                        delta(event["delta"].as_str().context("missing text delta")?).await
                     }
                     Some("response.completed" | "response.failed" | "response.incomplete") => {
                         return Ok(event["response"].take());
@@ -477,6 +477,9 @@ impl Model {
     pub fn messages(&self) -> bool {
         self.url.path().ends_with("/messages")
     }
+    pub fn endpoint_id(&self) -> String {
+        crate::files::version(self.url.as_str().as_bytes())
+    }
     pub fn body(
         &self,
         instructions: &str,
@@ -531,7 +534,7 @@ impl Model {
         task: &str,
         initial: Vec<u8>,
         build: impl Fn(u64) -> Result<Vec<u8>>,
-        mut publish: impl FnMut(Progress<'_>) + Send,
+        mut publish: impl AsyncFnMut(Progress<'_>),
     ) -> Result<Reply> {
         let mut output = OUTPUT;
         let mut request = self.post(initial)?;
@@ -539,7 +542,9 @@ impl Model {
         loop {
             let attempt = request.try_clone().expect("in-memory request body");
             let result = self
-                .attempt(task, attempt, output, |text| publish(Progress::Text(text)))
+                .attempt(task, attempt, output, async |text| {
+                    publish(Progress::Text(text)).await
+                })
                 .await;
             let Err(error) = result else { return result };
             if retries >= self.max_retries {
@@ -551,7 +556,8 @@ impl Model {
                 publish(Progress::Retry(format!(
                     "Response truncated; retry {retries}/{} with {output} output tokens",
                     self.max_retries
-                )));
+                )))
+                .await;
                 request = self.post(build(output)?)?;
                 continue;
             }
@@ -572,7 +578,8 @@ impl Model {
                 "Model retry {retries}/{} in {}s",
                 self.max_retries,
                 delay.as_secs()
-            )));
+            )))
+            .await;
             tokio::time::sleep(delay).await;
         }
     }
@@ -582,7 +589,7 @@ impl Model {
         task: &str,
         request: reqwest::Request,
         output: u64,
-        mut publish: impl FnMut(&str),
+        mut publish: impl AsyncFnMut(&str),
     ) -> Result<Reply> {
         let bytes = request
             .body()

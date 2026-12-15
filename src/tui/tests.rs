@@ -262,12 +262,19 @@ fn file_click_resizes_the_existing_pane_and_drag_only_edits_the_agent_draft() {
     );
     let (area, _, row) = frontend.locate(layout.files.cols + 1, layout.preview.rows + 1);
     assert!(area == Area::Terminal && row == 1);
-    frontend.panel_bytes("中".as_bytes()).unwrap();
-    frontend.input(Input::Alt(b'q')).unwrap();
-    assert!(frontend.running && frontend.ui.modal());
-    frontend.panel_bytes(b"\x1b").unwrap();
+    frontend.panel_bytes("中\r\u{7f}".as_bytes()).unwrap();
+    frontend.input(Input::PasteStart).unwrap();
+    frontend
+        .input(Input::PasteData(b"not a command\n".to_vec()))
+        .unwrap();
+    frontend.input(Input::PasteEnd).unwrap();
     frontend.panel_bytes(b"\x13").unwrap();
-    assert_eq!(std::fs::read_to_string(&doc).unwrap(), "中first document");
+    assert_eq!(std::fs::read_to_string(&doc).unwrap(), "first document");
+    assert_eq!(
+        frontend.ui.files.as_ref().unwrap().preview.lines,
+        ["first document"]
+    );
+    assert!(frontend.ui.file_preview_open());
     let session = frontend.ui.agent.active_mut();
     session.composer.insert("before after").unwrap();
     session.composer.cursor = 7;
@@ -301,6 +308,8 @@ fn file_click_resizes_the_existing_pane_and_drag_only_edits_the_agent_draft() {
         Some(&doc)
     );
     assert!(actions(&mut frontend.client, &mut peer).is_empty());
+    frontend.input(Input::Alt(b'q')).unwrap();
+    assert!(!frontend.running && !frontend.ui.modal());
 }
 
 #[test]
@@ -516,7 +525,7 @@ fn modal_overlays_restore_terminal_and_agent_rows_without_clearing_the_screen() 
     frontend.input(escape()).unwrap();
     assert_eq!(paint(&mut frontend), baseline);
     let tab = frontend.client.snapshot().unwrap().tabs[0].clone();
-    assert!(!frontend.ui.request_close_tab(&tab, true));
+    assert!(!frontend.ui.request_close_tab(&tab));
     paint(&mut frontend);
     frontend.input(Input::Bytes(b"\t"[..].into())).unwrap();
     paint(&mut frontend);

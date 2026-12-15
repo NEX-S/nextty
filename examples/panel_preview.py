@@ -206,7 +206,7 @@ class Preview:
             self.put(1, 3, "Resize the terminal to at least 52 × 22.", "muted")
         else:
             self.put(2, 0, "nextty", bold=True)
-            self.tabs(11, 0, ("1  System monitor", "2  Agent"), self.panel, "panel")
+            self.tabs(11, 0, ("System monitor", "Agent"), self.panel, "panel")
             self.put(self.w - 10, 0, "Offline", "muted")
             self.rule(0, 1, self.w)
             if self.panel == 0:
@@ -284,9 +284,8 @@ class Preview:
             self.put(8, 5 + i, code, "ink", width - 10)
         middle = max(12, self.h // 2)
         self.rule(0, middle, width)
-        self.put(3, middle + 1, "Terminal 02", "muted")
-        self.put(3, middle + 3, "$ cargo test --test retry")
-        self.put(3, middle + 4, "running 1 test", "muted")
+        self.put(3, middle + 1, "$ cargo test --test retry")
+        self.put(3, middle + 2, "running 1 test", "muted")
 
     def agent(self):
         split = self.w // 2 - 1 if self.w >= 98 else 0

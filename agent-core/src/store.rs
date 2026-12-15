@@ -29,11 +29,6 @@ pub struct Recorded<T> {
     pub json: String,
 }
 
-pub enum History {
-    Resume,
-    Replay,
-}
-
 type Job = Box<dyn FnOnce(&mut Connection, &mut i64) + Send>;
 
 fn insert(db: &Connection, task: &str, kind: &str, key: Option<&str>, json: &str) -> Result<()> {
@@ -177,27 +172,16 @@ impl Store {
     }
     pub async fn events<T: Default + Send + 'static>(
         &self,
-        history: History,
         mut apply: impl FnMut(&mut T, Event<'_>) -> Result<()> + Send + 'static,
     ) -> Result<T> {
         self.with(move |db, _| {
-            let mut query = db.prepare(match history {
-                History::Resume => {
-                    "SELECT kind,op_key,body FROM events
-                 WHERE (task='root' AND kind='Session')
-                    OR (task='root' AND kind='Result' AND op_key IN (
-                        SELECT op_key FROM events WHERE task='root' AND kind='Intent'
-                         AND json_extract(body,'$.name')='read'))
-                    OR (task='session' AND kind='ModelSettings') ORDER BY seq"
-                }
-                History::Replay => {
-                    // Sort only sequence numbers, not entire tool results and model replies.
-                    "SELECT kind,op_key,body FROM events WHERE seq IN (
-                        SELECT seq FROM events WHERE task='root'
-                         AND kind IN ('Input','Acceptance','Response','Intent','Result','Window','End')
-                    ) ORDER BY seq"
-                }
-            })?;
+            // An ordered table scan avoids sorting the full text of tool results.
+            let mut query = db.prepare(
+                "SELECT kind,op_key,body FROM events NOT INDEXED
+                 WHERE (task='root' AND kind IN
+                       ('Session','Input','Acceptance','Response','Intent','Result','Window','End'))
+                    OR (task='session' AND kind='ModelSettings') ORDER BY seq",
+            )?;
             let mut rows = query.query([])?;
             let mut state = T::default();
             while let Some(r) = rows.next()? {

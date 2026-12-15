@@ -44,6 +44,46 @@ pub(crate) fn printable_ascii_prefix(bytes: &[u8]) -> usize {
             .unwrap_or(bytes.len() - prefix)
 }
 
+/// Files and recorded diffs display tabs as four spaces and other controls as replacements.
+fn line_cell_width(c: char) -> usize {
+    match c {
+        '\t' => 4,
+        c if c.is_control() => 1,
+        c => usize::from(scalar_width(c)),
+    }
+}
+
+pub(crate) fn line_width(line: &str) -> usize {
+    let prefix = printable_ascii_prefix(line.as_bytes());
+    prefix + line[prefix..].chars().map(line_cell_width).sum::<usize>()
+}
+
+pub(crate) fn line_view(line: &str, left: usize, columns: usize) -> Cow<'_, str> {
+    let right = left + columns;
+    let limit = right.min(line.len());
+    let mut start = printable_ascii_prefix(&line.as_bytes()[..limit]);
+    let visible = &line[left.min(start)..start];
+    if start == limit {
+        return Cow::Borrowed(visible);
+    }
+    let mut out = visible.to_owned();
+    for c in line[start..].chars() {
+        if start >= right {
+            break;
+        }
+        let end = start + line_cell_width(c);
+        if start >= left || end > left {
+            if c == '\t' || start < left || end > right {
+                out.extend(std::iter::repeat_n(' ', end.min(right) - start.max(left)));
+            } else {
+                out.push(if c.is_control() { '�' } else { c });
+            }
+        }
+        start = end;
+    }
+    Cow::Owned(out)
+}
+
 /// One clipping policy keeps the GUI and TUI header labels on the same columns.
 pub fn fit_label(text: &str, columns: u16) -> Cow<'_, str> {
     let mut used = 0;
@@ -106,6 +146,14 @@ pub fn fit_middle(text: &str, columns: u16) -> Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn horizontal_clipping_preserves_mixed_width_columns() {
+        let text = "abc中\tz\r";
+        assert_eq!(line_view(text, 1, 3), "bc ");
+        assert_eq!(line_view(text, 4, 7), "     z�");
+        assert_eq!(line_view(text, 11, 8), "");
+    }
 
     #[test]
     fn middle_clipping_preserves_path_identity_and_unicode_column_budget() {

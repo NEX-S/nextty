@@ -1,6 +1,10 @@
+use super::server::MAX_PENDING_FILES;
 use super::*;
+use crate::core::Core;
+use crate::screen::{FrameState, Update};
 use std::collections::HashSet;
 use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
 
 fn wait(client: &mut Client, mut condition: impl FnMut(&Client, &[Response]) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -243,6 +247,16 @@ fn clients_search_independently_and_read_only_viewers_cannot_select() {
     wait(&mut controller, |client, _| {
         client.screens()[&pane].display_offset() > 2500
     });
+    // The next controller inherits the original view, not another client's search.
+    let _other = start(&server, "other", CreateOptions::default());
+    controller
+        .send(Action::Attach {
+            name: "other".into(),
+        })
+        .unwrap();
+    controller.flush().unwrap();
+    wait_snapshot(&mut viewer, |snapshot| snapshot.controller);
+    assert_eq!(viewer.screens()[&pane].display_offset(), 0);
 }
 
 #[test]
@@ -492,18 +506,36 @@ fn actions_queued_behind_closing_the_last_pane_do_not_crash_the_server() {
 }
 
 #[test]
-fn closing_a_hup_ignoring_child_does_not_block_the_server() {
+fn hup_resistant_children_share_one_shutdown_grace_period() {
     let mut server = TestServer::start();
-    let mut client = start(
-        &server,
-        "closing",
-        program("/bin/sh", &["-c", "trap '' HUP; while :; do :; done"]),
-    );
-    let pane = client.snapshot().unwrap().focused;
-    client.send(Action::ClosePane(pane)).unwrap();
-    wait_detached(&mut client);
-    drop(client);
+    let mut clients = Vec::new();
+    let mut pids = Vec::new();
+    for i in 0..8 {
+        let mut client = start(
+            &server,
+            &format!("closing-{i}"),
+            program(
+                "/bin/sh",
+                &["-c", "trap '' HUP; printf READY; exec sleep 30"],
+            ),
+        );
+        wait(&mut client, |client, _| grid_contains(client, "READY"));
+        pids.push(client.snapshot().unwrap().panes[0].process.child_pid);
+        clients.push(client);
+    }
+    let started = Instant::now();
+    for client in &mut clients {
+        client.send(Action::Terminate).unwrap();
+        client.flush().unwrap();
+    }
+    for mut client in clients {
+        wait_detached(&mut client);
+    }
     server.wait_for_exit();
+    assert!(started.elapsed() < Duration::from_millis(500));
+    for pid in pids {
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    }
 }
 
 #[test]
@@ -1532,12 +1564,23 @@ fn forced_read_observes_input_without_echo_or_cell_damage() {
         python("import os,tty; tty.setraw(0); os.write(1,b'READY'); os.read(0,1); os.read(0,1)"),
     );
     wait(&mut client, |c, _| grid_contains(c, "READY"));
+    let sampled = |s: &Snapshot| s.panes[0].process.sampled_at_ms;
+    wait_snapshot(&mut client, |s| sampled(s).is_some());
+    let previous = sampled(client.snapshot().unwrap());
     let pane = client.focused().unwrap();
     let before = client.screens()[&pane].shell.input_generation;
     input(&mut client, pane, "x");
     client.refresh_screen().unwrap();
     wait(&mut client, |c, _| !c.screen_stale());
     assert_eq!(client.screens()[&pane].shell.input_generation, before + 1);
+
+    // Activity triggers a later process sample even when the child and its argv stay the same.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while sampled(client.snapshot().unwrap()) == previous {
+        assert!(Instant::now() < deadline, "stale process sample");
+        client.refresh_screen().unwrap();
+        wait(&mut client, |c, _| !c.screen_stale());
+    }
 }
 
 #[test]
@@ -1811,6 +1854,37 @@ fn switching_workspaces_preserves_pending_history_read_source() {
             && client
                 .snapshot()
                 .is_some_and(|snapshot| snapshot.name == "read-target")
+    });
+}
+
+#[test]
+fn cancelled_history_burst_leaves_the_next_read_runnable() {
+    let server = TestServer::start();
+    let script = "seq 50000; printf READY; exec sleep 30";
+    let mut client = start(&server, "burst", program("/bin/sh", &["-c", script]));
+    wait(&mut client, |client, _| grid_contains(client, "READY"));
+    let pane = client.snapshot().unwrap().focused;
+    let read = |request, query| Action::ReadHistory {
+        pane,
+        request,
+        block: None,
+        cursor: None,
+        query,
+    };
+    for request in 0..512 {
+        client.send(read(request, Some("missing".into()))).unwrap();
+        client.send(Action::Cancel { request }).unwrap();
+    }
+    client.send(read(512, None)).unwrap();
+    wait_response(&mut client, |event| match event {
+        Response::History {
+            request: 512,
+            result,
+        } => {
+            assert!(result.as_ref().unwrap().text.starts_with("1\n2\n"));
+            true
+        }
+        _ => false,
     });
 }
 

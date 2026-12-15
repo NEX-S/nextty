@@ -225,13 +225,19 @@ impl Grid {
         if let Some(cell) = row.cells.get_mut(end) {
             cell.flags.remove(Flags::WIDE_CHAR_SPACER);
         }
-        row.cells[start..end].clone_from_slice(&source.cells[..end - start]);
-        row.clear_extras(left, end);
-        for (column, extra) in source.extras() {
-            if *column < end - start {
-                *row.extra_mut(start + *column) = extra.clone();
-            }
-        }
+        row.cells[start..end].copy_from_slice(&source.cells[..end - start]);
+        // Both sets of combining marks and underline colors are already in column order.
+        let first = row.extras.partition_point(|(column, _)| *column < left);
+        let last = row.extras.partition_point(|(column, _)| *column < end);
+        let count = source
+            .extras()
+            .partition_point(|(column, _)| *column < end - start);
+        row.extras.splice(
+            first..last,
+            source.extras()[..count]
+                .iter()
+                .map(|(column, extra)| (start + column, extra.clone())),
+        );
         row.wrapped = false;
         row.used = row.used.max(end);
     }
@@ -450,10 +456,13 @@ mod tests {
 
     #[test]
     fn overlay_keeps_both_borders_aligned_over_wide_text() {
+        let base = "a\u{301}中\u{301}文测z\u{300}";
+        let label = "│o\u{302}k│";
+        let expected = "a\u{301} │o\u{302}k│ z\u{300}";
         let mut frame = Grid::new(rect(0, 0, 8, 1), INK, BACKGROUND);
-        frame.text(0, 0, 8, "a中\u{301}文测试", INK, BACKGROUND);
+        frame.text(0, 0, 8, base, INK, BACKGROUND);
         let mut overlay = Grid::new(rect(2, 0, 4, 1), INK, CHROME);
-        overlay.text(2, 0, 4, "│ok│", INK, CHROME);
+        overlay.text(2, 0, 4, label, INK, CHROME);
         frame.blit(&overlay);
         let rendered = |grid: &Grid| {
             grid.rows[0]
@@ -461,10 +470,10 @@ mod tests {
                 .map(|(_, c)| c)
                 .collect::<String>()
         };
-        assert_eq!(rendered(&frame), "a │ok│  ");
-        frame.text(0, 0, 8, "a中\u{301}文测试", INK, BACKGROUND);
-        frame.text(2, 0, 4, "│ok│", INK, CHROME);
-        assert_eq!(rendered(&frame), "a │ok│  ");
+        assert_eq!(rendered(&frame), expected);
+        frame.text(0, 0, 8, base, INK, BACKGROUND);
+        frame.text(2, 0, 4, label, INK, CHROME);
+        assert_eq!(rendered(&frame), expected);
     }
 
     #[test]

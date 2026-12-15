@@ -3,6 +3,7 @@ use anyhow::{Context, Result, bail, ensure};
 use notify::{EventKind, RecursiveMode, Watcher};
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     io::ErrorKind,
     os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
@@ -30,8 +31,8 @@ pub fn schema(name: &str) -> Value {
             vec!["path"],
         ),
         "edit" => (
-            "Replace an entire file with text against its observed base, or create it with base 'missing'.",
-            json!({"path": string,"base": string,"text":string}),
+            "Replace exactly one occurrence of old_text with text in a UTF-8 file. For existing files supply the observed base and a unique exact old_text, including whitespace. Only for a new file use base 'missing' and omit old_text.",
+            json!({"path": string,"base": string,"old_text":string,"text":string}),
             vec!["path", "base", "text"],
         ),
         "run" => (
@@ -79,13 +80,10 @@ pub async fn execute(name: &str, args: &Value, root: &Path, session_dir: &Path) 
             spawn_blocking(move || read(&path, offset, limit as usize)).await?
         }
         "edit" => {
-            let (path, base, text) = (
-                path()?,
-                field("base")?.to_owned(),
-                field("text")?.to_owned(),
-            );
+            let path = path()?;
+            let args = args.clone();
             spawn_blocking(move || {
-                Ok(json!({"path":path,"base":files::replace(&path,&base,&text)?}))
+                Ok(json!({"path":path,"base":edit(&path, &args, 8 * 1024 * 1024)?}))
             })
             .await?
         }
@@ -109,6 +107,38 @@ pub async fn execute(name: &str, args: &Value, root: &Path, session_dir: &Path) 
         }
         _ => bail!("unknown tool: {name}"),
     }
+}
+
+pub(crate) fn edit(path: &Path, args: &Value, limit: usize) -> Result<String> {
+    let base = args["base"].as_str().context("edit.base required")?;
+    let text = args["text"].as_str().context("edit.text required")?;
+    ensure!(text.len() <= limit, "edit exceeds {limit} bytes");
+    if base == "missing" {
+        ensure!(
+            args["old_text"].is_null(),
+            "old_text requires an existing file"
+        );
+        return files::replace(path, base, text);
+    }
+    let old = args["old_text"].as_str().context(
+        "Existing files require old_text. Read the current file and supply a unique exact match",
+    )?;
+    let (current, bytes, before) = files::observe(path, 0, limit)?;
+    ensure!(
+        current == base,
+        "file changed since read: {}",
+        path.display()
+    );
+    ensure!(
+        bytes <= limit as u64,
+        "file exceeds {limit} byte edit limit"
+    );
+    let parts = files::replacement(std::str::from_utf8(&before)?, old, text)?;
+    ensure!(
+        before.len() - old.len() + text.len() <= limit,
+        "edit exceeds {limit} bytes"
+    );
+    files::replace(path, base, &parts.concat())
 }
 
 fn read(path: &Path, offset: u64, limit: usize) -> Result<Value> {
@@ -220,6 +250,7 @@ pub(crate) async fn capture_command(mut command: Command, session_dir: &Path) ->
 
 async fn capture(mut pipe: impl AsyncRead + Unpin, dir: &Path) -> Result<Value> {
     let mut data = Vec::new();
+    let mut tail = VecDeque::<u8>::new();
     let mut buf = [0; 8192];
     let mut total = 0;
     loop {
@@ -228,12 +259,26 @@ async fn capture(mut pipe: impl AsyncRead + Unpin, dir: &Path) -> Result<Value> 
             break;
         }
         total += n;
-        data.extend_from_slice(&buf[..n.min(LOG - data.len())]);
+        let keep = n.min(LOG - data.len());
+        data.extend_from_slice(&buf[..keep]);
+        if keep < n {
+            // The bounded log keeps the beginning; the preview still needs the actual end.
+            if tail.is_empty() {
+                tail.extend(&data[LOG - VIEW / 2..]);
+            }
+            tail.extend(&buf[keep..n]);
+            tail.drain(..tail.len() - VIEW / 2);
+        }
     }
     let bytes = data.len();
     if total <= VIEW {
         return Ok(json!({"text":String::from_utf8_lossy(&data),"bytes":total}));
     }
+    let suffix = if tail.is_empty() {
+        &data[bytes - VIEW / 2..]
+    } else {
+        tail.make_contiguous()
+    };
     let (file, path) = NamedTempFile::new_in(dir)?.keep()?;
     let mut file = File::from_std(file);
     file.write_all(&data).await?;
@@ -258,8 +303,8 @@ async fn capture(mut pipe: impl AsyncRead + Unpin, dir: &Path) -> Result<Value> 
     }
     Ok(
         json!({"bytes":total,"log":path,"stored_bytes":bytes,"log_truncated":bytes<total,
-        "prefix":String::from_utf8_lossy(&data[..VIEW/2]),"suffix":String::from_utf8_lossy(&data[bytes-VIEW/2..]),
-        "shown_ranges":[[0,VIEW/2],[bytes-VIEW/2,bytes]],"diagnostics":diagnostics}),
+        "prefix":String::from_utf8_lossy(&data[..VIEW/2]),"suffix":String::from_utf8_lossy(suffix),
+        "shown_ranges":[[0,VIEW/2],[total-suffix.len(),total]],"diagnostics":diagnostics}),
     )
 }
 
@@ -269,6 +314,47 @@ mod tests {
     use std::{fs, time::Duration};
     use tempfile::tempdir;
     use tokio::time::{sleep, timeout};
+
+    #[test]
+    fn a_fragment_cannot_replace_the_whole_file() -> Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("tests.py");
+        let original = "前文\n    assert n == 8\n    assert mode == 'aaa'\n";
+        fs::write(&path, original)?;
+        let mut args =
+            json!({"base":files::version(original.as_bytes()),"text":"    assert n == 9"});
+        assert!(edit(&path, &args, VIEW).is_err());
+        for old in ["absent", "aa", "assert", ""] {
+            args["old_text"] = json!(old);
+            assert!(edit(&path, &args, VIEW).is_err());
+        }
+        assert_eq!(fs::read_to_string(&path)?, original);
+        args["old_text"] = json!("    assert n == 8");
+        edit(&path, &args, VIEW)?;
+        assert_eq!(fs::read_to_string(&path)?, original.replace('8', "9"));
+        args["old_text"] = json!("    assert n == 9");
+        args["text"] = json!("newer");
+        assert!(edit(&path, &args, VIEW).is_err());
+        assert_eq!(fs::read_to_string(&path)?, original.replace('8', "9"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn truncated_log_still_shows_the_end_of_the_stream() -> Result<()> {
+        let dir = tempdir()?;
+        for extra in [1, 3 * VIEW + 7] {
+            let mut output = vec![b'x'; LOG + extra];
+            output.extend_from_slice("结束\n".as_bytes());
+            let result = capture(output.as_slice(), dir.path()).await?;
+            let end = output.len();
+            assert_eq!(result["bytes"], end);
+            assert_eq!(result["log_truncated"], true);
+            assert_eq!(fs::read(result["log"].as_str().unwrap())?, output[..LOG]);
+            assert_eq!(result["shown_ranges"][1], json!([end - VIEW / 2, end]));
+            assert!(result["suffix"].as_str().unwrap().ends_with("结束\n"));
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn monitor_compares_content_across_atomic_rename() -> Result<()> {

@@ -77,7 +77,6 @@ pub(crate) enum KeyResult {
     Handled,
     Copy(String),
     Paste,
-    Quit,
 }
 
 pub(crate) fn character_key(ch: char) -> (u32, u32) {

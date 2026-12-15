@@ -1,8 +1,7 @@
 //! Offline replay through the native frontend. Only the example links this module.
 use super::*;
 use crate::core::Core;
-use crate::editor::Document;
-use crate::files::FileNav;
+use crate::files::{FileNav, Preview};
 use crate::wire::Peer;
 use crate::workspace::{
     AgentChange, AgentEvent, AgentMessage, AgentModelPatch, AgentRequest, AgentTool, TabActivity,
@@ -244,7 +243,7 @@ fn replay(f: &mut Frontend, peer: &mut Peer, stage: usize) -> io::Result<()> {
         let code = source(stage == 2);
         let nav = f.ui.files.as_mut().unwrap();
         fs::write(nav.directory().join(SRC), &code)?;
-        nav.preview.doc = Some(Document::new(&code));
+        nav.preview = Preview::text(&code, false);
     }
     Ok(())
 }

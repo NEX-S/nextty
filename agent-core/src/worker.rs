@@ -109,16 +109,7 @@ impl Workspace {
     pub(crate) fn edit(&self, args: &Value) -> Result<Value> {
         let name = args["path"].as_str().context("edit.path required")?;
         ensure!(self.writes.contains_key(name), "write not assigned: {name}");
-        let text = args["text"].as_str().context("edit.text required")?;
-        ensure!(
-            text.len() <= MAX_BYTES,
-            "worker edit exceeds {MAX_BYTES} bytes"
-        );
-        let base = files::replace(
-            &self.dir.path().join(name),
-            args["base"].as_str().context("edit.base required")?,
-            text,
-        )?;
+        let base = tools::edit(&self.dir.path().join(name), args, MAX_BYTES)?;
         Ok(json!({"path":name,"base":base}))
     }
 
@@ -182,7 +173,9 @@ mod tests {
         fs::write(parent.path().join("sibling"), "private")?;
         let assigned = BTreeMap::from([("module".into(), base.clone())]);
         let worker = Workspace::new(parent.path(), &assigned, &["module".into()])?;
-        worker.edit(&json!({"path":"module","base":base,"text":"candidate"}))?;
+        worker.edit(
+            &json!({"path":"module","base":base,"old_text":"uncommitted","text":"candidate"}),
+        )?;
         let argv = [
             "sh",
             "-eu",

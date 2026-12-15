@@ -441,6 +441,22 @@ fn history_queries_return_one_matching_excerpt_and_resume_after_its_context() {
 }
 
 #[test]
+fn long_history_query_keeps_context_and_cursor_after_compaction() {
+    let mut core = disk_core(64, 6, 8 * MIB);
+    let mut parser = Parser::new();
+    let query = format!("中{}end", "x".repeat(5000));
+    let source = format!(
+        "{}before\r\n{query}\r\nafter\r\ntail",
+        "prefix\r\n".repeat(9000)
+    );
+    feed(&mut core, &mut parser, source.as_bytes());
+    let page = read(&mut core, None, None, Some(&query));
+    assert_eq!(page.text, format!("before\n{query}\nafter\n"));
+    assert!(page.has_more && !page.incomplete);
+    assert_eq!(read(&mut core, None, Some(page.cursor), None).text, "tail");
+}
+
+#[test]
 fn history_eof_cursor_keeps_appends_newlines_and_unicode_soft_wraps() {
     let mut core = disk_core(8, 5, 8 * MIB);
     let mut parser = Parser::new();

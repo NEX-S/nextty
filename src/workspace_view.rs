@@ -105,38 +105,18 @@ const TERMINAL_PADDING: f32 = 4.;
 struct GuiLayout {
     left: f32,
     top: f32,
+    /// Top of the monitor, or of the status bar when the monitor is closed.
     footer: f32,
+    status: f32,
     side: f32,
     width: f32,
     height: f32,
     panels: crate::ui::PanelLayout,
+    body_rows: u16,
     document_rows: u16,
 }
 
 impl GuiLayout {
-    fn new(width: f32, height: f32, cell: (f32, f32), ui: &Ui) -> Self {
-        let columns = (((width - TERMINAL_PADDING * 2.) / cell.0) as u16).max(2);
-        let preferred = ui
-            .agent
-            .width
-            .map(|px| (px.min(width * 0.62) / cell.0).round() as u16);
-        let panels = ui.panels(columns, preferred);
-        let side = if panels.agent_width == columns {
-            0.
-        } else {
-            width - f32::from(panels.agent_width) * cell.0
-        };
-        Self {
-            left: f32::from(panels.file_width) * cell.0,
-            top: cell.1,
-            footer: height - cell.1 - 12.,
-            side,
-            width,
-            height,
-            panels,
-            document_rows: 0,
-        }
-    }
     fn origin(self, cell: (f32, f32)) -> (f32, f32) {
         (
             self.left + TERMINAL_PADDING,
@@ -155,18 +135,6 @@ impl GuiLayout {
         }
     }
 
-    /// The top of the status bar, below the panes and the monitor.
-    fn status(self, cell: (f32, f32)) -> f32 {
-        self.height - cell.1 - 12.
-    }
-    /// Rows available between the tabs and status bar before the monitor opens.
-    fn monitor_rows(self, cell: (f32, f32)) -> u16 {
-        ((self.status(cell) - self.top) / cell.1) as u16
-    }
-    /// Rows between the tab row and the status bar.
-    fn body_rows(self, cell: (f32, f32)) -> u16 {
-        ((self.footer - self.top) / cell.1) as u16
-    }
     /// The window without its tab row and status bar; previews float over it.
     fn canvas(self, cell: (f32, f32)) -> crate::workspace::Rect {
         rect(
@@ -430,9 +398,10 @@ impl WorkspaceView {
             }
 
             self.dirty |= self.ui.service(&mut self.client, &self.config, &pollfds)?;
-            self.refresh_hover();
+            let layout = self.layout();
+            self.refresh_hover(layout);
             if self.running && self.dirty && self.painter.ready()? && self.window.ready() {
-                self.draw()?;
+                self.draw(layout)?;
                 self.dirty = false;
             }
         }
@@ -470,7 +439,7 @@ impl WorkspaceView {
         self.hovered_block = None;
         self.uncover_focus();
         let layout = self.layout();
-        if layout.body_rows(self.cell) != 0 {
+        if layout.body_rows != 0 {
             self.client.send(Action::Resize(layout.size(self.cell)))?;
         }
         self.dirty = true;
@@ -479,7 +448,7 @@ impl WorkspaceView {
     fn uncover_focus(&mut self) {
         let layout = self.layout();
         self.ui.uncover_focus(
-            layout.body_rows(self.cell) == 0,
+            layout.body_rows == 0,
             self.ui.agent.open && layout.width == layout.side,
         );
     }
@@ -531,7 +500,7 @@ impl WorkspaceView {
             }
             native::RESIZE => self.resize()?,
             native::EXPOSE => self.dirty = true,
-            native::CLOSE => self.request_detach(),
+            native::CLOSE => self.running = false,
             native::FOCUS => {
                 self.focused = event.code != 0;
                 if let Some(pane) = self.client.focused()
@@ -603,7 +572,7 @@ impl WorkspaceView {
             return Ok(());
         };
         if modifiers == ALT && symbol_char(symbol) == Some('q') {
-            self.request_detach();
+            self.running = false;
             return Ok(());
         }
         if self.workspace_key(symbol, modifiers)? {
@@ -684,7 +653,6 @@ impl WorkspaceView {
                     self.request_paste(target, false);
                 }
             }
-            KeyResult::Quit => self.running = false,
             KeyResult::Handled => (),
         }
         self.dirty = true;
@@ -734,16 +702,41 @@ impl WorkspaceView {
     }
     fn layout(&self) -> GuiLayout {
         let (width, height, _) = self.window.size();
-
-        let mut layout = GuiLayout::new(width as f32, height as f32, self.cell, &self.ui);
-        if self.ui.resources.open {
-            let total = layout.monitor_rows(self.cell);
-            layout.footer -= f32::from(self.ui.resources.rows(total)) * self.cell.1 + 6.;
-            layout.footer = layout.footer.max(layout.top);
+        let (width, height) = (width as f32, height as f32);
+        let (cw, ch) = self.cell;
+        let columns = (((width - TERMINAL_PADDING * 2.) / cw) as u16).max(2);
+        let preferred = self
+            .ui
+            .agent
+            .width
+            .map(|px| (px.min(width * 0.62) / cw).round() as u16);
+        let panels = self.ui.panels(columns, preferred);
+        let side = if panels.agent_width == columns {
+            0.
+        } else {
+            width - f32::from(panels.agent_width) * cw
+        };
+        let top = ch;
+        let status = height - ch - 12.;
+        let footer = if self.ui.resources.open {
+            let total = ((status - top) / ch) as u16;
+            (status - (f32::from(self.ui.resources.rows(total)) * ch + 6.)).max(top)
+        } else {
+            status
+        };
+        let body_rows = ((footer - top) / ch) as u16;
+        GuiLayout {
+            left: f32::from(panels.file_width) * cw,
+            top,
+            footer,
+            status,
+            side,
+            width,
+            height,
+            panels,
+            body_rows,
+            document_rows: crate::file_panel::document_rows(body_rows, panels.document),
         }
-        layout.document_rows =
-            crate::file_panel::document_rows(layout.body_rows(self.cell), layout.panels.document);
-        layout
     }
     fn cell(&self) -> (u16, u16) {
         (
@@ -764,13 +757,12 @@ impl WorkspaceView {
         self.preview_open() == (target == ScrollTarget::Preview)
     }
     /// The area under `point` or holding the pointer, and the pointer's cell in that area's grid.
-    fn locate(&self, (x, y): (f32, f32)) -> (Area, u16, u16, Side) {
-        let layout = self.layout();
+    fn locate(&self, layout: GuiLayout, (x, y): (f32, f32)) -> (Area, u16, u16, Side) {
         let area = self.ui.capture().unwrap_or(if y < layout.top {
             Area::Tabs
         } else if self.ui.resources.open && (y - layout.footer).abs() <= 5. {
             Area::Divider
-        } else if y >= layout.status(self.cell) {
+        } else if y >= layout.status {
             Area::Footer
         } else if y >= layout.footer {
             Area::Monitor
@@ -799,8 +791,7 @@ impl WorkspaceView {
         };
         (area, column as u16, (y / self.cell.1).max(0.) as u16, side)
     }
-    fn refresh_hover(&mut self) {
-        let layout = self.layout();
+    fn refresh_hover(&mut self, layout: GuiLayout) {
         let unobstructed = !self.ui.modal() && !self.preview_open();
         let monitor_divider = self.ui.resources.open
             && unobstructed
@@ -809,7 +800,7 @@ impl WorkspaceView {
             self.agent_drag.is_some() || (unobstructed && layout.divider_contains(self.pointer));
         self.window.resize_cursor(agent_divider, monitor_divider);
 
-        let hit = match self.locate(self.pointer) {
+        let hit = match self.locate(layout, self.pointer) {
             (Area::Terminal, column, row, _) => {
                 pane_point(&self.client, column, row, Side::Left, None)
                     .map(|(pane, point, _)| (pane, point))
@@ -859,7 +850,7 @@ impl WorkspaceView {
             }
             GuiAction::Minimize => self.window.minimize(),
             GuiAction::Maximize => self.window.maximize(!self.maximized),
-            GuiAction::Close => self.request_detach(),
+            GuiAction::Close => self.running = false,
         }
         self.control_hits.clear();
         self.dirty = true;
@@ -868,7 +859,7 @@ impl WorkspaceView {
 
     /// Hands a pointer event to the shared rules and carries out what they leave to the window.
     fn pointer_event(&mut self, kind: PointerKind, modifiers: u32) -> Result<()> {
-        let (area, column, row, side) = self.locate(self.pointer);
+        let (area, column, row, side) = self.locate(self.layout(), self.pointer);
         let pointer = Pointer {
             kind,
             modifiers,
@@ -887,7 +878,6 @@ impl WorkspaceView {
                 self.client.send(Action::CopySelection { pane, primary })?;
             }
             Effect::Paste(target, primary) => self.request_paste(target, primary),
-            Effect::Quit => self.running = false,
         }
         Ok(())
     }
@@ -969,15 +959,14 @@ impl WorkspaceView {
             return self.drag_scrollbar(point.1);
         }
         if self.ui.resources.dragging {
-            let bottom = layout.status(self.cell);
-            let total = layout.monitor_rows(self.cell);
-            let rows = ((bottom - point.1) / self.cell.1).round() as u16;
+            let total = ((layout.status - layout.top) / self.cell.1) as u16;
+            let rows = ((layout.status - point.1) / self.cell.1).round() as u16;
             self.dirty |= self.ui.resources.resize(rows, total);
             return Ok(());
         }
         // Panels light what the pointer is over; the panes do through `refresh_hover`.
-        let (area, column, row, _) = self.locate(point);
-        let (old_area, old_column, old_row, _) = self.locate(previous);
+        let (area, column, row, _) = self.locate(layout, point);
+        let (old_area, old_column, old_row, _) = self.locate(layout, previous);
         self.dirty |=
             area != Area::Terminal && (area, column, row) != (old_area, old_column, old_row);
         self.pointer_event(PointerKind::Motion, modifiers)
@@ -1034,7 +1023,7 @@ impl WorkspaceView {
         self.dirty = true;
         self.pointer_event(PointerKind::Wheel(lines), modifiers)
     }
-    fn draw(&mut self) -> Result<()> {
+    fn draw(&mut self, layout: GuiLayout) -> Result<()> {
         let scale = self.window.size().2;
         if scale != self.scale {
             self.scale = scale;
@@ -1060,14 +1049,13 @@ impl WorkspaceView {
         }
         let alpha = (self.config.background_opacity * 255.).round() as u32;
         self.painter.begin((self.config.background << 8) | alpha);
-        let layout = self.layout();
         let (grid_x, grid_y) = layout.origin(self.cell);
         self.control_hits.clear();
         self.scrollbars.clear();
         self.chrome(layout);
         let terminal_input = self.ui.terminal_input();
         if layout.side > 0.
-            && layout.body_rows(self.cell) != 0
+            && layout.body_rows != 0
             && let Some((snapshot, screens)) = self.client.snapshot_and_screens_mut()
         {
             let right = snapshot
@@ -1250,7 +1238,7 @@ impl WorkspaceView {
         ));
         let height = layout.footer - layout.top;
         if layout.left > 0. && height > 0. {
-            let x = (self.file_rect(layout).cols as f32 - 0.5) * self.cell.0;
+            let x = (f32::from(layout.panels.file_width) - 0.5) * self.cell.0;
             self.painter.rect(x, layout.top, 1., height, divider);
         }
         if layout.side > 0. && layout.side < layout.width && height > 0. {
@@ -1259,7 +1247,7 @@ impl WorkspaceView {
         }
         self.painter.clip(0., 0., 0., 0.);
 
-        if layout.body_rows(self.cell) != 0 && (layout.left > 0. || layout.document_rows != 0) {
+        if layout.body_rows != 0 && (layout.left > 0. || layout.document_rows != 0) {
             self.draw_files(layout);
         }
         self.draw_agent(layout)?;
@@ -1294,23 +1282,5 @@ impl WorkspaceView {
             trace.frame(marker, self.focused)?;
         }
         Ok(())
-    }
-    fn request_detach(&mut self) {
-        self.preedit.clear();
-        self.running = !self.ui.request_detach();
-        self.dirty = true;
-    }
-    fn file_rect(&self, layout: GuiLayout) -> crate::workspace::Rect {
-        rect(0, 1, layout.panels.file_width, layout.body_rows(self.cell))
-    }
-
-    fn file_preview_layout(&self, layout: GuiLayout) -> crate::workspace::Rect {
-        let left = layout.panels.file_width;
-        rect(
-            left,
-            1,
-            ((layout.side / self.cell.0) as u16).saturating_sub(left),
-            layout.document_rows,
-        )
     }
 }

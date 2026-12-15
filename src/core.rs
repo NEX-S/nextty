@@ -488,7 +488,13 @@ impl Row {
         } else {
             self.used
         };
-        self.cells[..end].fill(blank);
+        if plain && self.plain_ascii {
+            for cell in &mut self.cells[..end] {
+                cell.c = ' ';
+            }
+        } else {
+            self.cells[..end].fill(blank);
+        }
         self.used = if plain { 0 } else { self.cells.len() };
         self.plain_ascii = plain;
         self.padded = false;
@@ -518,43 +524,44 @@ impl Row {
         }
     }
 
-    fn write_text(&mut self, column: usize, text: &str, template: Cell) -> (usize, usize) {
+    fn write_ascii(&mut self, column: usize, bytes: &[u8], template: Cell) -> usize {
         let cells = &mut self.cells[column..];
-        let bytes = &text.as_bytes()[..cells.len().min(text.len())];
-        let mut width = 0;
-        let mut length = 0;
-        if bytes.is_ascii() {
-            if self.plain_ascii && template == Cell::default() {
-                for (cell, byte) in cells.iter_mut().zip(bytes) {
-                    cell.c = char::from(*byte);
-                }
-            } else {
-                self.plain_ascii = false;
-                for (cell, byte) in cells.iter_mut().zip(bytes) {
-                    *cell = Cell {
-                        c: char::from(*byte),
-                        ..template
-                    };
-                }
+        let length = bytes.len().min(cells.len());
+        if self.plain_ascii && template == Cell::default() {
+            for (cell, byte) in cells.iter_mut().zip(bytes) {
+                cell.c = char::from(*byte);
             }
-            width = bytes.len();
-            length = bytes.len();
         } else {
             self.plain_ascii = false;
-            for c in text.chars() {
-                let cols = usize::from(scalar_width(c));
-                if cols == 0 || width + cols > cells.len() {
-                    break;
-                }
-                let mut cell = Cell { c, ..template };
-                if cols == 2 {
-                    cell.flags.insert(Flags::WIDE_CHAR);
-                    cells[width + 1] = template.wide_spacer();
-                }
-                cells[width] = cell;
-                width += cols;
-                length += c.len_utf8();
+            for (cell, byte) in cells.iter_mut().zip(bytes) {
+                *cell = Cell {
+                    c: char::from(*byte),
+                    ..template
+                };
             }
+        }
+        self.finish_write(column, column + length, template.bg);
+        length
+    }
+
+    fn write_text(&mut self, column: usize, text: &str, template: Cell) -> (usize, usize) {
+        let cells = &mut self.cells[column..];
+        let mut width = 0;
+        let mut length = 0;
+        self.plain_ascii = false;
+        for c in text.chars() {
+            let cols = usize::from(scalar_width(c));
+            if cols == 0 || width + cols > cells.len() {
+                break;
+            }
+            let mut cell = Cell { c, ..template };
+            if cols == 2 {
+                cell.flags.insert(Flags::WIDE_CHAR);
+                cells[width + 1] = template.wide_spacer();
+            }
+            cells[width] = cell;
+            width += cols;
+            length += c.len_utf8();
         }
         if length != 0 {
             self.finish_write(column, column + width, template.bg);
@@ -1164,10 +1171,10 @@ impl Core {
                 inserted.clear(blank);
             }
         } else if top == 0 && bottom == self.screen_lines() && !down {
-            for _ in 0..count {
-                let mut row = self.active.rows.pop_front().unwrap();
+            let rows = &mut self.active.rows;
+            rows.rotate_left(count);
+            for row in rows.range_mut(rows.len() - count..) {
                 row.clear(blank);
-                self.active.rows.push_back(row);
             }
         } else {
             let (from, to) = if down {
@@ -1699,17 +1706,38 @@ impl Core {
         self.damage_line(self.active.cursor.point.line as usize);
     }
 
-    #[inline]
-    pub(crate) fn input_text(&mut self, mut text: &str) {
-        self.last_char = text.chars().next_back().or(self.last_char);
-        if text.len() == 1
-            || self.mode.contains(Mode::INSERT)
-            || self.active.cursor.underline_color.is_some()
-            || !matches!(
+    fn can_write_run(&self) -> bool {
+        !self.mode.contains(Mode::INSERT)
+            && self.active.cursor.underline_color.is_none()
+            && matches!(
                 self.active.cursor.charsets[self.active.cursor.charset],
                 StandardCharset::Ascii
             )
-        {
+    }
+
+    /// A nonempty run of printable ASCII, already classified by the parser.
+    pub(crate) fn input_ascii(&mut self, mut bytes: &[u8]) {
+        self.last_char = bytes.last().copied().map(char::from);
+        if !self.can_write_run() {
+            for &byte in bytes {
+                self.input(char::from(byte));
+            }
+            return;
+        }
+        let template = self.text_template();
+        while !bytes.is_empty() {
+            self.wrap_if_pending();
+            let point = self.active.cursor.point;
+            let row = self.screen_row_mut(point.line as usize);
+            let length = row.write_ascii(point.column, bytes, template);
+            self.finish_write(point.column + length);
+            bytes = &bytes[length..];
+        }
+    }
+
+    pub(crate) fn input_text(&mut self, mut text: &str) {
+        self.last_char = text.chars().next_back().or(self.last_char);
+        if !self.can_write_run() {
             for c in text.chars() {
                 self.input(c);
             }
@@ -1730,6 +1758,20 @@ impl Core {
             let c = text.chars().next().unwrap();
             self.input(c);
             text = &text[c.len_utf8()..];
+        }
+    }
+
+    fn wrap_if_pending(&mut self) {
+        if self.active.cursor.wrap_pending {
+            if self.mode.contains(Mode::LINE_WRAP) {
+                let line = self.active.cursor.point.line as usize;
+                self.screen_row_mut(line).wrapped = true;
+                self.damage_line(line);
+                self.linefeed();
+                self.goto_col(0);
+            } else {
+                self.active.cursor.wrap_pending = false;
+            }
         }
     }
 
@@ -1760,16 +1802,7 @@ impl Core {
             self.damage_line(line);
             return;
         }
-        if self.active.cursor.wrap_pending {
-            if self.mode.contains(Mode::LINE_WRAP) {
-                self.screen_row_mut(point.line as usize).wrapped = true;
-                self.damage_line(point.line as usize);
-                self.linefeed();
-                self.goto_col(0);
-            } else {
-                self.active.cursor.wrap_pending = false;
-            }
-        }
+        self.wrap_if_pending();
         let mut point = self.active.cursor.point;
         if width == 2 && point.column + 1 >= self.columns() {
             if self.mode.contains(Mode::LINE_WRAP) {

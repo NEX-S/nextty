@@ -51,14 +51,7 @@ impl Decoder {
                 }
                 let keep = (1..PASTE_END.len())
                     .rfind(|&length| pending.ends_with(&PASTE_END[..length]))
-                    // Text editors consume CRLF as one newline even across input reads.
-                    .unwrap_or_else(|| {
-                        if pending.ends_with(b"\r") {
-                            1
-                        } else {
-                            partial_utf8(pending)
-                        }
-                    });
+                    .unwrap_or_else(|| partial_utf8(pending));
                 let ready = pending.len() - keep;
                 if ready != 0 {
                     output.push(Input::PasteData(pending[..ready].to_vec()));
@@ -240,21 +233,8 @@ mod tests {
     }
 
     #[test]
-    fn pasted_crlf_is_one_editor_newline_at_every_read_boundary() {
-        for events in split_everywhere(b"\x1b[200~one\r\ntwo\r\x1b[201~") {
-            let mut doc = crate::editor::Document::new("");
-            for event in events {
-                if let Input::PasteData(bytes) = event {
-                    doc.insert(std::str::from_utf8(&bytes).unwrap());
-                }
-            }
-            assert_eq!(doc.lines(), ["one", "two", ""]);
-        }
-    }
-
-    #[test]
     fn bracketed_paste_preserves_all_bytes_and_never_triggers_shortcuts() {
-        let payload = "中\x1bf\x1bq\n文\x1b[201x".as_bytes();
+        let payload = "中\x1bf\x1bq\r\n文\x1b[201x\r".as_bytes();
         let input = [&b"\x1b[200~"[..], payload, b"\x1b[201~"].concat();
         for (cut, events) in split_everywhere(&input).enumerate() {
             assert_eq!(events.first(), Some(&Input::PasteStart));

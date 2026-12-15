@@ -32,7 +32,7 @@ def report_status(result):
 
 
 @contextmanager
-def fixture(script, *, compact):
+def fixture(script, *, compact, capture=None):
     requests = []
     errors = []
 
@@ -43,7 +43,7 @@ def fixture(script, *, compact):
         def do_POST(self):
             raw = self.rfile.read(int(self.headers["Content-Length"]))
             index = len(requests)
-            requests.append(raw)
+            requests.append(raw if capture is None else capture(index, raw))
             if self.path != "/v1/responses" or index >= len(script):
                 errors.append((self.path, index))
                 self.send_error(400)
@@ -117,6 +117,13 @@ def trial(name, task, script, *, report=None):
         db, = Path(env["XDG_STATE_HOME"]).rglob("session.db")
         with closing(sqlite3.connect(db)) as conn:
             counts = dict(conn.execute("SELECT kind,count(*) FROM events GROUP BY kind"))
+            if name in ("compact-retry", "minimum", "invalid"):
+                attempts, receipts, measured = conn.execute("""
+                    SELECT count(*), count(u.seq), count(json_extract(u.body,'$.usage.total_tokens'))
+                    FROM events r LEFT JOIN events u
+                      ON u.task=r.task AND u.kind='Usage' AND u.op_key=CAST(r.seq AS TEXT)
+                    WHERE r.kind='Reserve'""").fetchone()
+                assert (attempts, receipts, measured) == (len(sizes), len(sizes), len(sizes) - 1)
             results = {key: json.loads(body) for key, body in conn.execute(
                 "SELECT op_key,body FROM events WHERE kind='Result'")}
             checks = [c for row, in conn.execute("SELECT body FROM events WHERE kind='Response'")
@@ -131,7 +138,6 @@ def trial(name, task, script, *, report=None):
             recovered = name == "compact-retry"
             assert actual == b"x" and len(sizes) == len(script)
             assert counts.get("Window", 0) == int(recovered) and (proc.returncode == 0) == recovered
-            assert counts["Reserve"] == counts["Usage"] == len(sizes)
             if recovered:
                 assert sizes[-1] < sizes[-2] and out.strip() == "done"
             else:
@@ -157,6 +163,52 @@ def trial(name, task, script, *, report=None):
               f"corrections={counts.get('Acceptance', 0)} windows={counts.get('Window', 0)} "
               f"body_bytes={sum(sizes)} "
               f"reply={out.strip() if proc.returncode == 0 else err.strip().splitlines()[-1]}")
+
+
+def window_trial():
+    """A failed check must survive eviction of its transcript from the default window."""
+    task = "Create out containing exactly 42. Run the required check."
+    check = call("run", argv=ACCEPTANCE, check=True)
+    wrong = call("edit", path="out", base="missing", text="wrong")
+    fix = call("edit", path="out", base=sha256(b"wrong").hexdigest(), old_text="wrong", text="42")
+    reads = [call("read", path="large", limit=32768)] * 80
+    script = [wrong, check, *reads]
+    claim = len(script)
+    script.extend([answer("done"), fix, check, answer("done")])
+    inputs = {}
+
+    def measure(index, raw):
+        if index in (2, claim, claim + 1):
+            inputs[index] = json.loads(raw)["input"]
+        return len(raw)
+
+    with fixture(script, compact=False, capture=measure) as (work, env, sizes):
+        run = subprocess.run([BINARY, "agent", task], cwd=work, env=env,
+                             capture_output=True, check=True, timeout=60)
+        assert len(sizes) == len(script) and run.stdout == b"done\n"
+        failed = inputs[2][-1]
+        assert failed["type"] == "function_call_output" and json.loads(failed["output"])["exit_code"] == 1
+        before = inputs[claim]
+        assert any(row.get("role") == "user" and row["content"] == task for row in before)
+        assert not any(row.get("call_id") == failed["call_id"] for row in before)
+        note = inputs[claim + 1][-1]
+        assert note["role"] == "developer" and "failed with exit 1" in note["content"]
+        db, = Path(env["XDG_STATE_HOME"]).rglob("session.db")
+        with closing(sqlite3.connect(db)) as conn:
+            counts = dict(conn.execute("SELECT kind,count(*) FROM events GROUP BY kind"))
+            exits = [code for code, in conn.execute("""
+                SELECT json_extract(body,'$.exit_code') AS code
+                FROM events WHERE kind='Result' AND code IS NOT NULL ORDER BY seq""")]
+        target = work / "out"
+        assert counts["Window"] and counts["Acceptance"] == 1
+        assert exits == [1, 0] and target.read_bytes() == b"42"
+        target.write_bytes(b"new")
+        saved = subprocess.run([BINARY, "agent", "resume", db.parent.name], cwd=work,
+                               env=env, capture_output=True, check=True, timeout=10)
+        assert saved.stdout == run.stdout and len(sizes) == len(script) and target.read_bytes() == b"new"
+        print(f"window: requests={len(sizes)} windows={counts['Window']} "
+              f"peak_body={max(sizes)} body_bytes={sum(sizes)} "
+              f"exits={exits} reopen=historical")
 
 
 def resume_trials():
@@ -266,6 +318,7 @@ if __name__ == "__main__":
     trial("compact-retry", "Append x", [append, observe, full, ANSWER])
     trial("minimum", "Append x", [append, full])
     trial("invalid", "Append x", [append, observe, invalid])
+    window_trial()
     for label, size, name, accepted, requests, _ in reading_trials():
         print(f"{label} {size} {name}: accepted={accepted} requests={len(requests)} "
               f"body_bytes={sum(map(len, requests))}")

@@ -128,73 +128,64 @@ pub(crate) fn list(
     grid
 }
 
-pub(crate) fn preview(files: &FileNav, rect: Rect, focused: bool, config: &Config) -> Grid {
-    let background = config.background;
-    let muted = mix_color(config.foreground, config.background, MIX_MUTED);
+pub(crate) fn preview(files: &mut FileNav, rect: Rect, focused: bool, config: &Config) -> Grid {
+    let (fg, bg) = (config.foreground, config.background);
+    let muted = mix_color(fg, bg, MIX_MUTED);
     let path = files.preview_path.as_deref().unwrap();
     let title = path
         .strip_prefix(files.directory())
         .unwrap_or(path)
         .to_string_lossy();
-    let bar = mix_color(config.foreground, background, MIX_POPUP);
-    let mut grid = Grid::new(rect, config.foreground, background);
+    let bar = mix_color(fg, bg, MIX_POPUP);
+    let mut grid = Grid::new(rect, fg, bg);
     let width = rect.cols.saturating_sub(1);
-    grid.text(rect.x, rect.y, rect.cols, "", muted, bar);
-    let warning = if files.preview.doc.as_ref().is_some_and(|d| d.disk_changed) {
-        "Changed on disk"
-    } else {
-        ""
-    };
-    let note = crate::width::text_width(warning) as u16;
-    let title_width = width.saturating_sub(2 + note + u16::from(note != 0));
+    grid.text(
+        rect.x,
+        rect.y,
+        rect.cols,
+        if focused { "▎" } else { "" },
+        ACCENT,
+        bar,
+    );
+    let note = if rect.cols >= 24 { "Read-only" } else { "" };
+    let title_width = width.saturating_sub(2 + note.len() as u16 + u16::from(!note.is_empty()));
     grid.text(
         rect.x + 1,
         rect.y,
         title_width,
         &crate::width::fit_middle(&title, title_width),
-        config.foreground,
+        fg,
         bar,
     );
+    if !note.is_empty() {
+        let cols = note.len() as u16;
+        grid.text(rect.x + width - cols - 1, rect.y, cols, note, muted, bar);
+    }
     grid.text(rect.x + width, rect.y, 1, "×", muted, bar);
-    if note != 0 {
-        let cols = note.min(width.saturating_sub(1));
-        grid.text(rect.x + width - cols, rect.y, cols, warning, DANGER, bar);
-    }
-    if files.preview.doc.as_ref().is_some_and(|doc| doc.dirty()) {
-        grid.text(rect.x, rect.y, 1, "●", ACCENT, bar);
-    }
     let body = crate::panel::rect(rect.x + 1, rect.y + 1, width, rect.rows.saturating_sub(2));
-    let preview = &files.preview;
-    let message = match &preview.error {
-        _ if files.preview_pending => Some(("Loading…".into(), muted)),
-        Some(error) => Some((
-            error.to_string(),
-            crate::panel::diff_colors(config.foreground).1,
-        )),
-        None if preview.rows().is_empty() => Some(("Empty file".into(), muted)),
-        None => None,
-    };
-    if let Some((text, color)) = message {
-        grid.text(body.x, body.y, body.cols, &text, color, background);
+    let preview = &mut files.preview;
+    let rows = usize::from(body.rows);
+    let cols = usize::from(body.cols);
+    preview.top = preview.top.min(preview.lines.len().saturating_sub(rows));
+    preview.left = preview.left.min(preview.longest.saturating_sub(cols));
+    if files.preview_pending {
+        grid.text(body.x, body.y, body.cols, "Loading…", muted, bg);
+    } else if let Some(error) = &preview.error {
+        grid.text(
+            body.x,
+            body.y,
+            body.cols,
+            &error.to_string(),
+            crate::panel::diff_colors(fg).1,
+            bg,
+        );
+    } else if preview.lines.is_empty() {
+        grid.text(body.x, body.y, body.cols, "Empty file", muted, bg);
     }
-    let lines = preview.rows().iter().skip(files.preview_scroll);
-    for (y, line) in (body.y..).zip(lines.take(usize::from(body.rows))) {
-        let line = crate::editor::line_view(line, files.preview_left, usize::from(body.cols));
-        grid.text(body.x, y, body.cols, &line, config.foreground, background);
-    }
-    if focused && let Some(doc) = &preview.doc {
-        let (row, col) = doc.cursor();
-        if let (Some(y), Some(x)) = (
-            row.checked_sub(files.preview_scroll),
-            col.checked_sub(files.preview_left),
-        ) && y < usize::from(body.rows)
-            && x < usize::from(body.cols)
-        {
-            grid.recolor(
-                crate::panel::rect(body.x + x as u16, body.y + y as u16, 1, 1),
-                mix_color(config.foreground, background, 110),
-            );
-        }
+    let lines = preview.lines.iter().skip(preview.top).take(rows);
+    for (y, line) in (body.y..).zip(lines) {
+        let line = crate::width::line_view(line, preview.left, cols);
+        grid.text(body.x, y, body.cols, &line, fg, bg);
     }
     let y = rect.y + rect.rows.saturating_sub(1);
     grid.text(
@@ -203,10 +194,10 @@ pub(crate) fn preview(files: &FileNav, rect: Rect, focused: bool, config: &Confi
         rect.cols,
         &"─".repeat(usize::from(rect.cols)),
         muted,
-        background,
+        bg,
     );
     if preview.truncated {
-        grid.text(body.x, y, 15, "View truncated", muted, background);
+        grid.text(body.x, y, body.cols.min(15), "View truncated", muted, bg);
     }
     grid
 }
@@ -257,10 +248,10 @@ fn mark_changes(rows: &mut [DiffLine]) {
             {
                 continue;
             }
-            let start = crate::editor::line_width(&a.text[..prefix]);
+            let start = crate::width::line_width(&a.text[..prefix]);
             for line in [a, b] {
                 let middle = &line.text[prefix..line.text.len() - suffix];
-                line.changed = start..start + crate::editor::line_width(middle);
+                line.changed = start..start + crate::width::line_width(middle);
             }
         }
     }
@@ -336,7 +327,7 @@ impl RecordedDiff {
             .max(2);
         let longest = rows
             .iter()
-            .map(|row| crate::editor::line_width(&row.text))
+            .map(|row| crate::width::line_width(&row.text))
             .max()
             .unwrap_or(0);
         Some(Self {
@@ -451,7 +442,7 @@ impl RecordedDiff {
                     area.x + gutter,
                     y,
                     cols as u16,
-                    &crate::editor::line_view(&row.text, self.left, cols),
+                    &crate::width::line_view(&row.text, self.left, cols),
                     fg,
                     paper,
                 );
@@ -518,7 +509,9 @@ mod tests {
         assert!(list.rows[0].cells.iter().any(|cell| cell.c == '文'));
         files.focus_preview().unwrap();
         finish(&mut files);
-        let preview = preview(&files, rect(24, 1, 32, 14), false, &config);
+        let preview = preview(&mut files, rect(24, 1, 32, 14), false, &config);
+        let title: String = preview.rows[0].cells.iter().map(|cell| cell.c).collect();
+        assert!(title.contains("Read-only"));
         let first = &preview.rows[1];
         let text: String = first.cells.iter().map(|cell| cell.c).collect();
         assert!(text.contains("hello"));
