@@ -108,6 +108,8 @@ New input or stop cancels an outstanding observation promptly; an already runnin
 
 ## Context, goals and orchestration
 
+The [proposed default-continuation design](agent/architecture.zh-CN.md) and [development gates](agent/development.zh-CN.md) distinguish desired behavior from the current implementation described below. They do not change the terminal observation contract.
+
 The CLI and panel follow the same task until an answer, a blocker or a stop. The first accepted input identifies the task. The journal attributes root requests, retries and workers to that task across steering, resume and rewind. Cumulative usage does not limit the context window. An ordinary new request after an answer or failed acceptance starts a new task. A stopped or blocked task requires new input to continue. Only the root can issue `blocked(reason, need)`, alone; its result and end record commit together. A simple answer needs no extra model review.
 
 While busy the panel accepts one pending submission. Keep excess drafts and attachments. Preserve pending write and input acknowledgements before changing turns. Do not start any remaining calls from a superseded response. Close its calls in order before presenting the new instruction to the provider. Stopping does not retract accepted actions. Rewind and settings changes require an idle conversation.

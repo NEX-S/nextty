@@ -1,6 +1,43 @@
 # Agent reference library
 
-These are reading copies, not dependencies, plugins or model input. The files under `material/` are present in this working copy and excluded from Git; the upstream links below also work from a fresh clone. Unchanged source files carry the upstream license and notices alongside them. Vendor documentation and release packages retain their own terms. Nothing here was installed, executed or reverse engineered.
+## 2026-12-14 UTC / 12-15 上海：持续运行与效率专题
+
+[中文报告](../../docs/agent/research/README.zh-CN.md) · [核心架构](../../docs/agent/architecture.zh-CN.md) · [验证记录](../../docs/agent/development.zh-CN.md) · [本轮新增资料清单](2026-12-14.tsv)
+
+`material/` 是本地只读研究素材，不随 Git 分发，也不自动加载给模型。本轮清单列出 102 个文件的 SHA-256、相对本目录的路径和 HTTPS 原址。包含 58 个与固定提交 Git blob 匹配的原文件（含许可与测试）、23 份产品或 API 指南、9 篇厂商与社区文章、8 份论文和 2 套 npm 平台包及元数据。沿用下文旧样本，包括已核对提交的 Pi，不重复下载；旧样本不计入这 102 项。滚动网页若发生变化，请保存为新样本，不要原地覆盖旧版。
+
+从仓库根核验本地新增文件，成功时不输出：
+
+```sh
+awk -F '\t' 'NR>1 {print $1 "  references/agents/" $2}' references/agents/2026-12-14.tsv | sha256sum --check --quiet
+```
+
+只读查阅，保留上游各自的条款。未执行包内代码，未反编译第三方客户端。对两个压缩包核验了 npm 元数据中的 SHA-512 integrity、包名与版本，直接从 tar 流检查 ELF 头（64 位小端 x86-64）。这是分发样本的完整性检查，**不是**源到二进制的可复现构建证明。发行包只在本机留存：
+
+| 平台包 | 本地包 / 原始元数据 | 可执行成员 |
+|---|---|---|
+| OpenAI Codex 0.177.4 Linux x64 | [tgz](material/releases/codex-0.177.4-linux-x64.tgz) · [npm](https://registry.npmjs.org/@openai%2fcodex/0.177.4-linux-x64) | `package/vendor/x86_64-unknown-linux-musl/bin/codex`，300,694,200 B |
+| Claude Code 2.1.347 Linux x64 | [tgz](material/releases/claude-2.1.347.tgz) · [npm](https://registry.npmjs.org/@anthropic-ai%2fclaude-code-linux-x64/2.1.347) | `package/claude`，313,025,280 B |
+
+从 [dec14](material/dec14/) 按问题读，不要把标签、主分支与滚动页面拼成同一版本：
+
+- **Codex**：[稳定标签的持续状态](material/dec14/codex/codex-rs/core/src/context/world_state/persistent_mode.rs)、[旧目标续跑](material/dec14/codex/codex-rs/ext/goal/src/runtime.rs)、[场景测试](material/dec14/codex/codex-rs/core/tests/suite/scenarios.rs)，提交 `50c90d2`。对照 [另一提交的命令分派](material/dec14/codex-main/codex-rs/tui/src/chatwidget/slash_dispatch.rs)（`92892fd`）和[产品说明](material/dec14/guides/codex-long-running.md)。
+- **Claude Code**：[版本记录](material/dec14/claude/CHANGELOG.md)、[goal](material/dec14/guides/claude-goal.md)、[会话恢复](material/dec14/guides/claude-sessions.md)、[子代理](material/dec14/guides/claude-sub-agents.md)、[团队](material/dec14/guides/claude-teams.md)。公开契约与缺陷修复记录比猜测内部类图更有用。
+- **同类实现**：[Grok Build 会话](material/dec14/guides/grok-sessions.md)、[Antigravity 会话](material/dec14/guides/antigravity-conversations.html)、[ZCode 工作流](material/dec14/guides/zcode-workflow.html)、[DeepSeek 的消息认领](material/dec14/deepseek/packages/core/agent-loop/src/agent.ts)、[Kimi 的工具选择](material/dec14/kimi/packages/agent-core-v2/src/agent/loop/toolSelectPolicy.ts)、[Hermes 检索](material/dec14/hermes/tools/session_search_tool.py)、[Pi 提交前再读输入](../tui/pi/packages/agent/src/agent-loop.ts)。
+- **论文**：[MiniMax Code v1](material/dec14/papers/minimax-code-v1.pdf) 与 [0.8.5 实现](material/dec14/minimax/packages/harness/src/agent-host/runner/ptc/run-code-tool.ts) 分开读。[遮蔽旧观察](material/dec14/papers/masking-v3.pdf)、[Harness Effects](material/dec14/papers/harness-effects-v1.pdf)、[云环境下的图与判定](material/dec14/papers/cloud-graph-v2.pdf)、[CodeMonkeys](material/dec14/papers/codemonkeys-v2.html) 分别提供反例或消融。只在本地研究，遵循原件许可。
+- **实践**：[厂商与社区原文](material/dec14/industry/)；[本仓库的离线验收探针](receipt_probe.py) 只连接本机回环服务，覆盖验收反例、读取范围、服务端拒绝和重开基准，见[复测入口](../../docs/agent/development.zh-CN.md)。
+
+### 追加、取消与可靠性复核
+
+[continuation](material/continuation/) 补入 19 份原件。下载时按 Git 树的对象 ID 复核源码，再将全部原件按字节写入同一份清单。按以下顺序阅读：
+
+- **Codex 0.177.4**：先读 [App Server 追加测试](material/continuation/codex/codex-rs/app-server/tests/suite/v2/turn_steer.rs)和[中断测试](material/continuation/codex/codex-rs/app-server/tests/suite/v2/turn_interrupt.rs)，再读 [turn.rs](material/continuation/codex/codex-rs/core/src/session/turn.rs) 中待处理输入、采样与在途工具的交界。沿用同一提交的 [LICENSE](material/dec14/codex/LICENSE) 和 [NOTICE](material/dec14/codex/NOTICE)。[Responses WebSocket 指南](material/continuation/guides/steering.md) 是另一层协议，不是该 CLI 全部路由的实现说明。
+- **Claude Code 公开交互层**：[流式输入](material/continuation/guides/claude-streaming.md)、[会话](material/continuation/guides/claude-session.md)、[检查点范围](material/continuation/guides/claude-checkpointing.md)；Python Agent SDK [客户端](material/continuation/claude-sdk/src/claude_agent_sdk/client.py)和[控制回执](material/continuation/claude-sdk/src/claude_agent_sdk/_internal/query.py)，提交 [aa3a9b6](https://github.com/anthropics/claude-agent-sdk-python/tree/aa3a9b6721a86d7d5391aac91042b46f6db563c6)，[MIT](material/continuation/claude-sdk/LICENSE)。这是调用方实现，不代表闭源 CLI 内部算法。
+- **三篇方法论文**：Kapoor 等 [AI Agents That Matter](material/continuation/papers/agents-matter-v1.pdf) §2.2 的成本与质量前沿；Yao 等 [τ-bench](material/continuation/papers/tau-bench-v1.pdf) pp.4–5 的终态、轨迹和一致性；Kim 等 [Towards a Science of Scaling Agent Systems](material/continuation/papers/scaling-agents-v1.pdf) §4.2 的领域差异。原件均为 v1，来源与下载摘要见清单，不用论文数值替代本地验收。
+
+## Earlier collection
+
+These are reading copies, not dependencies, plugins or model input. The files under `material/` are present in this working copy and excluded from Git; the upstream links below also work from a fresh clone. Unchanged source files carry the upstream license and notices alongside them. Vendor documentation and release packages retain their own terms. None of the third-party packages was installed, executed or reverse engineered.
 
 Collected from pinned samples and public originals on 2026-12-02 through 2026-12-05. Read the [research findings](../../docs/agent/research/README.md) for interpretation, the [architecture](../../docs/agent/architecture.md) for what nextty does, and the [development guide](../../docs/agent/development.md) for what has actually been tested.
 

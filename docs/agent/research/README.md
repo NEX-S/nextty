@@ -1,5 +1,7 @@
 # Research findings: a terminal agent that can work, wait and hand off
 
+[2026-12-15 中文专题：六项调研](README.zh-CN.md) · [目标架构](../architecture.zh-CN.md) · [开发与复现实验](../development.zh-CN.md). The earlier studies below describe their own sampling dates and versions.
+
 The [reference library](../../../references/agents/README.md) contains local reading copies for all nine products and links to their originals. The 2026-12-02 model trials concern a standalone prototype. The 2026-12-04/05 follow-ups compare public product contracts, loop and graph research, and collaboration evidence against the integrated Rust implementation. No vendor CLI or paid model was run for these follow-ups.
 
 **Decision: support dynamic workflows inside one Session.** The parent discovers work from files, delegates by named role and decides what to do after seeing results. No `workflow.js`, fixed team or second scheduler. [Branching and recovery experiments](workflow-eval.md) distinguish 45 deterministic stand-in runs from 14 release-CLI scenarios. [Worker and effort checks](../development.md#local-workers-and-effort) exercise the host, not model quality.

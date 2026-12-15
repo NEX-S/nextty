@@ -265,4 +265,6 @@ nextty 主要用 Rust 编写，桌面原生后端用 C 实现。当前是早期�
 
 [助手设计](docs/agent-design.md) · [核心架构](docs/agent/architecture.md) · [开发与验证](docs/agent/development.md) · [研究记录](docs/agent/research/README.md)
 
+[下一代助手调研](docs/agent/research/README.zh-CN.md) · [目标架构](docs/agent/architecture.zh-CN.md) · [开发与复现实验](docs/agent/development.zh-CN.md) · [参考资料](references/agents/README.md)
+
 采用 [Apache-2.0](LICENSE) 许可证。内置的 [Wayland 协议](native/protocols/README.md)、[Unicode 数据](tools/unicode/README.md) 和[测试字体](tests/fonts/OFL.txt) 保留各自的上游许可。
