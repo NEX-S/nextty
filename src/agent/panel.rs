@@ -440,7 +440,10 @@ impl AgentPainter<'_> {
                 _ => grid.recolor(rect, p.user_bg),
             }
             if focused == Some(action)
-                && matches!(action, AgentAction::Tool(_) | AgentAction::EditDiff(_))
+                && matches!(
+                    action,
+                    AgentAction::Tool(_) | AgentAction::ToolGroup(_) | AgentAction::EditDiff(_)
+                )
             {
                 grid.text(rect.x, rect.y, 1, "▎", ACCENT, p.user_bg);
             }
@@ -541,6 +544,26 @@ impl AgentPainter<'_> {
             }
             match *line {
                 AgentLine::Blank => (),
+                AgentLine::ToolGroup(ref group) => {
+                    let arrow = if session.group_expanded(group) {
+                        "▾"
+                    } else {
+                        "▸"
+                    };
+                    self.frame.text(
+                        editor.x + 1,
+                        y,
+                        editor.cols - 1,
+                        &format!("{arrow} {} earlier actions", group.len()),
+                        p.muted,
+                    );
+                    self.frame.hit(
+                        editor.x,
+                        y,
+                        editor.cols,
+                        AgentAction::ToolGroup(group.start),
+                    );
+                }
                 AgentLine::Edit(change) => {
                     let record = &session.model.changes[change];
                     let width = editor.cols.saturating_sub(3);
@@ -600,26 +623,32 @@ impl AgentPainter<'_> {
                     } else {
                         let mut suffix = String::new();
                         let mut ink = p.muted;
+                        let mut label_color = p.foreground;
                         if let Some(tool) = &record.tool {
                             let available =
-                                usize::from(width).saturating_sub(text_width(name).min(8) + 1);
-                            suffix = tool_suffix(tool, available);
-                            if tool.status == ToolStatus::Running {
-                                ink = WARNING;
-                                ticking |= !suffix.is_empty();
+                                usize::from(width).saturating_sub(text_width(name).min(8) + 2);
+                            suffix = tool_suffix(tool, available, expanded);
+                            match tool.status {
+                                ToolStatus::Running => {
+                                    ink = WARNING;
+                                    ticking |= !suffix.is_empty();
+                                }
+                                ToolStatus::Failed => ink = red,
+                                ToolStatus::Success if !expanded => label_color = p.muted,
+                                _ => (),
                             }
                         }
-                        let cols = width - suffix.len() as u16 - u16::from(!suffix.is_empty());
+                        let cols = width - suffix.len() as u16 - 2 * u16::from(!suffix.is_empty());
                         self.frame.text(
                             x,
                             y,
                             cols,
                             &crate::width::fit_middle(name, cols),
-                            p.foreground,
+                            label_color,
                         );
                         if !suffix.is_empty() {
                             self.frame
-                                .text(x + cols + 1, y, suffix.len() as u16, &suffix, ink);
+                                .text(x + cols + 2, y, suffix.len() as u16, &suffix, ink);
                         }
                         self.frame
                             .hit(editor.x, y, editor.cols, AgentAction::Tool(message));
@@ -993,6 +1022,7 @@ pub(crate) enum AgentAction {
     Output,
     Stop,
     Tool(usize),
+    ToolGroup(usize),
     Copy(usize),
     ContextMenu,
     Selection,
@@ -1013,14 +1043,22 @@ pub(crate) enum AgentAction {
 
 pub(crate) enum AgentLine {
     Role(usize),
+    ToolGroup(Range<usize>),
     Edit(usize),
     Text { message: usize, range: Range<usize> },
     Blank,
 }
 
+// Both keyboard navigation and line wrapping follow this same visible transcript.
+enum TranscriptItem {
+    Group(Range<usize>),
+    Message(usize),
+}
+
 // Never truncate a status or an exit code to fit a narrow panel.
-fn tool_suffix(tool: &AgentTool, available: usize) -> String {
+fn tool_suffix(tool: &AgentTool, available: usize, expanded: bool) -> String {
     let mut label = match (tool.status, tool.exit_code) {
+        (ToolStatus::Success, Some(0)) if !expanded => String::new(),
         (ToolStatus::Failed, None | Some(0)) => "failed".into(),
         (ToolStatus::Success | ToolStatus::Failed, Some(code)) => format!("exit {code}"),
         (ToolStatus::Interrupted, _) => "stopped tracking".into(),
@@ -1030,7 +1068,9 @@ fn tool_suffix(tool: &AgentTool, available: usize) -> String {
     if label.len() > available {
         return String::new();
     }
-    if let Some(ms) = tool.elapsed() {
+    if let Some(ms) = tool.elapsed()
+        && (expanded || tool.status == ToolStatus::Running || ms >= 1000)
+    {
         let seconds = ms / 1000;
         let duration = if tool.status == ToolStatus::Running {
             format!("{:02}:{:02}", seconds / 60, seconds % 60)
@@ -1054,6 +1094,23 @@ fn tool_suffix(tool: &AgentTool, available: usize) -> String {
     label
 }
 
+fn routine_action(message: &AgentMessage) -> bool {
+    message.id.is_some()
+        && message.tool.as_ref().is_some_and(|tool| {
+            tool.status == ToolStatus::Success
+                && matches!(
+                    tool.name.as_str(),
+                    "shell"
+                        | "run"
+                        | "read"
+                        | "read_file"
+                        | "search_files"
+                        | "terminal_read"
+                        | "inspect"
+                )
+        })
+}
+
 fn tool_label(message: &AgentMessage) -> &str {
     let Some(tool) = &message.tool else {
         return &message.role;
@@ -1074,7 +1131,7 @@ impl AgentLine {
         match self {
             Self::Role(_) => Some(MARKED_INDENT),
             Self::Text { message, .. } => Some(message_indent(&messages[*message])),
-            Self::Blank | Self::Edit(_) => None,
+            Self::Blank | Self::Edit(_) | Self::ToolGroup(_) => None,
         }
     }
 }
@@ -1537,7 +1594,16 @@ impl AgentPanel {
         for index in 0..session.context.basket.len() {
             actions.extend([AgentAction::Inspect(index), AgentAction::Remove(index)]);
         }
-        for (index, message) in session.model.messages.iter().enumerate().rev() {
+        let items = session.transcript(0).collect::<Vec<_>>();
+        for item in items.into_iter().rev() {
+            let index = match item {
+                TranscriptItem::Group(group) => {
+                    actions.push(AgentAction::ToolGroup(group.start));
+                    continue;
+                }
+                TranscriptItem::Message(index) => index,
+            };
+            let message = &session.model.messages[index];
             if message.role == "You" && !session.model.busy {
                 actions.push(AgentAction::Rewind(index));
             }
@@ -1671,6 +1737,7 @@ pub(crate) struct AgentSession {
     pub composer: Prompt,
     pub context: ChatContext,
     expanded_tools: HashSet<String>,
+    expanded_groups: HashSet<String>,
     changes_expanded: bool,
     pub lines: Vec<AgentLine>,
     pub columns: usize,
@@ -1899,7 +1966,7 @@ impl AgentSession {
                 self.model.messages.get(*message)?;
                 (*message, 1, self.message_text(*message), range.clone())
             }
-            AgentLine::Blank | AgentLine::Edit(_) => return None,
+            AgentLine::Blank | AgentLine::Edit(_) | AgentLine::ToolGroup(_) => return None,
         };
         text.get(range.clone())?;
         let offset = range.start;
@@ -2096,6 +2163,70 @@ impl AgentSession {
         self.composer.set_cursor(cursor, extend);
     }
 
+    fn transcript(&self, mut start: usize) -> impl Iterator<Item = TranscriptItem> + '_ {
+        self.model.messages[start..]
+            .chunk_by(|a, b| a.turn == b.turn && routine_action(a) && routine_action(b))
+            .flat_map(move |run| {
+                let mut first = start;
+                start += run.len();
+                // Keep the last two actions visible, even when the group is closed.
+                let header = (run.len() >= 5).then(|| {
+                    let group = first..start - 2;
+                    if !self.group_expanded(&group) {
+                        first = group.end;
+                    }
+                    TranscriptItem::Group(group)
+                });
+                header
+                    .into_iter()
+                    .chain((first..start).map(TranscriptItem::Message))
+            })
+    }
+
+    fn group_expanded(&self, group: &Range<usize>) -> bool {
+        let messages = &self.model.messages[group.clone()];
+        self.expanded_groups
+            .contains(messages[0].id.as_ref().unwrap())
+            || messages
+                .iter()
+                .any(|m| self.expanded_tools.contains(m.id.as_ref().unwrap()))
+    }
+
+    fn toggle_group(&mut self, index: usize, rows: usize) {
+        if self.columns == 0 {
+            return;
+        }
+        let Some((line, group)) =
+            self.lines
+                .iter()
+                .enumerate()
+                .find_map(|(line, item)| match item {
+                    AgentLine::ToolGroup(group) if group.start == index => {
+                        Some((line, group.clone()))
+                    }
+                    _ => None,
+                })
+        else {
+            return;
+        };
+        self.clear_selection();
+        let mut end = self.lines.len().saturating_sub(self.model.scroll);
+        let id = self.model.messages[index].id.as_ref().unwrap();
+        if self.group_expanded(&group) {
+            self.expanded_groups.remove(id);
+            for message in &self.model.messages[group] {
+                self.expanded_tools.remove(message.id.as_ref().unwrap());
+            }
+        } else {
+            self.expanded_groups.insert(id.clone());
+            // Tab can put the header on the last row. Reveal the actions as well.
+            end = end.max(line + rows.min(1 + group.len()));
+        }
+        let columns = std::mem::take(&mut self.columns);
+        self.layout(columns);
+        self.model.scroll = self.lines.len().saturating_sub(end);
+    }
+
     fn toggle_tool(&mut self, index: usize) {
         self.clear_selection();
         let Some(id) = self.model.messages.get(index).and_then(|m| m.id.as_ref()) else {
@@ -2243,16 +2374,26 @@ impl AgentSession {
         } else {
             lines.clear();
             let messages = &self.model.messages;
-            self.expanded_tools.retain(|id| {
+            let present = |id: &String| {
                 messages
                     .iter()
                     .any(|message| message.id.as_ref() == Some(id))
-            });
+            };
+            self.expanded_tools.retain(present);
+            self.expanded_groups.retain(present);
         }
         let first = append.map_or(0, |_| self.model.messages.len() - 1);
         let offset = append.map_or(0, |(_, offset)| offset);
         let label = text_width(REWIND_LABEL);
-        for (index, message) in self.model.messages.iter().enumerate().skip(first) {
+        for item in self.transcript(first) {
+            let index = match item {
+                TranscriptItem::Group(group) => {
+                    lines.push(AgentLine::ToolGroup(group));
+                    continue;
+                }
+                TranscriptItem::Message(index) => index,
+            };
+            let message = &self.model.messages[index];
             let tool = message.id.as_ref();
             if let Some(id) = tool {
                 lines.push(AgentLine::Role(index));
@@ -2297,6 +2438,9 @@ impl AgentSession {
         if let Some((anchor, gap)) = anchor {
             let found = self.lines.iter().position(|line| match line {
                 AgentLine::Role(message) => *message == anchor.message && anchor.part == 0,
+                AgentLine::ToolGroup(group) => {
+                    group.contains(&anchor.message) && !self.group_expanded(group)
+                }
                 AgentLine::Text { message, range } => {
                     *message == anchor.message
                         && anchor.part == 1
@@ -2370,6 +2514,9 @@ impl Ui {
         };
         let session = self.agent.active_mut();
         let line = match next {
+            AgentAction::ToolGroup(index) => session.lines.iter().position(
+                |line| matches!(line, AgentLine::ToolGroup(group) if group.start == index),
+            ),
             AgentAction::Tool(index) => session
                 .lines
                 .iter()
@@ -2534,6 +2681,10 @@ impl Ui {
                     session.edited = true;
                 }
                 self.agent.keyboard = AgentAction::ContextMenu;
+            }
+            AgentAction::ToolGroup(index) => {
+                let rows = usize::from(self.agent.chat.rows);
+                self.agent.active_mut().toggle_group(index, rows);
             }
             AgentAction::Tool(index) => {
                 self.focus = Focus::Output;
@@ -2805,6 +2956,7 @@ impl Ui {
                     action,
                     AgentAction::Copy(_)
                         | AgentAction::Tool(_)
+                        | AgentAction::ToolGroup(_)
                         | AgentAction::Rewind(_)
                         | AgentAction::EditDiff(_)
                 )
@@ -3288,15 +3440,12 @@ mod tests {
             Some(AgentRequest::Send(send)) if send.basket.len() == 1));
     }
 
-    #[test]
-    fn tool_rows_stay_together_and_leave_room_for_command_names() {
-        let mut ui = Ui::new().unwrap();
-        ui.toggle_agent();
-        let command = |name: &str, code: Option<i32>| AgentMessage {
+    fn command(name: &str, code: Option<i32>) -> AgentMessage {
+        AgentMessage {
             tool: Some(AgentTool {
                 name: "run".into(),
                 label: name.into(),
-                status: if code == Some(127) {
+                status: if code.is_some_and(|n| n != 0) {
                     ToolStatus::Failed
                 } else {
                     ToolStatus::Success
@@ -3306,7 +3455,13 @@ mod tests {
                 sampled_at: Instant::now(),
             }),
             ..message(1, "Tool", "details", Some(name))
-        };
+        }
+    }
+
+    #[test]
+    fn tool_rows_stay_together_and_leave_room_for_command_names() {
+        let mut ui = Ui::new().unwrap();
+        ui.toggle_agent();
         ui.agent.active_mut().model.messages = vec![
             message(1, "You", "check", None),
             command("inspect", None),
@@ -3336,8 +3491,8 @@ mod tests {
         assert!(rows[1].is_empty());
         assert!(rows[2].starts_with("▎ check"));
         assert_eq!(rows[4], "● inspect");
-        assert!(rows[5].starts_with("● cargo test") && rows[5].ends_with("exit 0 0.7s"));
-        assert!(rows[6].starts_with("● missing") && rows[6].ends_with("exit 127 0.7s"));
+        assert_eq!(rows[5], "● cargo test");
+        assert!(rows[6].starts_with("● missing") && rows[6].ends_with("exit 127"));
         assert!(rows[7].is_empty());
         assert_eq!(rows[8], "done");
         let session = ui.agent.active_mut();
@@ -3350,11 +3505,84 @@ mod tests {
         session.toggle_tool(2);
         let expanded = paint(&mut ui, 38);
         assert!(expanded[5].starts_with("▾ cargo test"));
+        assert!(expanded[5].ends_with("exit 0 0.7s"));
         assert_eq!(expanded[6], "details");
         ui.agent.active_mut().toggle_tool(2);
         let narrow = paint(&mut ui, 17);
         assert_eq!(narrow[6], "● missing");
         assert!(narrow[5].starts_with("● cargo"));
+    }
+
+    #[test]
+    fn grouped_tools_reveal_details_and_keep_navigation_on_visible_rows() {
+        let mut panel = AgentPanel::default();
+        let session = panel.active_mut();
+        session.model.messages = (0..8)
+            .map(|i| command(&format!("cmd {i}"), Some(0)))
+            .collect();
+        session.layout(32);
+        assert!(matches!(session.lines.as_slice(), [
+            AgentLine::ToolGroup(group), AgentLine::Role(6), AgentLine::Role(7), AgentLine::Blank
+        ] if *group == (0..6)));
+        let controls = panel.controls();
+        assert!(controls.contains(&AgentAction::ToolGroup(0)));
+        assert!(!controls.contains(&AgentAction::Tool(5)));
+        assert!(controls.contains(&AgentAction::Tool(6)));
+
+        let session = panel.active_mut();
+        session.reveal(0);
+        session.toggle_group(0, 4);
+        assert_eq!(session.lines.len() - session.model.scroll, 4);
+        assert!(panel.controls().contains(&AgentAction::Tool(5)));
+        let session = panel.active_mut();
+        session.toggle_tool(5);
+        session.layout(32);
+        assert!(session.line_of(5).is_some());
+        session.toggle_group(0, 4);
+        assert!(session.line_of(5).is_none());
+
+        // An expanded command moves into the earlier group as more results arrive.
+        session.toggle_tool(6);
+        session.model.messages.push(command("cmd 8", Some(0)));
+        session.layout(32);
+        assert!(session.line_of(6).is_some());
+        assert_eq!(session.model.messages.len(), 9);
+    }
+
+    #[test]
+    fn tool_groups_do_not_cross_progress_failures_writes_or_turns() {
+        let mut session = AgentSession::default();
+        let mut write = command("write", None);
+        write.tool.as_mut().unwrap().name = "edit_file".into();
+        let mut running = command("building", None);
+        running.tool.as_mut().unwrap().status = ToolStatus::Running;
+        let mut messages = Vec::new();
+        for boundary in [
+            message(1, "Agent", "Checking the export", None),
+            command("diff", Some(1)),
+            write,
+            running,
+        ] {
+            for _ in 0..4 {
+                messages.push(command(&format!("step {}", messages.len()), Some(0)));
+            }
+            messages.push(boundary);
+        }
+        for turn in [1, 2] {
+            for _ in 0..4 {
+                let mut action = command(&format!("step {}", messages.len()), Some(0));
+                action.turn = turn;
+                messages.push(action);
+            }
+        }
+        session.model.messages = messages;
+        session.layout(32);
+        assert!(
+            !session
+                .lines
+                .iter()
+                .any(|line| matches!(line, AgentLine::ToolGroup(_)))
+        );
     }
 
     #[test]
@@ -3616,6 +3844,7 @@ mod tests {
                 .iter()
                 .map(|line| match line {
                     AgentLine::Role(message) => ('r', *message, 0..0),
+                    AgentLine::ToolGroup(group) => ('g', group.start, group.clone()),
                     AgentLine::Text { message, range } => ('t', *message, range.clone()),
                     AgentLine::Blank => ('b', 0, 0..0),
                     AgentLine::Edit(index) => ('e', *index, 0..0),

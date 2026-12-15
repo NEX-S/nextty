@@ -1429,6 +1429,9 @@ impl Session {
             self.profile.instructions,
             serde_json::to_string(&self.profile.skills)?
         );
+        if self.workspace.is_some() {
+            instructions.push_str("\nFor multi-step work, give a one-sentence public progress update in the user's language before the first batch of tools, at milestones or changes of approach, and after several silent actions. State a concrete finding or the next step, not private reasoning or a play-by-play. Include the update as text alongside the next tool calls in the same response; text alone ends the turn.");
+        }
         // Only a completed drive puts the state back. After interruption or
         // rewind the next drive reconstructs it from committed events.
         let cached = self.replay.lock().await.take();
