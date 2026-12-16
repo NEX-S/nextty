@@ -197,20 +197,16 @@ fn agent_cli(
     if task.trim().is_empty() && resume.is_none() {
         return Err(io::Error::other(AGENT_USAGE));
     }
-    let config = Config::load(config_path)?;
-    let options = nextty_agent_core::Options {
-        root: directory.map_or_else(std::env::current_dir, Ok)?,
-        profile: profile.or_else(|| {
-            (resume.is_none() && !config.agent_profile.is_empty()).then_some(config.agent_profile)
-        }),
-        resume,
-        base_url: (!config.agent_base_url.is_empty()).then_some(config.agent_base_url),
-        key_file: config.agent_key_file,
-        max_retries: config.agent_max_retries,
-        auto_compact_tokens: Some(config.agent_auto_compact_tokens),
-        settings: nextty_agent_core::ModelSettings::configured(&config.agent_model),
-        ..Default::default()
-    };
+    let config = Config::load(config_path)?.agent;
+    let root = directory.map_or_else(std::env::current_dir, Ok)?;
+    let mut options = config.options(
+        root,
+        nextty_agent_core::ModelSettings::configured(&config.model),
+    );
+    if profile.is_some() || resume.is_some() {
+        options.profile = profile;
+    }
+    options.resume = resume;
     nextty_agent_core::cli(options, task, effort).map_err(|e| io::Error::other(format!("{e:#}")))
 }
 

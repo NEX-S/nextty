@@ -59,10 +59,10 @@ fn slow_owner_can_resume_a_burst_or_abort_with_a_receipt_outstanding() {
     }
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let config = Config {
-        agent_base_url: format!("http://{}", listener.local_addr().unwrap()),
-        agent_max_retries: 0,
-        ..Config::default()
+    let config = AgentConfig {
+        base_url: Some(format!("http://{}", listener.local_addr().unwrap())),
+        max_retries: 0,
+        ..AgentConfig::default()
     };
     let root = std::env::current_dir().unwrap();
     let send = crate::workspace::AgentSend {

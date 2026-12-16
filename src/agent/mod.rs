@@ -6,7 +6,7 @@ pub mod owner;
 pub(crate) mod panel;
 
 use crate::agent::harness::{Event, Harness, MAX_READ_WAIT, Tool, ToolRequest};
-use crate::config::Config;
+use crate::config::AgentConfig;
 use crate::context::ContextItem;
 use crate::workspace::{
     Action, AgentChange, AgentMessage, AgentModelPatch, AgentRecovery, AgentRequest, AgentSend,
@@ -134,7 +134,7 @@ impl Agent {
     }
 
     /// Handles a frontend request; a failure is reported in the transcript.
-    fn request(&mut self, request: AgentRequest, config: &Config, client: &mut Client) {
+    fn request(&mut self, request: AgentRequest, config: &AgentConfig, client: &mut Client) {
         self.dirty = true;
         let result = (|| {
             if let AgentRequest::Send(send) = &request
@@ -167,7 +167,7 @@ impl Agent {
         self.trim();
     }
 
-    fn send(&mut self, send: &AgentSend, config: &Config, client: &Client) -> io::Result<()> {
+    fn send(&mut self, send: &AgentSend, config: &AgentConfig, client: &Client) -> io::Result<()> {
         if self.submitting.is_some()
             || self.configuring
             || self.stopping

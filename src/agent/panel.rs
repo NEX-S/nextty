@@ -2958,7 +2958,7 @@ impl Ui {
                         changed |= session.recover(recovery);
                     }
                 }
-                AgentEvent::Start => crate::agent::owner::spawn(client, config)?,
+                AgentEvent::Start => crate::agent::owner::spawn(client, &config.agent)?,
                 AgentEvent::Ready => agent.remote = RemoteState::Ready,
                 AgentEvent::Request(_) => unreachable!("owner event"),
             }

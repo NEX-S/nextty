@@ -19,7 +19,6 @@ pub use session::{Session, ToolStatus, Update, requests_swarm};
 
 pub const DEFAULT_AUTO_COMPACT_TOKENS: u64 = 800_000;
 
-#[derive(Default)]
 pub struct Options {
     pub root: PathBuf,
     pub profile: Option<String>,
@@ -27,7 +26,7 @@ pub struct Options {
     pub base_url: Option<String>,
     pub key_file: Option<PathBuf>,
     pub max_retries: u8,
-    pub auto_compact_tokens: Option<u64>,
+    pub auto_compact_tokens: u64,
     pub settings: ModelSettings,
     pub remote: Option<String>,
     pub workspace: Option<WorkspaceTools>,

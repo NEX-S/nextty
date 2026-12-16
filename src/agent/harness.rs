@@ -1,4 +1,4 @@
-use crate::config::Config;
+use crate::config::AgentConfig;
 use crate::workspace::{AgentTool, ToolStatus};
 use nextty_agent_core::{ModelSettings, Options, Session, ToolCall, Update, WorkspaceTools};
 use serde_json::{Value, json};
@@ -208,31 +208,24 @@ pub(crate) struct Harness {
 }
 impl Harness {
     pub fn start(
-        config: &Config,
+        config: &AgentConfig,
         root: &Path,
         remote: Option<&str>,
         settings: ModelSettings,
     ) -> io::Result<Self> {
         let root = root.to_path_buf();
-        let configured = |s: &String| (!s.is_empty()).then(|| s.clone());
         // One outstanding submission plus its stop signal.
         let (submit, commands) = mpsc::channel(2);
         let (calls, incoming) = mpsc::unbounded_channel();
-        let options = Options {
-            root: root.clone(),
-            remote: remote.map(str::to_owned),
-            profile: configured(&config.agent_profile).filter(|_| remote.is_none()),
-            base_url: configured(&config.agent_base_url),
-            key_file: config.agent_key_file.clone(),
-            max_retries: config.agent_max_retries,
-            auto_compact_tokens: Some(config.agent_auto_compact_tokens),
-            settings,
-            workspace: Some(WorkspaceTools {
-                schemas: serde_json::from_str(TOOLS)?,
-                calls,
-            }),
-            ..Options::default()
-        };
+        let mut options = config.options(root.clone(), settings);
+        if let Some(target) = remote {
+            options.remote = Some(target.to_owned());
+            options.profile = None;
+        }
+        options.workspace = Some(WorkspaceTools {
+            schemas: serde_json::from_str(TOOLS)?,
+            calls,
+        });
         let events = Arc::new(Events {
             fd: crate::sys::new()?,
             queue: Mutex::default(),

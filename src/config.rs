@@ -1,3 +1,5 @@
+use nextty_agent_core::{ModelSettings, Options};
+use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
     io::{self, ErrorKind},
@@ -20,12 +22,47 @@ pub struct Config {
     pub tab_bar_opacity: f32,
     pub tab_style: TabStyle,
     pub history_limit_bytes: u64,
-    pub agent_base_url: String,
-    pub agent_key_file: Option<PathBuf>,
-    pub agent_model: String,
-    pub agent_profile: String,
-    pub agent_max_retries: u8,
-    pub agent_auto_compact_tokens: u64,
+    pub agent: AgentConfig,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentConfig {
+    pub base_url: Option<String>,
+    pub key_file: Option<PathBuf>,
+    pub model: String,
+    pub profile: Option<String>,
+    pub max_retries: u8,
+    pub auto_compact_tokens: u64,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            base_url: None,
+            key_file: None,
+            model: String::new(),
+            profile: None,
+            max_retries: 3,
+            auto_compact_tokens: nextty_agent_core::DEFAULT_AUTO_COMPACT_TOKENS,
+        }
+    }
+}
+
+impl AgentConfig {
+    pub fn options(&self, root: PathBuf, settings: ModelSettings) -> Options {
+        Options {
+            root,
+            profile: self.profile.clone(),
+            base_url: self.base_url.clone(),
+            key_file: self.key_file.clone(),
+            max_retries: self.max_retries,
+            auto_compact_tokens: self.auto_compact_tokens,
+            settings,
+            remote: None,
+            resume: None,
+            workspace: None,
+        }
+    }
 }
 
 impl Default for Config {
@@ -39,12 +76,7 @@ impl Default for Config {
             tab_bar_opacity: 0.7,
             tab_style: TabStyle::Angled,
             history_limit_bytes: 1 << 30,
-            agent_base_url: String::new(),
-            agent_key_file: None,
-            agent_model: String::new(),
-            agent_profile: String::new(),
-            agent_max_retries: 3,
-            agent_auto_compact_tokens: nextty_agent_core::DEFAULT_AUTO_COMPACT_TOKENS,
+            agent: AgentConfig::default(),
         }
     }
 }
@@ -128,18 +160,19 @@ impl Config {
                 Err(io::Error::other("expected a quoted string"))
             }
         };
+        let optional = || string().map(|s| (!s.is_empty()).then(|| s.to_owned()));
         match key {
             "font_family" => self.font_family = string()?.to_owned().into(),
-            "agent_base_url" => self.agent_base_url = string()?.to_owned(),
+            "agent_base_url" => self.agent.base_url = optional()?,
             "agent_key_file" => {
                 let path = PathBuf::from(string()?);
                 if !path.is_absolute() {
                     return Err(io::Error::other("agent_key_file must be an absolute path"));
                 }
-                self.agent_key_file = Some(path);
+                self.agent.key_file = Some(path);
             }
-            "agent_model" => self.agent_model = string()?.to_owned(),
-            "agent_profile" => self.agent_profile = string()?.to_owned(),
+            "agent_model" => self.agent.model = string()?.to_owned(),
+            "agent_profile" => self.agent.profile = optional()?,
             "agent_auto_compact_tokens" => {
                 let tokens = number(key, value)?;
                 if quoted || tokens == 0 {
@@ -147,7 +180,7 @@ impl Config {
                         "agent_auto_compact_tokens must be a positive integer",
                     ));
                 }
-                self.agent_auto_compact_tokens = tokens;
+                self.agent.auto_compact_tokens = tokens;
             }
             "agent_max_retries" => {
                 let retries = number(key, value)?;
@@ -156,12 +189,7 @@ impl Config {
                         "agent_max_retries must be an integer from 0 to 10",
                     ));
                 }
-                self.agent_max_retries = retries;
-            }
-            // Old Messages endpoints are not Responses endpoints. Existing terminal configs
-            // still load, but no credential or request is ever sent to a legacy endpoint.
-            "base_url" | "model" => {
-                string()?;
+                self.agent.max_retries = retries;
             }
             "font_size_px" => self.font_size_px = number(key, value)?,
             "background_opacity" => self.background_opacity = number(key, value)?,
@@ -218,13 +246,13 @@ mod tests {
         assert_eq!(config.font_family, "mono space");
         assert_eq!(config.foreground, 0xabcdef);
         assert_eq!(config.background, Config::default().background);
-        assert_eq!(config.agent_base_url, "https://example.test/#fragment");
-        assert!(
-            Config::parse("base_url = 'https://legacy.example'\nmodel = 'old'")
-                .unwrap()
-                .agent_base_url
-                .is_empty()
+        assert_eq!(
+            config.agent.base_url.as_deref(),
+            Some("https://example.test/#fragment")
         );
+        for key in ["base_url", "model"] {
+            assert!(Config::parse(&format!("{key} = 'old'")).is_err());
+        }
         assert_eq!(config.font_size_px, 20.);
         assert_eq!(config.history_limit_bytes, 1000);
     }
@@ -232,8 +260,8 @@ mod tests {
     #[test]
     fn context_threshold_is_a_positive_token_count() {
         let config = Config::parse("agent_auto_compact_tokens = 48_000").unwrap();
-        assert_eq!(Config::default().agent_auto_compact_tokens, 800_000);
-        assert_eq!(config.agent_auto_compact_tokens, 48_000);
+        assert_eq!(Config::default().agent.auto_compact_tokens, 800_000);
+        assert_eq!(config.agent.auto_compact_tokens, 48_000);
         for value in ["0", "-1", "0.5", "'800000'", "800k"] {
             assert!(Config::parse(&format!("agent_auto_compact_tokens = {value}")).is_err());
         }
@@ -241,10 +269,10 @@ mod tests {
 
     #[test]
     fn retries_are_optional_and_bounded() {
-        assert_eq!(Config::default().agent_max_retries, 3);
+        assert_eq!(Config::default().agent.max_retries, 3);
         for value in [0, 1, 10] {
             let config = Config::parse(&format!("agent_max_retries = {value}")).unwrap();
-            assert_eq!(config.agent_max_retries, value);
+            assert_eq!(config.agent.max_retries, value);
         }
         for value in ["-1", "11", "1.5", "'2'"] {
             assert!(Config::parse(&format!("agent_max_retries = {value}")).is_err());

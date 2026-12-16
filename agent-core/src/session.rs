@@ -1275,7 +1275,7 @@ impl Session {
             profile,
             workspace,
             model,
-            auto_compact_tokens: auto_compact_tokens.unwrap_or(crate::DEFAULT_AUTO_COMPACT_TOKENS),
+            auto_compact_tokens,
             events,
             replay: Arc::new(Mutex::new(Some(history.replay))),
         })

@@ -1,5 +1,5 @@
 use crate::agent::Agent;
-use crate::config::Config;
+use crate::config::AgentConfig;
 use crate::workspace::{Action, AgentEvent, AgentRequest, Client, ClientEndpoint, Response};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
@@ -12,24 +12,14 @@ use std::time::{Duration, Instant};
 struct OwnerInit {
     endpoint: ClientEndpoint,
     name: String,
-    agent_base_url: String,
-    agent_key_file: Option<std::path::PathBuf>,
-    agent_model: String,
-    agent_profile: String,
-    agent_max_retries: u8,
-    agent_auto_compact_tokens: u64,
+    config: AgentConfig,
 }
 
-pub(crate) fn spawn(client: &Client, config: &Config) -> io::Result<()> {
+pub(crate) fn spawn(client: &Client, config: &AgentConfig) -> io::Result<()> {
     let init = OwnerInit {
         endpoint: client.endpoint().clone(),
         name: client.snapshot().unwrap().name.clone(),
-        agent_base_url: config.agent_base_url.clone(),
-        agent_key_file: config.agent_key_file.clone(),
-        agent_model: config.agent_model.clone(),
-        agent_profile: config.agent_profile.clone(),
-        agent_max_retries: config.agent_max_retries,
-        agent_auto_compact_tokens: config.agent_auto_compact_tokens,
+        config: config.clone(),
     };
     // Keep using the running binary even if an upgrade has unlinked it.
     let mut command = Command::new("/proc/self/exe");
@@ -52,12 +42,7 @@ pub fn run() -> io::Result<()> {
     let OwnerInit {
         endpoint,
         name,
-        agent_base_url,
-        agent_key_file,
-        agent_model,
-        agent_profile,
-        agent_max_retries,
-        agent_auto_compact_tokens,
+        config,
     } = postcard::from_bytes(&bytes).map_err(io::Error::other)?;
     let mut client = match endpoint {
         ClientEndpoint::Local(path) => Client::connect(&path)?,
@@ -70,15 +55,6 @@ pub fn run() -> io::Result<()> {
             command.args(args.into_iter().map(OsString::from_vec));
             Client::connect_remote(command, target)?
         }
-    };
-    let config = Config {
-        agent_base_url,
-        agent_key_file,
-        agent_model,
-        agent_profile,
-        agent_max_retries,
-        agent_auto_compact_tokens,
-        ..Config::default()
     };
     client.send(Action::AgentAttach { name })?;
     client.flush()?;
@@ -141,7 +117,7 @@ pub fn run() -> io::Result<()> {
                             agents.push(Agent {
                                 id: draft.id,
                                 settings: nextty_agent_core::ModelSettings::configured(
-                                    &config.agent_model,
+                                    &config.model,
                                 ),
                                 ..Agent::default()
                             });
@@ -322,13 +298,13 @@ mod tests {
         };
         let mut agent = Agent::default();
         let request = AgentRequest::Send(send("inspect this"));
-        agent.request(request, &Config::default(), &mut client);
+        agent.request(request, &AgentConfig::default(), &mut client);
         recovered(&mut client, "inspect this");
         assert_eq!(agent.messages[0].role, "Error");
         assert!(!agent.busy && agent.sent_context.is_empty());
         agent.pending_send = Some(send("queued draft"));
         let abort = AgentRequest::Abort { session: 0 };
-        agent.request(abort, &Config::default(), &mut client);
+        agent.request(abort, &AgentConfig::default(), &mut client);
         recovered(&mut client, "queued draft");
         assert!(agent.pending_send.is_none());
     }
