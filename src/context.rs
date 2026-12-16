@@ -39,6 +39,22 @@ pub(crate) fn object_at(screen: &Screen, point: Point) -> Option<Object> {
     if current.cells[point.column].flags.contains(Flags::HIDDEN) {
         return None;
     }
+    // An OSC 8 label can be arbitrary text, including spaces or part of a long URL.
+    if let Some(target) = current.hyperlink(point.column) {
+        let linked = |column| current.hyperlink(column) == Some(target);
+        let mut start = point;
+        let mut end = point;
+        while start.column > 0 && linked(start.column - 1) {
+            start.column -= 1;
+        }
+        while end.column + 1 < current.used() && linked(end.column + 1) {
+            end.column += 1;
+        }
+        return Some(Object {
+            range: SelectionRange { start, end },
+            text: target.to_string(),
+        });
+    }
     // The characters of the soft-wrapped line around the point.
     let mut line = point.line;
     while row(line - 1).is_some_and(|row| row.wrapped) {
@@ -253,6 +269,45 @@ mod tests {
             );
         }
         start..end
+    }
+
+    #[test]
+    fn explicit_links_take_precedence_over_labels_and_hard_line_breaks() {
+        let url = "https://host/a;b?x=1&y=2";
+        let text = format!(
+            "\x1b[?1049h\x1b]8;id=a;{url}\x07https://host\x1b]8;;\x07\r\n\
+             \x1b]8;id=b;{url}\x07/a;b?x=1&y=2\x1b]8;;\x07\r\n\
+             \x1b]8;;{url}\x1b\\点\x1b[m here\x1b]8;;\x1b\\ done"
+        );
+        let (_, screen) = screen(12, 4, &text);
+        for (line, column) in [(0, 7), (1, 8), (2, 1), (2, 2), (2, 6)] {
+            let link = object_at(&screen, Point { line, column }).unwrap();
+            assert_eq!(link.text, url);
+        }
+        assert!(object_at(&screen, Point { line: 2, column: 9 }).is_none());
+        assert_eq!(
+            snapshot(&screen, None).text,
+            "https://host\n/a;b?x=1&y=2\n点 here done\n"
+        );
+    }
+
+    #[test]
+    fn hyperlink_overwrites_do_not_leave_an_old_target() {
+        let (_, screen) = screen(
+            40,
+            2,
+            concat!(
+                "\x1b]8;;file:///tmp/a%20b.rs\x07main.rs\x1b]8;;\x07",
+                "\x1b[3G!\x1b[6G\x1b[K",
+                "\r\n\x1b]8;;javascript:invalid\x07plain\x1b]8;;\x07"
+            ),
+        );
+        let link = object_at(&screen, Point::default()).unwrap();
+        assert_eq!(link.text, "file:///tmp/a%20b.rs");
+        assert_eq!(link.range.end.column, 1);
+        for (line, column) in [(0, 2), (0, 5), (1, 1)] {
+            assert!(object_at(&screen, Point { line, column }).is_none());
+        }
     }
 
     #[test]

@@ -1079,15 +1079,22 @@ fn write_row(bytes: &mut Vec<u8>, row: &Row) {
             runs += 1;
         }
     }
-    for (column, extra) in extras {
-        bytes.extend_from_slice(&(*column as u16).to_le_bytes());
+    for (column, count, extra) in row.extra_runs() {
+        bytes.extend_from_slice(&column.to_le_bytes());
         bytes.extend_from_slice(&(extra.zerowidth.len() as u32).to_le_bytes());
         for c in &extra.zerowidth {
             bytes.extend_from_slice(&(*c as u32).to_le_bytes());
         }
-        bytes.push(u8::from(extra.underline_color.is_some()));
+        bytes.push(
+            u8::from(extra.underline_color.is_some()) | (u8::from(extra.hyperlink.is_some()) << 1),
+        );
         if let Some(color) = extra.underline_color {
             bytes.extend_from_slice(&color_bytes(color));
+        }
+        if let Some(target) = &extra.hyperlink {
+            bytes.extend_from_slice(&count.to_le_bytes());
+            bytes.extend_from_slice(&(target.len() as u16).to_le_bytes());
+            bytes.extend_from_slice(target.as_bytes());
         }
     }
     let length = (bytes.len() - header - 4) as u32;
@@ -1165,22 +1172,28 @@ fn decode(body: &[u8], cells: &mut [Cell], stored: usize, count: usize) -> Vec<(
     for cell in &mut cells[column..stored] {
         cell.c = next();
     }
-    (0..count)
-        .map(|_| {
-            let column = usize::from(bytes.u16());
-            let zerowidth = (0..bytes.u32())
-                .map(|_| char::from_u32(bytes.u32()).unwrap())
-                .collect();
-            let underline_color = (bytes.take(1)[0] != 0).then(|| bytes.color());
-            (
-                column,
-                Extra {
-                    zerowidth,
-                    underline_color,
-                },
-            )
-        })
-        .collect()
+    let mut extras = Vec::with_capacity(count);
+    while extras.len() < count {
+        let column = usize::from(bytes.u16());
+        let zerowidth = (0..bytes.u32())
+            .map(|_| char::from_u32(bytes.u32()).unwrap())
+            .collect();
+        let flags = bytes.take(1)[0];
+        let underline_color = (flags & 1 != 0).then(|| bytes.color());
+        let mut length = 1;
+        let hyperlink = (flags & 2 != 0).then(|| {
+            length = usize::from(bytes.u16());
+            let size = usize::from(bytes.u16());
+            Arc::from(std::str::from_utf8(bytes.take(size)).unwrap())
+        });
+        let extra = Extra {
+            zerowidth,
+            underline_color,
+            hyperlink,
+        };
+        extras.extend((column..).zip(std::iter::repeat_n(extra, length)));
+    }
+    extras
 }
 
 #[cfg(test)]
@@ -1377,6 +1390,7 @@ pub(crate) mod tests {
             Extra {
                 zerowidth: vec!['\u{301}'].into(),
                 underline_color: Some(Color::Indexed(17)),
+                ..Extra::default()
             },
         ));
         rows[0].extras.extend([
@@ -1385,6 +1399,7 @@ pub(crate) mod tests {
                 Extra {
                     zerowidth: vec!['\u{301}', '\u{308}', '\u{327}', '\u{20dd}', '\u{20de}'].into(),
                     underline_color: None,
+                    ..Extra::default()
                 },
             ),
             (
@@ -1392,6 +1407,7 @@ pub(crate) mod tests {
                 Extra {
                     zerowidth: Vec::new().into(),
                     underline_color: Some(Color::Indexed(42)),
+                    ..Extra::default()
                 },
             ),
         ]);
@@ -1545,6 +1561,7 @@ pub(crate) mod tests {
             Extra {
                 zerowidth: vec!['\u{301}'].into(),
                 underline_color: Some(Color::Indexed(17)),
+                ..Extra::default()
             },
         ));
         rows[1200].wrapped = true;

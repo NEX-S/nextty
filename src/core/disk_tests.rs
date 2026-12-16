@@ -110,7 +110,11 @@ fn styled_history_pages_from_disk_and_cross_boundary_copy_is_exact() {
     let mut core = disk_core(20, 4, 8 * MIB);
     let mut parser = Parser::new();
     let source = (0..600)
-        .map(|i| format!("\x1b[31m{i:04}中\u{301}\x1b[0m\r\n"))
+        .map(|i| {
+            format!(
+                "\x1b]8;;https://example.test/{i}\x07\x1b[31m{i:04}中\u{301}\x1b[0m\x1b]8;;\x07\r\n"
+            )
+        })
         .collect::<String>();
     feed(&mut core, &mut parser, source.as_bytes());
     assert_eq!(core.history_size(), 597);
@@ -118,6 +122,7 @@ fn styled_history_pages_from_disk_and_cross_boundary_copy_is_exact() {
     settle(&mut core);
     assert_eq!(core.row(0).cells[0].c, '0');
     assert_eq!(core.row(0).cells[4].c, '中');
+    assert_eq!(core.row(0).hyperlink(5), Some("https://example.test/0"));
     assert_eq!(
         core.row(0).extra(4).unwrap().zerowidth.as_slice(),
         &['\u{301}']

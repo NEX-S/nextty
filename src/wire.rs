@@ -15,8 +15,8 @@ const MAX_FRAME: usize = 32 * 1024 * 1024;
 /// Input and copies travel in frames of at most this many bytes.
 const CHUNK: usize = 65536;
 /// Bump both for wire changes, only the bridge version for SSH-only changes.
-pub(crate) const SERVER_VERSION: u8 = 35;
-pub(crate) const BRIDGE_VERSION: u8 = 36;
+pub(crate) const SERVER_VERSION: u8 = 36;
+pub(crate) const BRIDGE_VERSION: u8 = 37;
 pub(crate) const HELLO: [u8; 5] = [1, 0, 0, 0, BRIDGE_VERSION];
 
 /// The daemon encodes `State` from borrowed data, so a frame needs no per-client copy.
@@ -427,7 +427,15 @@ struct WireRow<T> {
     used: u16,
     text: T,
     runs: Vec<(u16, Color, Color, u16)>,
-    extras: Vec<(u16, T, Option<Color>)>,
+    extras: Vec<WireExtra<T>>,
+}
+#[derive(Serialize, Deserialize)]
+struct WireExtra<T> {
+    column: u16,
+    count: u16,
+    zerowidth: T,
+    underline_color: Option<Color>,
+    hyperlink: Option<T>,
 }
 #[derive(Serialize, Deserialize)]
 struct WireUpdate<P, R, S> {
@@ -455,14 +463,13 @@ impl Serialize for Row {
                 .map(|run| (run.len() as u16, run[0].fg, run[0].bg, run[0].flags.bits()))
                 .collect(),
             extras: self
-                .extras()
-                .iter()
-                .map(|(column, extra)| {
-                    (
-                        *column as u16,
-                        extra.zerowidth.iter().collect(),
-                        extra.underline_color,
-                    )
+                .extra_runs()
+                .map(|(column, count, extra)| WireExtra {
+                    column,
+                    count,
+                    zerowidth: extra.zerowidth.iter().collect(),
+                    underline_color: extra.underline_color,
+                    hyperlink: extra.hyperlink.as_deref().map(str::to_owned),
                 })
                 .collect(),
         }
@@ -510,14 +517,16 @@ impl<'de> Deserialize<'de> for Update {
             }
             cells.resize(columns, Cell::default());
             let extras = (row.extras.into_iter())
-                .map(|(column, text, underline_color)| {
-                    let zerowidth = text.chars().collect();
+                .flat_map(|run| {
                     let extra = Extra {
-                        zerowidth,
-                        underline_color,
+                        zerowidth: run.zerowidth.chars().collect(),
+                        underline_color: run.underline_color,
+                        hyperlink: run.hyperlink.map(Into::into),
                     };
-                    (usize::from(column), extra)
+                    (usize::from(run.column)..)
+                        .zip(std::iter::repeat_n(extra, usize::from(run.count)))
                 })
+                .take(columns)
                 .collect();
             let used = usize::from(row.used);
             let index = usize::from(index);
@@ -637,7 +646,7 @@ mod tests {
         let mut parser = crate::vt::Parser::new();
         parser.advance(
             &mut core,
-            "\x1b[1;31mA中e\u{301}\x1b[0m plain\r\n\x1b[1;4]\x1b]133;P;1\x07".as_bytes(),
+            "\x1b]8;;https://example.test/docs\x07\x1b[1;31mA中e\u{301}\x1b[0m plain\x1b]8;;\x07\r\n\x1b[1;4]\x1b]133;P;1\x07".as_bytes(),
         );
         for column in 0..2000 {
             parser.advance(
@@ -649,6 +658,10 @@ mod tests {
         let mut bytes = Vec::new();
         encode(&original, &mut bytes).unwrap();
         let decoded: Update = decode(&bytes[4..]).unwrap();
+        assert_eq!(
+            decoded.rows[0].1.hyperlink(8),
+            Some("https://example.test/docs")
+        );
         assert_eq!(decoded.rows.len(), original.rows.len());
         for ((_, left), (_, right)) in original.rows.iter().zip(&decoded.rows) {
             assert_eq!(left.cells, right.cells);

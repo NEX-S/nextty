@@ -314,6 +314,7 @@ pub struct Extra {
     // Four chars fit inline without enlarging the container on 64-bit targets.
     pub zerowidth: smallvec::SmallVec<[char; 4]>,
     pub underline_color: Option<Color>,
+    pub hyperlink: Option<Arc<str>>,
 }
 
 #[derive(Clone, Debug)]
@@ -376,6 +377,30 @@ impl Row {
     }
     pub fn extras(&self) -> &[(usize, Extra)] {
         &self.extras
+    }
+
+    // A long OSC 8 target is shared by the label's cells. Store it once per run on
+    // disk and in workspace frames, rather than once per displayed character.
+    pub(crate) fn extra_runs(&self) -> impl Iterator<Item = (u16, u16, &Extra)> {
+        self.extras
+            .chunk_by(|(a, left), (b, right)| {
+                *a + 1 == *b
+                    && left.zerowidth.is_empty()
+                    && right.zerowidth.is_empty()
+                    && left.underline_color == right.underline_color
+                    && matches!((&left.hyperlink, &right.hyperlink), (Some(l), Some(r)) if Arc::ptr_eq(l, r))
+            })
+            .map(|run| (run[0].0 as u16, run.len() as u16, &run[0].1))
+    }
+
+    pub(crate) fn hyperlink(&self, column: usize) -> Option<&str> {
+        let cell = self.cells.get(column)?;
+        if cell.flags.contains(Flags::HIDDEN) {
+            return None;
+        }
+        self.extra(self.leading_column(column))?
+            .hyperlink
+            .as_deref()
     }
 
     pub(crate) fn cells_with_extras(
@@ -857,6 +882,7 @@ struct Screen {
     cursor: Cursor,
     saved: Cursor,
     offset: usize,
+    hyperlink: Option<Arc<str>>,
 }
 impl Screen {
     fn new(columns: usize, lines: usize) -> Self {
@@ -865,6 +891,7 @@ impl Screen {
             cursor: Cursor::default(),
             saved: Cursor::default(),
             offset: 0,
+            hyperlink: None,
         }
     }
 
@@ -875,6 +902,7 @@ impl Screen {
         self.cursor = Cursor::default();
         self.saved = Cursor::default();
         self.offset = 0;
+        self.hyperlink = None;
     }
 
     fn resize_alternate(&mut self, columns: usize, lines: usize) {
@@ -1708,6 +1736,7 @@ impl Core {
 
     fn can_write_run(&self) -> bool {
         !self.mode.contains(Mode::INSERT)
+            && self.active.hyperlink.is_none()
             && self.active.cursor.underline_color.is_none()
             && matches!(
                 self.active.cursor.charsets[self.active.cursor.charset],
@@ -1825,6 +1854,7 @@ impl Core {
         }
         let template = self.text_template();
         let underline_color = self.active.cursor.underline_color;
+        let hyperlink = self.active.hyperlink.clone();
         let mut cell = Cell { c, ..template };
         cell.flags.set(Flags::WIDE_CHAR, width == 2);
         let row = self.screen_row_mut(point.line as usize);
@@ -1834,8 +1864,10 @@ impl Core {
             row.cells[point.column + 1] = cell.wide_spacer();
         }
         row.finish_write(point.column, point.column + width, cell.bg);
-        if let Some(color) = underline_color {
-            row.extra_mut(point.column).underline_color = Some(color);
+        if underline_color.is_some() || hyperlink.is_some() {
+            let extra = row.extra_mut(point.column);
+            extra.underline_color = underline_color;
+            extra.hyperlink = hyperlink;
         }
         self.finish_write(point.column + width);
     }
@@ -2387,6 +2419,23 @@ impl Core {
                 if let Some(directory) = parts.next() {
                     self.set_directory_uri(directory);
                 }
+            }
+            8 => {
+                // Split only the parameters off: the URI may itself contain semicolons.
+                self.active.hyperlink = osc
+                    .splitn(3, |&b| b == b';')
+                    .nth(2)
+                    .and_then(|target| std::str::from_utf8(target).ok())
+                    .filter(|target| {
+                        target.len() <= 4096
+                            && ["https://", "http://", "file://"].iter().any(|scheme| {
+                                target
+                                    .strip_prefix(scheme)
+                                    .is_some_and(|tail| !tail.is_empty())
+                            })
+                            && !target.chars().any(|c| c.is_control() || c.is_whitespace())
+                    })
+                    .map(Arc::from);
             }
             133 => {
                 if let Some(marker) = parts.next() {
