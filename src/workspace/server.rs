@@ -350,11 +350,11 @@ pub fn run_server(socket: &Path) -> io::Result<()> {
     if fs::symlink_metadata(socket).is_ok_and(|metadata| metadata.file_type().is_socket()) {
         fs::remove_file(socket)?;
     }
+    fs::create_dir_all(&history_directory)?;
+    fs::set_permissions(&history_directory, fs::Permissions::from_mode(0o700))?;
     let listener = UnixListener::bind(socket)?;
     fs::set_permissions(socket, fs::Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
-    fs::create_dir_all(&history_directory)?;
-    fs::set_permissions(&history_directory, fs::Permissions::from_mode(0o700))?;
     let server = Server {
         history_root: history_directory,
         workspaces: HashMap::new(),
@@ -362,7 +362,6 @@ pub fn run_server(socket: &Path) -> io::Result<()> {
         closing: Vec::new(),
         served: false,
     };
-    io::stdout().write_all(b"\n")?;
     let result = server.run(listener);
     // Terminated panes drop their archives on the writer thread; let that finish before exit.
     crate::history::flush();
@@ -438,6 +437,8 @@ struct Server {
 impl Server {
     fn run(mut self, listener: UnixListener) -> io::Result<()> {
         let files = Arc::new(crate::sys::new()?);
+        // The parent waits for this byte before using the listener.
+        io::stdout().write_all(b"\n")?;
         let mut next_client = 1;
         let mut retry_accept = false;
         let mut fds = Vec::new();
@@ -458,6 +459,13 @@ impl Server {
                 crate::sys::consume_notification(files.as_raw_fd())?;
             }
             let (clients, terminals) = fds[2..].split_at(self.clients.len());
+            // Keep batches short when multiple sources are ready. A focused pane
+            // in another workspace can be just as busy as a background tab.
+            let full_batch = terminals
+                .iter()
+                .filter(|fd| fd.revents & libc::POLLIN != 0)
+                .nth(1)
+                .is_none();
             let mut events = terminals.iter();
             // All closing panes get their grace period concurrently.
             self.closing.retain_mut(|terminal| {
@@ -470,7 +478,12 @@ impl Server {
                 }
             });
             for workspace in self.workspaces.values_mut() {
-                workspace.advance(&mut events, &mut self.clients, &mut self.closing);
+                workspace.advance(
+                    &mut events,
+                    &mut self.clients,
+                    &mut self.closing,
+                    full_batch,
+                );
             }
             for (index, fd) in clients.iter().enumerate() {
                 self.read_client(index, fd.revents);
@@ -670,6 +683,7 @@ impl Workspace {
         events: &mut std::slice::Iter<'_, libc::pollfd>,
         clients: &mut [Connection],
         closing: &mut Vec<Terminal>,
+        full_batch: bool,
     ) {
         let name = &self.name;
         let history = events.next().unwrap();
@@ -680,7 +694,6 @@ impl Workspace {
             eprintln!("workspace {name}: history notification: {error}");
         }
         let mut exited = Vec::new();
-        let focused = self.focused();
         for (id, pane) in &mut self.panes {
             let pty = events.next().unwrap().revents;
             let pidfd = events.next().unwrap().revents;
@@ -694,7 +707,7 @@ impl Workspace {
             {
                 continue;
             }
-            let mut exit = match pane.terminal.step(pty, pidfd, *id == focused) {
+            let mut exit = match pane.terminal.step(pty, pidfd, full_batch) {
                 Ok(step) => {
                     pane.dirty |= step.changed || step.process_changed;
                     self.layout_dirty |= step.process_changed;

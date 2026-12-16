@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::ffi::{CStr, OsStr, OsString};
-use std::io::{self, Read, Result};
+use std::fs::File;
+use std::io::{self, Read, Result, Write};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
@@ -50,10 +51,9 @@ pub struct ProcessMetadata {
 
 pub struct Terminal {
     pub core: Core,
-    master: Option<OwnedFd>,
+    master: Option<File>,
     // Bytes for the child, not yet accepted by the PTY. Dropped once the child's side is gone.
-    input: VecDeque<u8>,
-    input_open: bool,
+    input: Option<VecDeque<u8>>,
     parser: crate::vt::Parser,
     child: Child,
     pidfd: OwnedFd,
@@ -143,9 +143,8 @@ impl Terminal {
         })?;
         Ok(Self {
             core,
-            master: Some(master),
-            input: VecDeque::new(),
-            input_open: true,
+            master: Some(master.into()),
+            input: Some(VecDeque::new()),
             parser: crate::vt::Parser::new(),
             child,
             pidfd,
@@ -175,7 +174,7 @@ impl Terminal {
             _ => self.master.as_ref().map_or(-1, AsRawFd::as_raw_fd),
         };
         let events = if self.reading() { libc::POLLIN } else { 0 }
-            | if self.input.is_empty() {
+            | if self.input_pending_bytes() == 0 {
                 0
             } else {
                 libc::POLLOUT
@@ -210,7 +209,7 @@ impl Terminal {
         self.read_pos == self.read_len && self.core.history_read_ready()
     }
     pub fn input_pending_bytes(&self) -> usize {
-        self.input.len()
+        self.input.as_ref().map_or(0, VecDeque::len)
     }
     pub fn process_metadata(&self) -> &Arc<ProcessMetadata> {
         &self.process_metadata
@@ -223,19 +222,24 @@ impl Terminal {
     }
     pub fn write(&mut self, data: impl AsRef<[u8]>) -> io::Result<()> {
         let data = data.as_ref();
+        let Some(queue) = &mut self.input else {
+            return Ok(());
+        };
         if data.is_empty() {
             return Ok(());
         }
+        // A nonempty queue is already waiting for POLLOUT.
+        let idle = queue.is_empty();
+        queue.extend(data);
         self.note_activity();
-        if self.input_open {
-            self.input.extend(data);
+        if idle {
             self.flush_input()?;
         }
         Ok(())
     }
     pub fn try_write(&mut self, data: impl AsRef<[u8]>) -> io::Result<()> {
         let data = data.as_ref();
-        if !self.input_open {
+        if self.input.is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "PTY input is closed",
@@ -247,14 +251,14 @@ impl Terminal {
                 "input chunk exceeds 256 KiB",
             ));
         }
-        if self.input.len() + data.len() > INPUT_CAPACITY {
+        if self.input_pending_bytes() + data.len() > INPUT_CAPACITY {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "PTY input queue is full",
             ));
         }
         self.write(data)?;
-        if !self.input_open {
+        if self.input.is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "PTY closed during input; delivery is uncertain",
@@ -263,29 +267,24 @@ impl Terminal {
         Ok(())
     }
     fn flush_input(&mut self) -> io::Result<()> {
-        let Some(master) = self.master.as_ref().map(AsRawFd::as_raw_fd) else {
-            return Ok(());
-        };
-        while !self.input.is_empty() {
-            let bytes = self.input.as_slices().0;
-            let count = unsafe { libc::write(master, bytes.as_ptr().cast(), bytes.len()) };
-            if count >= 0 {
-                self.input.drain(..count as usize);
-                continue;
-            }
-            let error = io::Error::last_os_error();
-            match error.kind() {
-                io::ErrorKind::Interrupted => (),
-                io::ErrorKind::WouldBlock => break,
-                _ if error.raw_os_error() == Some(libc::EIO) => self.close_input(),
-                _ => return Err(error),
+        let queue = self.input.as_mut().unwrap();
+        let master = self.master.as_mut().unwrap();
+        while !queue.is_empty() {
+            match master.write(queue.as_slices().0) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(count) => {
+                    queue.drain(..count);
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if error.raw_os_error() == Some(libc::EIO) => {
+                    self.input = None;
+                    break;
+                }
+                Err(error) => return Err(error),
             }
         }
         Ok(())
-    }
-    fn close_input(&mut self) {
-        self.input_open = false;
-        self.input.clear();
     }
     pub fn resize(&mut self, size: WindowSize) -> io::Result<()> {
         if let Some(master) = &self.master {
@@ -304,7 +303,7 @@ impl Terminal {
         if matches!(self.child_state, ChildState::Closing { .. }) {
             return;
         }
-        self.close_input();
+        self.input = None;
         if let Err(error) = hang_up(&self.child) {
             self.core.events.push(Event::Error(error));
         }
@@ -317,7 +316,7 @@ impl Terminal {
         &mut self,
         pty_revents: i16,
         pidfd_revents: i16,
-        focused: bool,
+        full_batch: bool,
     ) -> io::Result<Step> {
         let mut step = Step::default();
         if let ChildState::Closing { kill_at } = &mut self.child_state {
@@ -355,7 +354,7 @@ impl Terminal {
         let eof = self.reading()
             && (self.child_state == ChildState::Draining
                 || pty_revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0)
-            && self.read_pty(focused)?;
+            && self.read_pty(full_batch)?;
         if self.read_pos < self.read_len {
             let (taken, parsed) = self.parser.advance(
                 &mut self.core,
@@ -398,36 +397,33 @@ impl Terminal {
     }
 
     /// True only at EOF. The PTY can report readiness and still return EAGAIN.
-    fn read_pty(&mut self, focused: bool) -> io::Result<bool> {
-        // Bound background parsing before the reactor can service the next key.
-        let buffer = if focused {
+    fn read_pty(&mut self, full_batch: bool) -> io::Result<bool> {
+        let buffer = if full_batch {
             &mut self.read_buffer[..]
         } else {
             &mut self.read_buffer[..2048]
         };
-        let fd = self.master.as_ref().unwrap().as_raw_fd();
+        let master = self.master.as_mut().unwrap();
         loop {
-            let count = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
-            if count > 0 {
-                self.note_activity();
-                (self.read_pos, self.read_len) = (0, count as usize);
-                return Ok(false);
-            }
-            if count == 0 {
-                return Ok(true);
-            }
-            let error = io::Error::last_os_error();
-            match error.kind() {
-                io::ErrorKind::Interrupted => continue,
-                io::ErrorKind::WouldBlock => return Ok(self.child_state == ChildState::Draining),
-                _ if error.raw_os_error() == Some(libc::EIO) => return Ok(true),
-                _ => return Err(error),
+            match master.read(buffer) {
+                Ok(0) => return Ok(true),
+                Ok(count) => {
+                    self.note_activity();
+                    (self.read_pos, self.read_len) = (0, count);
+                    return Ok(false);
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    return Ok(self.child_state == ChildState::Draining);
+                }
+                Err(error) if error.raw_os_error() == Some(libc::EIO) => return Ok(true),
+                Err(error) => return Err(error),
             }
         }
     }
 
     fn finish(&mut self) -> io::Result<()> {
-        self.close_input();
+        self.input = None;
         self.master = None;
         let status = self.child.wait()?;
         self.core.events.push(Event::Exit(status));

@@ -94,6 +94,15 @@ fn bridge_starts_the_server_for_new_only_and_resolves_directories_in_its_home() 
         "list started a server"
     );
 
+    // A cache path that is a file makes the daemon fail before it can signal readiness.
+    fs::write(root.join("cache"), []).unwrap();
+    let mut new = Command::new(env!("CARGO_BIN_EXE_nextty"));
+    environment(new.args(["new", "--tui"]));
+    let failed = new.output().unwrap();
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("workspace server exited"));
+    fs::remove_file(root.join("cache")).unwrap();
+
     let mut bridge = Command::new(env!("CARGO_BIN_EXE_nextty"));
     environment(bridge.args(["--bridge", "new"]));
     let mut frontend = Client::connect_remote(bridge, "test".into()).unwrap();

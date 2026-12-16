@@ -158,7 +158,16 @@ pub fn run(client: Client, config: Config) -> io::Result<()> {
                 timeout = Some(Duration::ZERO);
             }
             frontend.client.flush()?;
-            // Keep watching for stdout hangups even when no writes are pending.
+            let client = frontend.client.pollfd();
+            // Pause only within a pane paste. Outside it, local shortcuts and
+            // the timed ESC prefix of the next paste must still reach the decoder.
+            let read = if matches!(frontend.paste, Some(InputTarget::Pane { .. }))
+                && client.events & libc::POLLOUT != 0
+            {
+                0
+            } else {
+                libc::POLLIN
+            };
             let watch = |fd, events| libc::pollfd {
                 fd,
                 events,
@@ -166,8 +175,8 @@ pub fn run(client: Client, config: Config) -> io::Result<()> {
             };
             fds.clear();
             fds.extend([
-                watch(libc::STDIN_FILENO, libc::POLLIN),
-                frontend.client.pollfd(),
+                watch(libc::STDIN_FILENO, read),
+                client,
                 watch(terminal.signals.as_raw_fd(), libc::POLLIN),
                 watch(
                     libc::STDOUT_FILENO,
