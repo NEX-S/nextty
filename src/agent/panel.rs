@@ -35,12 +35,28 @@ pub(crate) struct AgentView {
     awaiting_input: bool,
     pub messages: Vec<AgentMessage>,
     pub changes: Arc<Vec<AgentChange>>,
+    // First record index and total line counts for each path, in first-seen order.
+    changed_files: Vec<(usize, u32, u32)>,
     pub changes_omitted: u32,
     pub scroll: usize,
     pub pending: Vec<AgentRequest>,
 }
 
 impl AgentView {
+    fn update_changes(&mut self, changes: &Arc<Vec<AgentChange>>) {
+        self.changes.clone_from(changes);
+        self.changed_files.clear();
+        let mut positions = HashMap::new();
+        for (index, change) in changes.iter().enumerate() {
+            let position = *positions.entry(&change.path).or_insert_with(|| {
+                self.changed_files.push((index, 0, 0));
+                self.changed_files.len() - 1
+            });
+            self.changed_files[position].1 += change.added;
+            self.changed_files[position].2 += change.removed;
+        }
+    }
+
     fn edits(&self, message: &AgentMessage) -> impl Iterator<Item = usize> {
         self.changes
             .iter()
@@ -89,7 +105,7 @@ impl AgentView {
         }
         patch.apply_messages(&mut self.messages)?;
         if let Some(changes) = &patch.changes {
-            self.changes.clone_from(changes);
+            self.update_changes(changes);
         }
         self.changes_omitted = patch.changes_omitted;
         self.confirming_settings &= busy;
@@ -104,6 +120,9 @@ pub(crate) struct Prompt {
     pub input: String,
     pub cursor: usize,
     pub anchor: Option<usize>,
+    columns: usize,
+    dirty_from: Option<usize>,
+    lines: Vec<Range<usize>>,
 }
 
 impl Prompt {
@@ -111,7 +130,16 @@ impl Prompt {
         Self {
             cursor: input.len(),
             input,
-            anchor: None,
+            ..Self::default()
+        }
+    }
+
+    fn composed(&self, preedit: &str) -> Self {
+        let (before, after) = self.input.split_at(self.cursor);
+        Self {
+            input: [before, preedit, after].concat(),
+            cursor: self.cursor + preedit.len(),
+            ..Self::default()
         }
     }
 
@@ -126,8 +154,7 @@ impl Prompt {
     }
 
     pub fn clear_input(&mut self) {
-        self.input.clear();
-        self.set_cursor(0, false);
+        *self = Self::default();
     }
 
     fn set_cursor(&mut self, offset: usize, extend: bool) {
@@ -144,9 +171,17 @@ impl Prompt {
         if self.input.len() - range.len() + text.len() > INPUT_LIMIT {
             return Err("Agent input exceeds 64 KiB".into());
         }
+        self.replace(range, text);
+        Ok(())
+    }
+
+    fn replace(&mut self, range: Range<usize>, text: &str) {
+        self.dirty_from = Some(
+            self.dirty_from
+                .map_or(range.start, |old| old.min(range.start)),
+        );
         self.set_cursor(range.start + text.len(), false);
         self.input.replace_range(range, text);
-        Ok(())
     }
 
     pub fn key(&mut self, symbol: u32, shift: bool) {
@@ -169,8 +204,7 @@ impl Prompt {
                 } else {
                     self.cursor..after
                 });
-                self.set_cursor(range.start, false);
-                self.input.replace_range(range, "");
+                self.replace(range, "");
                 return;
             }
             _ => return,
@@ -210,17 +244,19 @@ impl Panel {
     }
 }
 
-fn editor(ui: &Ui, side: Rect) -> (Rect, EditorLines) {
-    let session = ui.agent.active();
-    let max_rows = usize::from((side.rows / 3).clamp(1, 8));
-    let columns = session.editor_columns(usize::from(side.cols.saturating_sub(2)));
-    let layout = session.editor_layout(columns, max_rows);
-    let rows = layout.lines.len().max(2).min(max_rows) as u16;
-    let y = (side.y + side.rows).saturating_sub(rows);
-    (
-        rect(side.x + 1, y, side.cols.saturating_sub(2), rows),
-        layout,
-    )
+fn editor(ui: &mut Ui, side: Rect) -> (Rect, EditorLayout) {
+    let session = ui.agent.active_mut();
+    let max_rows = (side.rows / 3).clamp(1, 8);
+    let mut area = rect(side.x + 1, side.y, side.cols.saturating_sub(2), max_rows);
+    let layout = session.editor_layout(area);
+    area.rows = session
+        .composer
+        .lines
+        .len()
+        .max(2)
+        .min(usize::from(max_rows)) as u16;
+    area.y = (side.y + side.rows).saturating_sub(area.rows);
+    (area, layout)
 }
 
 pub(crate) fn draw(
@@ -242,6 +278,7 @@ pub(crate) fn draw(
         None => None,
     };
     let (editor, editor_layout) = editor(ui, side);
+    let editor_rows = ui.agent.active().composer.lines.len();
     let area = backdrop
         .as_ref()
         .map_or(side, |_| crate::file_panel::preview_rect(canvas));
@@ -271,7 +308,7 @@ pub(crate) fn draw(
             chat_rows,
             preview: None,
             cursor: None,
-            editor: (editor_layout.lines.len(), editor_layout.first),
+            editor: (editor_rows, editor_layout.first),
             bg,
         },
         palette: Palette {
@@ -287,9 +324,7 @@ pub(crate) fn draw(
     let session = painter.ui.agent.active_mut();
     let composing = if !preedit.is_empty() && painter.ui.focus == Focus::Editor {
         session.rewind.as_mut().map(|(_, edit)| {
-            let mut preview = Prompt::new(edit.input.clone());
-            preview.input.insert_str(edit.cursor, preedit);
-            preview.cursor = edit.cursor + preedit.len();
+            let preview = edit.composed(preedit);
             std::mem::replace(edit, preview)
         })
     } else {
@@ -362,7 +397,7 @@ fn recolor_text(grid: &mut Grid, rect: Rect, color: u32) {
 }
 
 impl AgentPainter<'_> {
-    fn draw_agent(&mut self, editor: Rect, editor_layout: EditorLines) -> io::Result<()> {
+    fn draw_agent(&mut self, editor: Rect, editor_layout: EditorLayout) -> io::Result<()> {
         let (side, p) = (self.side, self.palette);
         if side.cols < 12 || side.rows < 6 {
             if self.ui.agent_picker_open() {
@@ -387,19 +422,19 @@ impl AgentPainter<'_> {
             let attachments = (session.context.basket.len() as u16)
                 .min(3)
                 .min(editor.y.saturating_sub(side.y + 6));
-            let files = session.changed_files();
+            let files = session.model.changed_files.len();
             let listed = if session.changes_expanded {
                 let space = editor.y.saturating_sub(side.y + 9 + attachments);
-                (files.len() as u16).min(4).min(space)
+                (files as u16).min(4).min(space)
             } else {
                 0
             };
-            let summary = listed + u16::from(!files.is_empty());
+            let summary = listed + u16::from(files != 0);
             let chat_end = editor.y.saturating_sub(1 + attachments + summary);
             self.draw_transcript(editor, side.y + 1, chat_end)?;
             self.draw_attachments(editor, chat_end, attachments);
-            if !files.is_empty() {
-                self.draw_changes(editor, chat_end + attachments, listed, &files);
+            if files != 0 {
+                self.draw_changes(editor, chat_end + attachments, listed);
             }
             let border = if self.ui.file_over_agent {
                 ACCENT
@@ -451,12 +486,10 @@ impl AgentPainter<'_> {
         Ok(())
     }
 
-    fn draw_changes(&mut self, editor: Rect, top: u16, rows: u16, files: &[(usize, u32, u32)]) {
+    fn draw_changes(&mut self, editor: Rect, top: u16, rows: u16) {
         let p = self.palette;
         let session = self.ui.agent.active();
-        let (added, removed) = files
-            .iter()
-            .fold((0, 0), |(a, r), file| (a + file.1, r + file.2));
+        let files = &session.model.changed_files;
         let omitted = match session.model.changes_omitted {
             0 => String::new(),
             count => format!(" · {count} earlier edits omitted"),
@@ -470,6 +503,9 @@ impl AgentPainter<'_> {
         );
         let place = (editor.x + 3, top, editor.cols - 3);
         if session.changes_expanded {
+            let (added, removed) = files
+                .iter()
+                .fold((0, 0), |(a, r), file| (a + file.1, r + file.2));
             draw_edit_row(
                 &mut self.frame.grid,
                 place,
@@ -791,28 +827,26 @@ impl AgentPainter<'_> {
         }
     }
 
-    fn draw_editor(&mut self, editor: Rect, layout: EditorLines) {
+    fn draw_editor(&mut self, editor: Rect, layout: EditorLayout) {
         let p = self.palette;
         let session = self.ui.agent.active();
         let model = &session.composer;
         let focused = self.ui.focus == Focus::Editor && session.rewind.is_none();
-        let composed;
-        let (input, layout) = if focused && !self.preedit.is_empty() {
-            let (before, after) = model.input.split_at(model.cursor);
-            composed = [before, self.preedit, after].concat();
-            let caret = model.cursor + self.preedit.len();
+        let mut composed;
+        let (model, layout) = if focused && !self.preedit.is_empty() {
+            composed = model.composed(self.preedit);
             let columns = session.editor_columns(usize::from(editor.cols));
-            let layout = editor_lines(&composed, caret, columns, usize::from(editor.rows), None);
-            (composed.as_str(), layout)
+            let layout = composed.layout(columns, usize::from(editor.rows), None);
+            (&composed, layout)
         } else {
-            (model.input.as_str(), layout)
+            (model, layout)
         };
-        let EditorLines {
-            lines,
+        let EditorLayout {
             first,
             caret_row,
             caret_column,
         } = layout;
+        let (input, lines) = (&model.input, &model.lines);
         let rows = usize::from(editor.rows);
         let prompt_cols = INPUT_PROMPT.len() as u16;
         let start = editor.x + prompt_cols;
@@ -1002,7 +1036,10 @@ pub(crate) struct ContextPreview {
 impl ContextPreview {
     fn prepare(&mut self, columns: usize) {
         if self.columns != columns {
-            self.lines = wrap(&self.item.snapshot.text, columns);
+            self.lines.clear();
+            wrap(&self.item.snapshot.text, columns, |line| {
+                self.lines.push(line)
+            });
             self.columns = columns;
         }
     }
@@ -1584,10 +1621,10 @@ impl AgentPanel {
             actions.push(AgentAction::Stop);
         }
         actions.push(AgentAction::ContextMenu);
-        if !session.model.changes.is_empty() {
+        let files = &session.model.changed_files;
+        if !files.is_empty() {
             actions.push(AgentAction::ToggleChanges);
             if session.changes_expanded {
-                let files = session.changed_files();
                 actions.extend(files.iter().map(|file| AgentAction::ChangedFile(file.0)));
             }
         }
@@ -1629,9 +1666,8 @@ fn cell_width(c: char) -> usize {
 }
 
 /// Byte ranges of `text` wrapped to `columns`; hard line breaks are not part of any range.
-fn wrap(text: &str, columns: usize) -> Vec<Range<usize>> {
+fn wrap(text: &str, columns: usize, mut emit: impl FnMut(Range<usize>)) {
     let columns = columns.max(1);
-    let mut lines = Vec::new();
     let mut offset = 0;
     for part in text.split_inclusive('\n') {
         let line = part
@@ -1641,7 +1677,7 @@ fn wrap(text: &str, columns: usize) -> Vec<Range<usize>> {
         let mut start = offset;
         if line.is_ascii() {
             while end - start > columns {
-                lines.push(start..start + columns);
+                emit(start..start + columns);
                 start += columns;
             }
         } else {
@@ -1650,20 +1686,19 @@ fn wrap(text: &str, columns: usize) -> Vec<Range<usize>> {
                 let index = offset + index;
                 let next = cell_width(c);
                 if width + next > columns && index > start {
-                    lines.push(start..index);
+                    emit(start..index);
                     start = index;
                     width = 0;
                 }
                 width += next;
             }
         }
-        lines.push(start..end);
+        emit(start..end);
         offset += part.len();
     }
     if text.ends_with('\n') {
-        lines.push(text.len()..text.len());
+        emit(text.len()..text.len());
     }
-    lines
 }
 
 fn column_offset(text: &str, range: Range<usize>, column: f32) -> usize {
@@ -1684,50 +1719,63 @@ fn column_offset(text: &str, range: Range<usize>, column: f32) -> usize {
     range.end
 }
 
-fn editor_lines(
-    input: &str,
-    cursor: usize,
-    columns: usize,
-    rows: usize,
-    scroll: Option<usize>,
-) -> EditorLines {
-    let columns = columns.max(1);
-    let prefix = &input[..cursor];
-    let mut lines = wrap(input, columns);
-    let (caret_lines, caret) = if cursor == input.len() {
-        (lines.len(), lines.last().cloned().unwrap_or(0..0))
-    } else {
-        let row = lines.partition_point(|range| range.end < cursor);
-        // A caret inside CRLF falls between adjacent displayed ranges.
-        let row = row.saturating_sub(usize::from(lines[row].start > cursor));
-        let start = lines[row].start;
-        let wrapped = wrap(&prefix[start..], columns);
-        let last = wrapped.last().cloned().unwrap_or(0..0);
-        (
-            row + wrapped.len().max(1),
-            start + last.start..start + last.end,
-        )
-    };
-    let width = prefix[caret].chars().map(cell_width).sum::<usize>();
-    let caret_row = caret_lines.saturating_sub(1) + usize::from(width >= columns);
-    if caret_row >= lines.len() {
-        lines.push(input.len()..input.len());
-    }
-    let rows = rows.max(1);
-    let first = scroll.unwrap_or_else(|| caret_row.saturating_sub(rows - 1));
-    EditorLines {
-        first: first.min(lines.len().saturating_sub(rows)),
-        lines,
-        caret_row,
-        caret_column: width % columns,
-    }
+struct EditorLayout {
+    first: usize,
+    caret_row: usize,
+    caret_column: usize,
 }
 
-pub(crate) struct EditorLines {
-    pub lines: Vec<Range<usize>>,
-    pub first: usize,
-    pub caret_row: usize,
-    pub caret_column: usize,
+impl Prompt {
+    fn layout(&mut self, columns: usize, rows: usize, scroll: Option<usize>) -> EditorLayout {
+        let columns = columns.max(1);
+        let input = &self.input;
+        let lines = &mut self.lines;
+        let dirty = self.dirty_from.take();
+        if self.columns != columns {
+            self.columns = columns;
+            lines.clear();
+            wrap(input, columns, |line| lines.push(line));
+        } else if let Some(from) = dirty {
+            // A narrow replacement can pull the first character back to the previous row.
+            let row = lines
+                .partition_point(|line| line.end < from)
+                .saturating_sub(1);
+            let start = lines[row].start;
+            lines.truncate(row);
+            wrap(&input[start..], columns, |line| {
+                lines.push(start + line.start..start + line.end);
+            });
+        } else if let [.., previous, _] = lines.as_slice()
+            && previous.end == input.len()
+        {
+            // Drop the extra row for a caret that used to sit just after a full line.
+            lines.pop();
+        }
+        let cursor = self.cursor;
+        let mut row = lines.partition_point(|line| line.end < cursor);
+        let mut start = lines.get(row).map_or(0, |line| line.start);
+        // A caret between CR and LF includes the CR as a blank cell.
+        if start > cursor {
+            row -= 1;
+            start = lines[row].start;
+        }
+        let mut width = input[start..cursor].chars().map(cell_width).sum::<usize>();
+        if width > columns && cursor > lines[row].end {
+            row += 1;
+            width = 1;
+        }
+        let caret_row = row + usize::from(width >= columns);
+        if caret_row >= lines.len() {
+            lines.push(input.len()..input.len());
+        }
+        let rows = rows.max(1);
+        let first = scroll.unwrap_or_else(|| caret_row.saturating_sub(rows - 1));
+        EditorLayout {
+            first: first.min(lines.len().saturating_sub(rows)),
+            caret_row,
+            caret_column: width % columns,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1775,20 +1823,6 @@ impl AgentSession {
             self.columns = 0;
         }
     }
-    /// Recorded edits grouped by path: the first record's index and the summed line counts.
-    fn changed_files(&self) -> Vec<(usize, u32, u32)> {
-        let mut positions = HashMap::new();
-        let mut files: Vec<(usize, u32, u32)> = Vec::new();
-        for (index, change) in self.model.changes.iter().enumerate() {
-            let position = *positions.entry(&change.path).or_insert_with(|| {
-                files.push((index, 0, 0));
-                files.len() - 1
-            });
-            files[position].1 += change.added;
-            files[position].2 += change.removed;
-        }
-        files
-    }
 
     fn draft(&self) -> AgentDraft {
         AgentDraft {
@@ -1805,8 +1839,7 @@ impl AgentSession {
             self.restore_draft(draft.input, draft.basket);
         } else {
             if self.composer.input != draft.input {
-                self.composer.input = draft.input;
-                self.composer.set_cursor(self.composer.input.len(), false);
+                self.composer = Prompt::new(draft.input);
                 self.editor_scroll = None;
             }
             self.context.basket = draft.basket;
@@ -1862,15 +1895,20 @@ impl AgentSession {
 
     fn restore_draft(&mut self, mut input: String, mut items: Vec<ContextItem>) {
         if self.composer.input.is_empty() {
-            self.composer.cursor = input.len();
-            self.composer.input = input;
+            self.composer = Prompt {
+                anchor: self.composer.anchor,
+                ..Prompt::new(input)
+            };
         } else if !input.is_empty() {
             input.push('\n');
             let offset = input.len();
             input.push_str(&self.composer.input);
-            self.composer.input = input;
-            self.composer.cursor += offset;
-            self.composer.anchor = self.composer.anchor.map(|anchor| anchor + offset);
+            self.composer = Prompt {
+                input,
+                cursor: self.composer.cursor + offset,
+                anchor: self.composer.anchor.map(|anchor| anchor + offset),
+                ..Prompt::default()
+            };
         }
         items.append(&mut self.context.basket);
         self.context.basket = items;
@@ -1884,22 +1922,16 @@ impl AgentSession {
             .position(|message| message.turn == turn && message.role == "You")
     }
 
-    fn edit_layout(&self) -> EditorLines {
-        let prompt = self.prompt();
-        editor_lines(
-            &prompt.input,
-            prompt.cursor,
-            self.columns.saturating_sub(usize::from(MARKED_INDENT)),
-            1,
-            None,
-        )
+    fn edit_layout(&mut self) -> EditorLayout {
+        let columns = self.columns.saturating_sub(usize::from(MARKED_INDENT));
+        self.prompt_mut().layout(columns, 1, None)
     }
 
-    fn prompt_layout(&self, editor: Rect) -> EditorLines {
+    fn prompt_layout(&mut self, editor: Rect) -> EditorLayout {
         if self.rewind.is_some() {
             self.edit_layout()
         } else {
-            self.editor_lines(editor).0
+            self.editor_layout(editor)
         }
     }
 
@@ -2111,39 +2143,27 @@ impl AgentSession {
             .max(1)
     }
 
-    /// The lines of the editor drawn in `editor`, and how many rows it shows.
-    fn editor_lines(&self, editor: Rect) -> (EditorLines, usize) {
-        let rows = usize::from(editor.rows).max(1);
+    fn editor_layout(&mut self, editor: Rect) -> EditorLayout {
         let columns = self.editor_columns(usize::from(editor.cols));
-        (self.editor_layout(columns, rows), rows)
+        self.composer
+            .layout(columns, usize::from(editor.rows), self.editor_scroll)
     }
 
-    pub fn editor_layout(&self, columns: usize, rows: usize) -> EditorLines {
-        let model = &self.composer;
-        editor_lines(
-            &model.input,
-            model.cursor,
-            columns,
-            rows,
-            self.editor_scroll,
-        )
-    }
-
-    fn move_vertical(&mut self, layout: EditorLines, up: bool, extend: bool) {
+    fn move_vertical(&mut self, layout: EditorLayout, up: bool, extend: bool) {
+        let edit = self.prompt_mut();
         let row = if up {
             layout.caret_row.saturating_sub(1)
         } else {
-            (layout.caret_row + 1).min(layout.lines.len() - 1)
+            (layout.caret_row + 1).min(edit.lines.len() - 1)
         };
-        let range = layout.lines[row].clone();
-        let edit = self.prompt_mut();
+        let range = edit.lines[row].clone();
         let cursor = column_offset(&edit.input, range, layout.caret_column as f32);
         edit.set_cursor(cursor, extend);
     }
 
-    pub fn select_editor(
+    fn select_editor(
         &mut self,
-        mut layout: EditorLines,
+        mut layout: EditorLayout,
         rows: usize,
         (column, row): (f32, f32),
         extend: bool,
@@ -2152,12 +2172,13 @@ impl AgentSession {
             if row < 0. {
                 layout.first = layout.first.saturating_sub(1);
             } else if row >= rows as f32 {
-                layout.first = (layout.first + 1).min(layout.lines.len().saturating_sub(rows));
+                layout.first =
+                    (layout.first + 1).min(self.composer.lines.len().saturating_sub(rows));
             }
         }
         let row = (row as usize).min(rows.saturating_sub(1));
         let end = self.composer.input.len();
-        let range = layout.lines.get(layout.first + row).cloned();
+        let range = self.composer.lines.get(layout.first + row).cloned();
         let cursor = column_offset(&self.composer.input, range.unwrap_or(end..end), column);
         self.editor_scroll = Some(layout.first);
         self.composer.set_cursor(cursor, extend);
@@ -2311,7 +2332,7 @@ impl AgentSession {
             (current + 1).min(prompts.len())
         };
         let recalled = prompts.get(index).map(|message| message.text.clone());
-        self.composer.input = recalled.unwrap_or_else(|| self.prompt_draft.clone());
+        self.composer = Prompt::new(recalled.unwrap_or_else(|| self.prompt_draft.clone()));
         self.prompt_index = (index < prompts.len()).then_some(index);
         let cursor = if up { 0 } else { self.composer.input.len() };
         self.composer.set_cursor(cursor, false);
@@ -2384,6 +2405,9 @@ impl AgentSession {
         }
         let first = append.map_or(0, |_| self.model.messages.len() - 1);
         let offset = append.map_or(0, |(_, offset)| offset);
+        if let Some((_, edit)) = &mut self.rewind {
+            edit.layout(columns.saturating_sub(usize::from(MARKED_INDENT)), 1, None);
+        }
         let label = text_width(REWIND_LABEL);
         for item in self.transcript(first) {
             let index = match item {
@@ -2416,22 +2440,17 @@ impl AgentSession {
                 reserved += label;
             }
             let text = &self.message_text(index)[offset..];
-            let rows = if message.role == "You" && self.rewind_turn() == Some(message.turn) {
-                editor_lines(
-                    text,
-                    self.prompt().cursor,
-                    columns.saturating_sub(usize::from(MARKED_INDENT)),
-                    1,
-                    None,
-                )
-                .lines
-            } else {
-                wrap(text, columns.saturating_sub(reserved))
+            let push = |range: Range<usize>| {
+                lines.push(AgentLine::Text {
+                    message: index,
+                    range: offset + range.start..offset + range.end,
+                });
             };
-            lines.extend(rows.into_iter().map(|range| AgentLine::Text {
-                message: index,
-                range: offset + range.start..offset + range.end,
-            }));
+            if message.role == "You" && self.rewind_turn() == Some(message.turn) {
+                self.prompt().lines.iter().cloned().for_each(push);
+            } else {
+                wrap(text, columns.saturating_sub(reserved), push);
+            }
             lines.push(AgentLine::Blank);
         }
         self.lines = lines;
@@ -2784,8 +2803,12 @@ impl Ui {
                 if let Some(preview) = &mut session.context.preview {
                     preview.scroll = preview.scroll.saturating_add_signed(down);
                 } else if hit == Some(AgentAction::Editor) {
-                    let (layout, rows) = session.editor_lines(editor);
-                    let last = layout.lines.len().saturating_sub(rows);
+                    let layout = session.editor_layout(editor);
+                    let last = session
+                        .composer
+                        .lines
+                        .len()
+                        .saturating_sub(usize::from(editor.rows).max(1));
                     session.editor_scroll =
                         Some(layout.first.saturating_add_signed(down).min(last));
                 } else {
@@ -2848,7 +2871,8 @@ impl Ui {
     fn editor_pointer(&mut self, x: f32, row: u16, extend: bool) {
         let editor = self.agent.editor;
         let session = self.agent.active_mut();
-        let (layout, rows) = session.editor_lines(editor);
+        let layout = session.editor_layout(editor);
+        let rows = usize::from(editor.rows).max(1);
         let columns = session.editor_columns(usize::from(editor.cols));
         let column =
             (x - f32::from(editor.x + INPUT_PROMPT.len() as u16)).clamp(0., columns as f32);
@@ -3164,7 +3188,11 @@ impl Ui {
             (true, Some(letter @ ('j' | 'k')), _) => {
                 let up = letter == 'k';
                 let layout = session.prompt_layout(editor);
-                let edge = if up { 0 } else { layout.lines.len() - 1 };
+                let edge = if up {
+                    0
+                } else {
+                    session.prompt().lines.len() - 1
+                };
                 if layout.caret_row == edge && session.rewind.is_none() {
                     session.recall_prompt(up);
                 } else {
@@ -3786,7 +3814,7 @@ mod tests {
         let mut ui = Ui::new().unwrap();
         ui.agent.open = true;
         ui.focus = Focus::Editor;
-        ui.agent.active_mut().composer.input = "untouched draft".into();
+        ui.agent.active_mut().composer = Prompt::new("untouched draft".into());
         for turn in 1..=3 {
             ui.agent
                 .active_mut()
@@ -4037,16 +4065,25 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         let mut ui = Ui::new().unwrap();
         let model = &mut ui.agent.active_mut().model;
-        model.changes = vec![
-            change(1, "one", 1, 1, "-old\n+new\n"),
-            change(2, "two", 2, 0, "+second\n"),
-        ]
-        .into();
-        model.messages = vec![
-            message(1, "edit_file · done", "text", Some("one")),
-            message(2, "edit_file · done", "text", Some("two")),
-        ];
-        assert_eq!(ui.agent.active().changed_files(), vec![(0, 3, 1)]);
+        model
+            .restore_patch(&AgentModelPatch {
+                changes: Some(Arc::new(vec![
+                    change(1, "one", 1, 1, "-old\n+new\n"),
+                    change(2, "two", 2, 0, "+second\n"),
+                ])),
+                ..Default::default()
+            })
+            .unwrap();
+        model
+            .restore_patch(&AgentModelPatch {
+                messages: vec![
+                    message(1, "edit_file · done", "text", Some("one")),
+                    message(2, "edit_file · done", "text", Some("two")),
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(model.changed_files, vec![(0, 3, 1)]);
         let controls = ui.agent.controls();
         assert!(controls.contains(&AgentAction::ToggleChanges));
         assert!(!controls.contains(&AgentAction::ChangedFile(0)));
@@ -4082,6 +4119,14 @@ mod tests {
         ui.activate_agent(AgentAction::ChangedFile(0), &client);
         let all = diff(&mut ui);
         assert!(all.contains("-old") && all.contains("+second"));
+
+        ui.agent
+            .apply_model(AgentModelPatch {
+                changes: Some(Arc::default()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!ui.agent.controls().contains(&AgentAction::ToggleChanges));
     }
 
     #[test]
@@ -4132,24 +4177,61 @@ mod tests {
     }
 
     #[test]
+    fn draft_reflows_from_the_first_edit_and_tracks_the_caret_row() {
+        let mut draft = Prompt::new("ab中cd\n1234".into());
+        let layout = draft.layout(3, 2, None);
+        assert_eq!(layout.first, 3);
+        draft.set_cursor(2, false);
+        draft.key(keysym::DELETE, false);
+        draft.set_cursor(draft.input.len(), false);
+        draft.key(keysym::BACKSPACE, false);
+        let layout = draft.layout(3, 2, None);
+        assert_eq!(draft.lines, [0..3, 3..4, 5..8, 8..8]);
+        assert_eq!(
+            (layout.first, layout.caret_row, layout.caret_column),
+            (2, 3, 0)
+        );
+
+        draft.key(keysym::LEFT, false);
+        let layout = draft.layout(3, 2, Some(8));
+        assert_eq!(draft.lines, [0..3, 3..4, 5..8]);
+        assert_eq!(
+            (layout.first, layout.caret_row, layout.caret_column),
+            (1, 2, 2)
+        );
+        draft.layout(4, 2, None);
+        assert_eq!(draft.lines, [0..4, 5..8]);
+    }
+
+    #[test]
+    fn caret_inside_crlf_does_not_leave_an_extra_row() {
+        let mut draft = Prompt::new("a\r\n".into());
+        draft.set_cursor(2, false);
+        assert_eq!(draft.layout(1, 2, None).caret_row, 2);
+        draft.key(keysym::RIGHT, false);
+        assert_eq!(draft.layout(1, 2, None).caret_row, 1);
+        assert_eq!(draft.lines, [0..1, 3..3]);
+    }
+
+    #[test]
     fn wrapped_ranges_preserve_controls_blank_lines_and_unicode_columns() {
         for (text, expected) in [
             ("ab\tcd\r\n\nx\u{7f}y\n", vec!["ab ", "cd", "", "x y", ""]),
             ("a中b\nc\u{301}🙂d", vec!["a中", "b", "c\u{301}🙂", "d"]),
             ("\r", vec![" "]),
         ] {
-            let lines: Vec<String> = wrap(text, 3)
-                .into_iter()
-                .map(|range| {
+            let mut lines: Vec<String> = Vec::new();
+            wrap(text, 3, |range| {
+                lines.push(
                     text[range]
                         .chars()
                         .map(|c| if c.is_control() { ' ' } else { c })
-                        .collect()
-                })
-                .collect();
+                        .collect(),
+                );
+            });
             assert_eq!(lines, expected);
         }
-        assert!(wrap("", 3).is_empty());
+        wrap("", 3, |_| panic!("empty text has no rows"));
     }
 
     #[test]
