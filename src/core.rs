@@ -488,6 +488,9 @@ impl Row {
 
     pub(crate) fn extra_mut(&mut self, column: usize) -> &mut Extra {
         let extras = &mut self.extras;
+        if extras.last().is_none_or(|(last, _)| *last < column) {
+            return &mut extras.push_mut((column, Extra::default())).1;
+        }
         let index = extras
             .binary_search_by_key(&column, |(column, _)| *column)
             .unwrap_or_else(|index| {
@@ -499,6 +502,9 @@ impl Row {
 
     pub(crate) fn clear_extras(&mut self, start: usize, end: usize) {
         let extras = self.extras();
+        if extras.last().is_none_or(|(last, _)| *last < start) {
+            return;
+        }
         let first = extras.partition_point(|(column, _)| *column < start);
         let last = extras.partition_point(|(column, _)| *column < end);
         if first != last {
@@ -611,9 +617,7 @@ impl Row {
             self.cells[end] = blank;
             clear_end += 1;
         }
-        if !self.extras.is_empty() {
-            self.clear_extras(start, clear_end);
-        }
+        self.clear_extras(start, clear_end);
         self.used = if bg == Color::Named(NamedColor::Background) && clear_end >= self.used {
             end
         } else {
