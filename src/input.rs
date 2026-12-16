@@ -241,10 +241,16 @@ pub fn symbol_char(symbol: u32) -> Option<char> {
 #[cfg(feature = "gui")]
 pub fn paste_bytes(text: String, bracketed: bool) -> Vec<u8> {
     if bracketed {
-        let text = text.replace('\x1b', "").replace("\r\n", "\n");
-        format!("\x1b[200~{text}\x1b[201~").into_bytes()
-    } else {
+        let text = if memchr::memchr2(0x1b, b'\r', text.as_bytes()).is_some() {
+            text.replace('\x1b', "").replace("\r\n", "\n")
+        } else {
+            text
+        };
+        [b"\x1b[200~", text.as_bytes(), b"\x1b[201~"].concat()
+    } else if text.contains('\n') {
         text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
+    } else {
+        text.into_bytes()
     }
 }
 

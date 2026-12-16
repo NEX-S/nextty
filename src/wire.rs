@@ -422,20 +422,20 @@ fn invalid(message: &str) -> io::Error {
 }
 /// Rows are sent as the text of their stored cells plus style runs, which stays small over SSH.
 #[derive(Serialize, Deserialize)]
-struct WireRow<T> {
+struct WireRow<T, H = T> {
     wrapped: bool,
     used: u16,
     text: T,
     runs: Vec<(u16, Color, Color, u16)>,
-    extras: Vec<WireExtra<T>>,
+    extras: Vec<WireExtra<T, H>>,
 }
 #[derive(Serialize, Deserialize)]
-struct WireExtra<T> {
+struct WireExtra<T, H> {
     column: u16,
     count: u16,
     zerowidth: T,
     underline_color: Option<Color>,
-    hyperlink: Option<T>,
+    hyperlink: Option<H>,
 }
 #[derive(Serialize, Deserialize)]
 struct WireUpdate<P, R, S> {
@@ -469,7 +469,7 @@ impl Serialize for Row {
                     count,
                     zerowidth: extra.zerowidth.iter().collect(),
                     underline_color: extra.underline_color,
-                    hyperlink: extra.hyperlink.as_deref().map(str::to_owned),
+                    hyperlink: extra.hyperlink.as_deref(),
                 })
                 .collect(),
         }
