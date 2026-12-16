@@ -33,7 +33,10 @@ pub(crate) fn spawn(client: &Client, config: &Config) -> io::Result<()> {
     };
     // Keep using the running binary even if an upgrade has unlinked it.
     let mut command = Command::new("/proc/self/exe");
-    command.arg("--agent-owner").stdin(Stdio::piped());
+    command
+        .arg("--agent-owner")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null());
     let log = crate::workspace::socket_path()?.with_extension("agent.log");
     let mut child = crate::workspace::spawn_detached(&mut command, log)?;
     let mut stdin = child.stdin.take().unwrap();

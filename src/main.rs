@@ -2,7 +2,7 @@ mod ssh;
 
 use nextty::config::Config;
 use nextty::terminal::Shell;
-use nextty::workspace::{self, Action, Client, CreateOptions};
+use nextty::workspace::{Action, Client, CreateOptions};
 use std::io::{self, Result};
 use std::path::PathBuf;
 
@@ -88,11 +88,10 @@ fn run() -> Result<()> {
             "this build has no gui frontend; enable its Cargo feature",
         ));
     }
-    let socket = remote.is_none().then(workspace::socket_path).transpose()?;
     let connect = || {
-        match (&remote, &socket) {
-            (Some(target), _) => Client::connect_remote(target.command(command), target.label()),
-            (None, socket) => Client::connect(socket.as_ref().unwrap()),
+        match &remote {
+            Some(target) => Client::connect_remote(target.command(command), target.label()),
+            None => Client::open_local(command == "new"),
         }
         .map_err(|error| io::Error::new(error.kind(), format!("connect workspace server: {error}")))
     };
@@ -144,13 +143,6 @@ fn run() -> Result<()> {
             },
         },
     };
-    if command == "new"
-        && let Some(socket) = &socket
-    {
-        workspace::ensure_server(&std::env::current_exe()?, socket).map_err(|error| {
-            io::Error::new(error.kind(), format!("start workspace server: {error}"))
-        })?;
-    }
     let mut client = connect()?;
     client.send(action)?;
     #[cfg(feature = "gui")]

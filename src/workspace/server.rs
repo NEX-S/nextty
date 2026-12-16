@@ -362,6 +362,7 @@ pub fn run_server(socket: &Path) -> io::Result<()> {
         closing: Vec::new(),
         served: false,
     };
+    io::stdout().write_all(b"\n")?;
     let result = server.run(listener);
     // Terminated panes drop their archives on the writer thread; let that finish before exit.
     crate::history::flush();

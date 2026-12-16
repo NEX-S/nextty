@@ -487,7 +487,13 @@ impl Client {
     }
 
     pub fn connect(path: &Path) -> io::Result<Self> {
-        let stream = UnixStream::connect(path)?;
+        Self::local(path, UnixStream::connect(path)?)
+    }
+    pub fn open_local(create: bool) -> io::Result<Self> {
+        let path = socket_path()?;
+        Self::local(&path, connect_local(&path, create)?)
+    }
+    fn local(path: &Path, stream: UnixStream) -> io::Result<Self> {
         Ok(Self::new(
             Peer::new(stream)?,
             None,
@@ -787,34 +793,45 @@ fn private_file(path: PathBuf) -> io::Result<File> {
 /// Starts a process that outlives the frontend: in its own session, logging to `log`, and from
 /// `/` so it does not pin the directory the frontend started in.
 pub(crate) fn spawn_detached(command: &mut Command, log: PathBuf) -> io::Result<Child> {
-    command
-        .current_dir("/")
-        .stdout(Stdio::null())
-        .stderr(private_file(log)?);
+    command.current_dir("/").stderr(private_file(log)?);
     unsafe { command.pre_exec(|| crate::sys::check(libc::setsid()).map(drop)) };
     command.spawn()
 }
-pub fn ensure_server(executable: &Path, socket: &Path) -> io::Result<()> {
+pub(crate) fn connect_local(socket: &Path, create: bool) -> io::Result<UnixStream> {
+    use std::io::Read;
+    if !create {
+        return UnixStream::connect(socket);
+    }
     // Concurrent starts wait here, so only the first one starts a server.
     let lock = private_file(socket.with_extension("start.lock"))?;
     lock.lock()?;
-    if UnixStream::connect(socket).is_ok() {
-        return Ok(());
+    match UnixStream::connect(socket) {
+        Ok(stream) => return Ok(stream),
+        Err(e) => match e.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => (),
+            _ => return Err(e),
+        },
     }
     let log_path = socket.with_extension("log");
-    let mut command = Command::new(executable);
-    command.arg("--server").arg(socket).stdin(Stdio::null());
+    let mut command = Command::new("/proc/self/exe");
+    command
+        .arg("--server")
+        .arg(socket)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped());
     let mut child = spawn_detached(&mut command, log_path.clone())?;
-    while UnixStream::connect(socket).is_err() {
-        if let Some(status) = child.try_wait()? {
-            return Err(io::Error::other(format!(
-                "workspace server exited with {status}; see {}",
-                log_path.display()
-            )));
+    // The server writes one byte after binding. EOF before then means startup failed.
+    if let Err(error) = child.stdout.take().unwrap().read_exact(&mut [0]) {
+        if error.kind() != io::ErrorKind::UnexpectedEof {
+            return Err(error);
         }
-        std::thread::sleep(Duration::from_millis(1));
+        return Err(io::Error::other(format!(
+            "workspace server exited with {}; see {}",
+            child.wait()?,
+            log_path.display()
+        )));
     }
-    Ok(())
+    UnixStream::connect(socket)
 }
 
 #[cfg(test)]
