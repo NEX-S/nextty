@@ -18,7 +18,7 @@ use tokio::{
     task::spawn_blocking,
 };
 
-const VIEW: usize = 8192;
+pub(crate) const VIEW: usize = 8192;
 const LOG: usize = 1024 * 1024;
 
 pub fn schema(name: &str) -> Value {
@@ -143,8 +143,18 @@ pub(crate) fn edit(path: &Path, args: &Value, limit: usize) -> Result<String> {
 
 fn read(path: &Path, offset: u64, limit: usize) -> Result<Value> {
     let (base, bytes, slice) = files::observe(path, offset, limit)?;
+    excerpt(path, &base, bytes, offset, &slice)
+}
+
+pub(crate) fn excerpt(
+    path: &Path,
+    base: &str,
+    bytes: u64,
+    offset: u64,
+    slice: &[u8],
+) -> Result<Value> {
     ensure!(offset <= bytes, "offset {offset} exceeds file size {bytes}");
-    let text = match std::str::from_utf8(&slice) {
+    let text = match std::str::from_utf8(slice) {
         Ok(text) => text,
         Err(e) if e.error_len().is_none() && offset + (slice.len() as u64) < bytes => {
             std::str::from_utf8(&slice[..e.valid_up_to()])?

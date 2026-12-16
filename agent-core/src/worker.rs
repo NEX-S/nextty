@@ -17,6 +17,12 @@ use tokio::process::Command;
 
 const MAX_BYTES: usize = 1024 * 1024;
 
+#[derive(Clone, serde::Deserialize)]
+pub(crate) struct Source {
+    pub path: String,
+    pub base: String,
+}
+
 pub(crate) struct Workspace {
     dir: TempDir,
     writes: BTreeMap<String, String>,
@@ -52,34 +58,33 @@ impl Workspace {
 
     pub(crate) fn new(
         root: &Path,
-        assigned: &BTreeMap<String, String>,
+        assigned: &[Source],
         writes: &[String],
-    ) -> Result<Self> {
-        let writes = writes
-            .iter()
-            .map(|name| {
-                Ok((
-                    name.clone(),
-                    assigned
-                        .get(name)
-                        .with_context(|| format!("write target not assigned: {name}"))?
-                        .clone(),
-                ))
-            })
-            .collect::<Result<_>>()?;
+    ) -> Result<(Self, Vec<Value>)> {
+        let mut pending: std::collections::HashSet<_> = writes.iter().collect();
+        let mut writes = BTreeMap::new();
         let root = File::open(root)?;
         let dir = tempfile::tempdir()?;
         let mut remaining = MAX_BYTES;
-        for (name, base) in assigned {
+        let mut excerpts = Vec::with_capacity(assigned.len());
+        for Source { path: name, base } in assigned {
             ensure!(
                 name.split('/').all(|p| !matches!(p, "" | "." | "..")),
                 "expected a normalized relative path: {name}"
             );
+            let writable = pending.remove(name);
+            if writable {
+                writes.insert(name.clone(), base.clone());
+            }
             let dest = dir.path().join(name);
             fs::create_dir_all(dest.parent().unwrap())?;
             let file = match source(&root, name) {
                 Ok(f) => f,
-                Err(e) if e.kind() == ErrorKind::NotFound && base == "missing" => continue,
+                Err(e) if e.kind() == ErrorKind::NotFound && base == "missing" => {
+                    ensure!(writable, "assigned file version changed: {name}");
+                    excerpts.push(tools::excerpt(Path::new(name), base, 0, 0, &[])?);
+                    continue;
+                }
                 Err(e) => return Err(e).with_context(|| format!("open assigned file {name}")),
             };
             let meta = file.metadata()?;
@@ -97,13 +102,25 @@ impl Workspace {
                 "assigned file version changed: {name}"
             );
             remaining -= text.len();
+            // Produce the same first read from the verified bytes, in the staging job.
+            let view = &text.as_bytes()[..text.len().min(tools::VIEW)];
+            excerpts.push(tools::excerpt(
+                Path::new(name),
+                base,
+                text.len() as u64,
+                0,
+                view,
+            )?);
             fs::write(&dest, text)?;
             fs::set_permissions(
                 dest,
                 fs::Permissions::from_mode(0o600 | (meta.permissions().mode() & 0o100)),
             )?;
         }
-        Ok(Self { dir, writes })
+        if let Some(name) = pending.into_iter().next() {
+            anyhow::bail!("write target not assigned: {name}");
+        }
+        Ok((Self { dir, writes }, excerpts))
     }
 
     pub(crate) fn edit(&self, args: &Value) -> Result<Value> {
@@ -157,7 +174,7 @@ impl Workspace {
                 Err(e) => return Err(e).with_context(|| format!("worker result {name}")),
             }
         }
-        Ok(json!(changes))
+        Ok(Value::Array(changes))
     }
 }
 
@@ -165,14 +182,46 @@ impl Workspace {
 mod tests {
     use super::*;
 
+    #[test]
+    fn staged_evidence_keeps_assignment_order_and_utf8_boundaries() -> Result<()> {
+        let parent = tempfile::tempdir()?;
+        let prefix = "x".repeat(tools::VIEW - 1);
+        let text = format!("{prefix}中");
+        fs::write(parent.path().join("a"), &text)?;
+        let files = [
+            Source {
+                path: "new".into(),
+                base: "missing".into(),
+            },
+            Source {
+                path: "a".into(),
+                base: files::version(text.as_bytes()),
+            },
+        ];
+        let writes = ["new".into()];
+        let (_, evidence) = Workspace::new(parent.path(), &files, &writes)?;
+        assert_eq!(evidence[0]["path"], "new");
+        assert_eq!(evidence[0]["base"], "missing");
+        assert_eq!(evidence[1]["path"], "a");
+        assert_eq!(evidence[1]["text"], prefix);
+        assert_eq!(evidence[1]["truncated"], true);
+        assert!(Workspace::new(parent.path(), &files, &[]).is_err());
+        fs::write(parent.path().join("a"), format!("{prefix}文"))?;
+        assert!(Workspace::new(parent.path(), &files, &writes).is_err());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn checked_patch_keeps_parent_private() -> Result<()> {
         let parent = tempfile::tempdir()?;
         let base = files::version(b"uncommitted");
         fs::write(parent.path().join("module"), "uncommitted")?;
         fs::write(parent.path().join("sibling"), "private")?;
-        let assigned = BTreeMap::from([("module".into(), base.clone())]);
-        let worker = Workspace::new(parent.path(), &assigned, &["module".into()])?;
+        let assigned = [Source {
+            path: "module".into(),
+            base: base.clone(),
+        }];
+        let (worker, _) = Workspace::new(parent.path(), &assigned, &["module".into()])?;
         worker.edit(
             &json!({"path":"module","base":base,"old_text":"uncommitted","text":"candidate"}),
         )?;

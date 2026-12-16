@@ -44,7 +44,6 @@ enum Block<'a> {
         tool_use_id: &'a Value,
         r#type: &'static str,
     },
-    Other(Value),
 }
 
 impl<'a> Messages<'a> {
@@ -101,26 +100,19 @@ pub(super) fn body(
                 body.content("assistant")
                     .extend(blocks.iter().map(Block::Native));
             }
-            Some("function_call") => {
-                let args = item["arguments"].as_str().context("missing arguments")?;
-                body.content("assistant").push(Block::Other(json!({
-                    "type":"tool_use", "id": item["call_id"], "name": item["name"],
-                    "input": serde_json::from_str::<Value>(args)?
-                })));
-            }
             Some("function_call_output") => body.content("user").push(Block::ToolResult {
                 content: &item["output"],
                 tool_use_id: &item["call_id"],
                 r#type: "tool_result",
             }),
             None => {
-                let role = match item["role"].as_str() {
-                    Some("user" | "developer") => "user",
-                    Some("assistant") => "assistant",
-                    _ => bail!("unsupported message role: {}", item["role"]),
-                };
+                ensure!(
+                    matches!(item["role"].as_str(), Some("user" | "developer")),
+                    "unsupported message role: {}",
+                    item["role"]
+                );
                 let text = item["content"].as_str().context("expected text message")?;
-                body.content(role).push(Block::Text {
+                body.content("user").push(Block::Text {
                     text,
                     r#type: "text",
                 });

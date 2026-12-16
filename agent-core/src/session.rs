@@ -4,7 +4,7 @@ use crate::{
     profile::Profile,
     store::{End, Event, Store},
     tools,
-    worker::Workspace,
+    worker::{Source, Workspace},
 };
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{StreamExt, stream};
@@ -153,12 +153,6 @@ struct Assignment {
     #[serde(default)]
     writes: Vec<String>,
     check: Option<Vec<String>>,
-}
-
-#[derive(serde::Deserialize)]
-struct Source {
-    path: String,
-    base: String,
 }
 
 struct EditedFile {
@@ -507,7 +501,7 @@ fn monitored_command(call: &Call) -> Option<(u64, u64)> {
 }
 
 async fn verify_delivery(d: &Value) -> Result<()> {
-    files::verify(serde_json::from_value(d["sources"].clone())?)
+    files::verify(serde::Deserialize::deserialize(&d["sources"])?)
         .await
         .context("stale child result")
 }
@@ -1870,7 +1864,7 @@ impl Session {
             .await;
     }
     async fn delegate(&self, call: &Call, resume: bool) -> Result<Value> {
-        let tasks: Vec<Assignment> = serde_json::from_value(call.args["tasks"].clone())
+        let tasks: Vec<Assignment> = serde::Deserialize::deserialize(&call.args["tasks"])
             .context("invalid delegate assignments")?;
         ensure!(
             (1..=32).contains(&tasks.len()),
@@ -1973,7 +1967,7 @@ impl Session {
             publish(&detail).await;
             results[i] = result;
         }
-        let mut completed = BTreeMap::new();
+        let mut completed = serde_json::Map::new();
         let mut failed = Vec::new();
         let mut errors = Vec::new();
         for (i, mut r) in results.into_iter().enumerate() {
@@ -1990,14 +1984,19 @@ impl Session {
                 failed.push(key);
                 errors.push(format!("{key}: {error}"));
             } else {
-                completed.insert(key, r);
+                completed.insert(key.clone(), r);
             }
         }
-        Ok(if failed.is_empty() {
-            json!({"deliveries":completed})
+        let (mut result, field) = if failed.is_empty() {
+            (json!({}), "deliveries")
         } else {
-            json!({"error":errors.join("\n"),"failed":failed,"completed":completed})
-        })
+            (
+                json!({"error":errors.join("\n"),"failed":failed}),
+                "completed",
+            )
+        };
+        result[field] = Value::Object(completed);
+        Ok(result)
     }
     async fn worker(&self, id: &str, task: &Assignment) -> Result<Value> {
         let role = task
@@ -2005,45 +2004,48 @@ impl Session {
             .as_ref()
             .map(|name| &self.profile.delegates[name]);
         let staged = role.is_some() || !task.writes.is_empty() || task.check.is_some();
-        let assigned: BTreeMap<_, _> = task
-            .files
-            .iter()
-            .map(|s| (s.path.clone(), s.base.clone()))
-            .collect();
+        let assigned: HashSet<_> = task.files.iter().map(|s| s.path.as_str()).collect();
         ensure!(
             assigned.len() == task.files.len(),
             "duplicate worker source"
         );
-        let workspace = if staged {
-            let (root, files, writes) = (self.root.clone(), assigned.clone(), task.writes.clone());
-            Some(Arc::new(
+        let mut refs: BTreeMap<_, _> = task
+            .files
+            .iter()
+            .map(|s| {
+                (
+                    self.root.join(&s.path).to_string_lossy().into_owned(),
+                    s.base.clone(),
+                )
+            })
+            .collect();
+        let (workspace, context) = if staged {
+            let (root, files, writes) =
+                (self.root.clone(), task.files.clone(), task.writes.clone());
+            let (workspace, context) =
                 tokio::task::spawn_blocking(move || Workspace::new(&root, &files, &writes))
-                    .await??,
-            ))
+                    .await??;
+            (Some(Arc::new(workspace)), context)
         } else {
-            None
+            let mut context = Vec::with_capacity(task.files.len());
+            for source in &task.files {
+                let read = tools::execute(
+                    "read",
+                    &json!({"path":source.path}),
+                    &self.root,
+                    &self.store.dir,
+                )
+                .await?;
+                ensure!(
+                    source.base != "missing" && read["base"] == source.base,
+                    "assigned file version changed: {}",
+                    source.path
+                );
+                context.push(read);
+            }
+            (None, context)
         };
         let root = workspace.as_ref().map_or(self.root.as_path(), |w| w.path());
-        let mut refs: BTreeMap<String, String> = BTreeMap::new();
-        let mut context = vec![];
-        for source in &task.files {
-            let mut r =
-                tools::execute("read", &json!({"path":source.path}), root, &self.store.dir).await?;
-            ensure!(
-                r["base"] == source.base
-                    && (source.base != "missing" || task.writes.contains(&source.path)),
-                "assigned file version changed: {}",
-                source.path
-            );
-            refs.insert(
-                self.root.join(&source.path).to_string_lossy().into_owned(),
-                source.base.clone(),
-            );
-            if staged {
-                r["path"] = json!(source.path);
-            }
-            context.push(r);
-        }
         let mut schema = vec![tools::schema("read")];
         if !task.writes.is_empty() {
             schema.push(tools::schema("edit"));
@@ -2109,7 +2111,7 @@ impl Session {
                                 .find(|s| s.path == std::path::Path::new(path))
                         });
                         ensure!(
-                            !staged || assigned.contains_key(path) || manual.is_some(),
+                            !staged || assigned.contains(path) || manual.is_some(),
                             "child read outside assigned files: {path}"
                         );
                         let mut r =

@@ -300,10 +300,7 @@ async fn response_json(
         let offset = pending.len();
         pending.extend_from_slice(&chunk);
         let mut used = 0;
-        for (i, &byte) in chunk.iter().enumerate() {
-            if byte != b'\n' {
-                continue;
-            }
+        for i in memchr::memchr_iter(b'\n', &chunk) {
             let line = std::str::from_utf8(&pending[used..offset + i])?.trim_end_matches('\r');
             used = offset + i + 1;
             if let Some(value) = line.strip_prefix("data:") {

@@ -84,8 +84,10 @@ fn open_journal(sessions: &Path, resume: Option<&str>) -> Result<(PathBuf, Conne
          COMMIT;",
     )
     .context("cannot acquire session (already open or unavailable)")?;
+    // Read backward by seq here, on input and on end; the unique index
+    // would sort all matching events to find the latest one.
     let goal = db.query_row(
-        "SELECT coalesce(json_extract(body,'$.goal'),0) FROM events WHERE task='root' AND kind='Input' ORDER BY seq DESC LIMIT 1",
+        "SELECT coalesce(json_extract(body,'$.goal'),0) FROM events NOT INDEXED WHERE task='root' AND kind='Input' ORDER BY seq DESC LIMIT 1",
         [], |row| row.get(0),
     ).optional()?.unwrap_or(0);
     Ok((dir, db, goal))
@@ -235,7 +237,7 @@ impl Store {
             } else {
                 let new_task = tx.query_row(
                     "SELECT kind='End' AND json_extract(body,'$.status') IN ('answered','failed')
-                     FROM events WHERE task='root' AND kind IN ('Input','End') ORDER BY seq DESC LIMIT 1",
+                     FROM events NOT INDEXED WHERE task='root' AND kind IN ('Input','End') ORDER BY seq DESC LIMIT 1",
                     [], |row| row.get::<_,bool>(0)
                 ).optional()?;
                 if new_task.is_none() || (!steering && new_task == Some(true)) {
@@ -256,7 +258,7 @@ impl Store {
         self.with(move |db, current_goal| {
             let tx = db.transaction()?;
             let latest:Option<(i64,bool)> = tx.query_row(
-                "SELECT seq,kind='End' FROM events WHERE task='root' AND kind IN ('Input','End') ORDER BY seq DESC LIMIT 1",
+                "SELECT seq,kind='End' FROM events NOT INDEXED WHERE task='root' AND kind IN ('Input','End') ORDER BY seq DESC LIMIT 1",
                 [], |row| Ok((row.get(0)?,row.get(1)?))
             ).optional()?;
             if matches!(end,End::Stopped) && latest.is_none_or(|(_,ended)| ended) {
