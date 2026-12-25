@@ -153,6 +153,64 @@ impl GuiLayout {
     }
 }
 
+fn terminal_aligned_footer(top: f32, footer: f32, cell_height: f32) -> f32 {
+    let rows = ((footer - top - TERMINAL_PADDING * 2.) / cell_height).floor();
+    (top + TERMINAL_PADDING * 2. + rows.max(0.) * cell_height).min(footer)
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn footer_tracks_terminal_grid_when_monitor_is_closed() {
+        for cell_height in [12., 16., 18., 20.5, 24.] {
+            for rows in 1..80 {
+                for remainder in [
+                    0.,
+                    cell_height * 0.25,
+                    cell_height * 0.5,
+                    cell_height - 0.01,
+                ] {
+                    let top = cell_height;
+                    let requested_footer =
+                        top + TERMINAL_PADDING * 2. + rows as f32 * cell_height + remainder;
+                    let footer = terminal_aligned_footer(top, requested_footer, cell_height);
+                    assert!(footer <= requested_footer);
+
+                    for document_rows in [0, 3] {
+                        if document_rows >= rows {
+                            continue;
+                        }
+                        let layout = GuiLayout {
+                            left: 0.,
+                            top,
+                            footer,
+                            status: footer,
+                            side: 0.,
+                            width: 800.,
+                            height: 800.,
+                            panels: crate::ui::PanelLayout {
+                                terminal_columns: 80,
+                                file_width: 0,
+                                agent_width: 0,
+                                document: document_rows > 0,
+                            },
+                            body_rows: rows as u16,
+                            document_rows: document_rows as u16,
+                        };
+                        let cell = (8., cell_height);
+                        let terminal_bottom = layout.origin(cell).1
+                            + f32::from(layout.size(cell).num_lines) * cell_height;
+
+                        assert!((layout.footer - terminal_bottom - TERMINAL_PADDING).abs() < 0.001);
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ScrollTarget {
     Pane(PaneId),
@@ -718,11 +776,15 @@ impl WorkspaceView {
         };
         let top = ch;
         let status = height - ch - 12.;
-        let footer = if self.ui.resources.open {
+        let (footer, status) = if self.ui.resources.open {
             let total = ((status - top) / ch) as u16;
-            (status - (f32::from(self.ui.resources.rows(total)) * ch + 6.)).max(top)
+            (
+                (status - (f32::from(self.ui.resources.rows(total)) * ch + 6.)).max(top),
+                status,
+            )
         } else {
-            status
+            let footer = terminal_aligned_footer(top, status, ch);
+            (footer, footer)
         };
         let body_rows = ((footer - top) / ch) as u16;
         GuiLayout {
