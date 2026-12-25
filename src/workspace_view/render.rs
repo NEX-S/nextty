@@ -212,11 +212,7 @@ impl WorkspaceView {
         self.painter.clear(opaque(crate::panel::BACKGROUND));
         self.painter
             .rect(0., layout.footer, layout.width, 1., BORDER);
-        let summary_y = if self.ui.resources.open {
-            layout.height - self.cell.1 - 6.
-        } else {
-            layout.footer + 6.
-        };
+        let summary_y = layout.status + 6.;
         let (area, column, row, _) = self.locate(layout, self.pointer);
         if self.ui.resources.open {
             let pointer = (area == Area::Monitor).then_some((column, row));

@@ -108,6 +108,7 @@ struct GuiLayout {
     /// Top of the monitor, or of the status bar when the monitor is closed.
     footer: f32,
     status: f32,
+    terminal_offset: f32,
     side: f32,
     width: f32,
     height: f32,
@@ -120,7 +121,11 @@ impl GuiLayout {
     fn origin(self, cell: (f32, f32)) -> (f32, f32) {
         (
             self.left + TERMINAL_PADDING,
-            self.top + f32::from(self.document_rows) * cell.1 + TERMINAL_PADDING - cell.1,
+            self.top
+                + f32::from(self.document_rows) * cell.1
+                + TERMINAL_PADDING
+                + self.terminal_offset
+                - cell.1,
         )
     }
     fn size(self, cell: (f32, f32)) -> WindowSize {
@@ -153,9 +158,10 @@ impl GuiLayout {
     }
 }
 
-fn terminal_aligned_footer(top: f32, footer: f32, cell_height: f32) -> f32 {
-    let rows = ((footer - top - TERMINAL_PADDING * 2.) / cell_height).floor();
-    (top + TERMINAL_PADDING * 2. + rows.max(0.) * cell_height).min(footer)
+fn terminal_vertical_offset(top: f32, footer: f32, cell_height: f32) -> f32 {
+    let available = (footer - top - TERMINAL_PADDING * 2.).max(0.);
+    let remainder = available - (available / cell_height).floor() * cell_height;
+    remainder * 0.5
 }
 
 #[cfg(test)]
@@ -163,7 +169,7 @@ mod layout_tests {
     use super::*;
 
     #[test]
-    fn footer_tracks_terminal_grid_when_monitor_is_closed() {
+    fn terminal_remainder_is_balanced_around_grid_when_monitor_is_closed() {
         for cell_height in [12., 16., 18., 20.5, 24.] {
             for rows in 1..80 {
                 for remainder in [
@@ -173,11 +179,8 @@ mod layout_tests {
                     cell_height - 0.01,
                 ] {
                     let top = cell_height;
-                    let requested_footer =
+                    let footer =
                         top + TERMINAL_PADDING * 2. + rows as f32 * cell_height + remainder;
-                    let footer = terminal_aligned_footer(top, requested_footer, cell_height);
-                    assert!(footer <= requested_footer);
-
                     for document_rows in [0, 3] {
                         if document_rows >= rows {
                             continue;
@@ -187,9 +190,10 @@ mod layout_tests {
                             top,
                             footer,
                             status: footer,
+                            terminal_offset: terminal_vertical_offset(top, footer, cell_height),
                             side: 0.,
                             width: 800.,
-                            height: 800.,
+                            height: footer + cell_height + 12.,
                             panels: crate::ui::PanelLayout {
                                 terminal_columns: 80,
                                 file_width: 0,
@@ -200,10 +204,15 @@ mod layout_tests {
                             document_rows: document_rows as u16,
                         };
                         let cell = (8., cell_height);
+                        let terminal_top = layout.origin(cell).1 + cell_height;
                         let terminal_bottom = layout.origin(cell).1
                             + f32::from(layout.size(cell).num_lines) * cell_height;
+                        let top_padding =
+                            terminal_top - top - f32::from(layout.document_rows) * cell_height;
+                        let bottom_padding = footer - terminal_bottom;
 
-                        assert!((layout.footer - terminal_bottom - TERMINAL_PADDING).abs() < 0.001);
+                        assert!((top_padding - bottom_padding).abs() < 0.001);
+                        assert!(top_padding < TERMINAL_PADDING + cell_height * 0.5 + 0.001);
                     }
                 }
             }
@@ -776,15 +785,14 @@ impl WorkspaceView {
         };
         let top = ch;
         let status = height - ch - 12.;
-        let (footer, status) = if self.ui.resources.open {
+        let (footer, terminal_offset) = if self.ui.resources.open {
             let total = ((status - top) / ch) as u16;
             (
                 (status - (f32::from(self.ui.resources.rows(total)) * ch + 6.)).max(top),
-                status,
+                0.,
             )
         } else {
-            let footer = terminal_aligned_footer(top, status, ch);
-            (footer, footer)
+            (status, terminal_vertical_offset(top, status, ch))
         };
         let body_rows = ((footer - top) / ch) as u16;
         GuiLayout {
@@ -792,6 +800,7 @@ impl WorkspaceView {
             top,
             footer,
             status,
+            terminal_offset,
             side,
             width,
             height,
