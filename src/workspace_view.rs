@@ -120,10 +120,9 @@ struct GuiLayout {
     side: f32,
     width: f32,
     height: f32,
-    panels: crate::ui::PanelLayout,
+    cells: crate::ui::WorkspaceLayout,
     monitor_rows: u16,
     body_rows: u16,
-    document_rows: u16,
 }
 
 impl GuiLayout {
@@ -167,10 +166,9 @@ impl GuiLayout {
             },
             width,
             height,
-            panels,
+            cells: crate::ui::WorkspaceLayout::new(columns, body_rows, panels),
             monitor_rows,
             body_rows,
-            document_rows: crate::file_panel::document_rows(body_rows, panels.document),
         }
     }
 
@@ -185,20 +183,50 @@ impl GuiLayout {
         rows_between(cell_height + MONITOR_GAP, status_divider, cell_height)
     }
 
+    /// Rows between the tab and status rows, including the divider row.
+    /// `Monitor::rows` treats this as the space it may cover.
+    fn monitor_total(height: f32, cell_height: f32) -> u16 {
+        Self::monitor_capacity(height, cell_height).saturating_add(1)
+    }
+
     fn terminal_grid(self) -> TerminalGrid {
-        let rows = self.body_rows.saturating_sub(self.document_rows);
+        let terminal = self.cells.terminal;
         TerminalGrid {
             origin: (
                 self.left + TERMINAL_INSET,
-                self.grid_origin_y() + f32::from(self.document_rows) * self.cell.1,
+                self.grid_origin_y() + f32::from(self.cells.preview.rows) * self.cell.1,
             ),
             size: WindowSize {
-                num_cols: self.panels.terminal_columns,
-                num_lines: rows.saturating_add(1).max(2),
+                num_cols: terminal.cols,
+                num_lines: terminal.rows.saturating_add(1).max(2),
                 cell_width: self.cell.0.round() as u16,
                 cell_height: self.cell.1.round() as u16,
             },
         }
+    }
+
+    /// Pixel bounds of the visible terminal grid: left, top, right, bottom.
+    fn terminal_bounds(self) -> Option<(f32, f32, f32, f32)> {
+        let terminal = self.cells.terminal;
+        if self.side <= 0. || terminal.rows == 0 || terminal.cols == 0 {
+            return None;
+        }
+        let left = self.left + TERMINAL_INSET;
+        let top = self.body_top + f32::from(self.cells.preview.rows) * self.cell.1;
+        let right = self.side - TERMINAL_INSET;
+        let bottom = top + f32::from(terminal.rows) * self.cell.1;
+        (right > left && bottom > top).then_some((left, top, right, bottom))
+    }
+
+    /// Intersects a pane rectangle (x, y, width, height) with the terminal grid.
+    fn clip_terminal(
+        self,
+        (x, y, width, height): (f32, f32, f32, f32),
+    ) -> Option<(f32, f32, f32, f32)> {
+        let (left, top, right, bottom) = self.terminal_bounds()?;
+        let (left, top) = (x.max(left), y.max(top));
+        let (right, bottom) = ((x + width).min(right), (y + height).min(bottom));
+        (right > left && bottom > top).then_some((left, top, right - left, bottom - top))
     }
 
     fn footer_bounds(self) -> Option<(f32, f32)> {
@@ -213,7 +241,7 @@ impl GuiLayout {
 
     /// The window without its tab row and status bar; previews float over it.
     fn canvas(self) -> crate::workspace::Rect {
-        rect(0, 1, (self.width / self.cell.0) as u16, self.body_rows)
+        self.cells.canvas
     }
 
     fn body_cell(self, (x, y): (f32, f32)) -> (u16, u16) {
@@ -284,9 +312,9 @@ mod layout_tests {
                             0,
                         );
                         let grid = layout.terminal_grid();
-                        let pane_rows = layout.body_rows - layout.document_rows;
+                        let pane_rows = layout.body_rows - layout.cells.preview.rows;
                         let pane_top =
-                            layout.body_top + f32::from(layout.document_rows) * cell_height;
+                            layout.body_top + f32::from(layout.cells.preview.rows) * cell_height;
                         let pane_bottom =
                             layout.body_top + f32::from(layout.body_rows) * cell_height;
                         let top_space = layout.body_top - cell_height;
@@ -298,7 +326,7 @@ mod layout_tests {
                         assert!(
                             (grid.origin.1
                                 - top_space
-                                - f32::from(layout.document_rows) * cell_height)
+                                - f32::from(layout.cells.preview.rows) * cell_height)
                                 .abs()
                                 < 0.001
                         );
@@ -449,12 +477,71 @@ mod layout_tests {
                             assert!(layout.monitor_top >= cell_height + MONITOR_GAP);
                         }
                         if layout.body_rows > 0 {
-                            assert_eq!(terminal_rows, layout.body_rows - layout.document_rows);
+                            assert_eq!(terminal_rows, layout.body_rows - layout.cells.preview.rows);
                         }
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn monitor_budget_keeps_four_terminal_rows_before_covering_the_workspace() {
+        let cell_height = 20.;
+        let height = 13. * cell_height;
+        let capacity = GuiLayout::monitor_capacity(height, cell_height);
+        assert_eq!(capacity, 10);
+        let mut monitor = crate::monitor::Monitor::new().unwrap();
+        monitor.open = true;
+        let rows = monitor.rows(GuiLayout::monitor_total(height, cell_height));
+        assert_eq!(rows, 6);
+        let layout = GuiLayout::new(800., height, (8., cell_height), 100, panels(false), rows);
+        assert_eq!(layout.monitor_rows, 6);
+        assert_eq!(layout.body_rows, 4);
+        let (left, top, right, bottom) = layout.terminal_bounds().unwrap();
+        assert_eq!((left, top), (TERMINAL_INSET, layout.body_top));
+        assert_eq!((right, bottom), (800. - TERMINAL_INSET, layout.body_bottom));
+
+        monitor.resize(rows, GuiLayout::monitor_total(height, cell_height));
+        assert_eq!(
+            monitor.rows(GuiLayout::monitor_total(height, cell_height)),
+            6
+        );
+        monitor.resize(capacity, GuiLayout::monitor_total(height, cell_height));
+        assert_eq!(
+            monitor.rows(GuiLayout::monitor_total(height, cell_height)),
+            11,
+            "a monitor larger than the budget covers the workspace"
+        );
+    }
+
+    #[test]
+    fn stale_panes_clip_to_the_terminal_grid() {
+        let layout = GuiLayout::new(
+            800.,
+            480.,
+            (8., 20.),
+            100,
+            crate::ui::PanelLayout {
+                terminal_columns: 100,
+                file_width: 0,
+                agent_width: 0,
+                document: true,
+            },
+            0,
+        );
+        let (left, top, right, bottom) = layout.terminal_bounds().unwrap();
+        assert_eq!(
+            layout.clip_terminal((
+                left - 80.,
+                top - 40.,
+                right - left + 200.,
+                bottom - top + 200.
+            )),
+            Some((left, top, right - left, bottom - top))
+        );
+        assert_eq!(layout.clip_terminal((right, top, 20., 20.)), None);
+        assert_eq!(layout.clip_terminal((left, bottom, 20., 20.)), None);
     }
 
     #[test]
@@ -956,7 +1043,7 @@ impl WorkspaceView {
                 None => return Ok(false),
             },
         };
-        let panels = self.layout().panels;
+        let panels = self.layout().cells.panels;
         let handled = self.ui.alt(&mut self.client, key, panels)?;
         self.dirty |= handled;
         Ok(handled)
@@ -1110,7 +1197,7 @@ impl WorkspaceView {
             .map(|px| (px.min(width * 0.62) / cw).round() as u16);
         let panels = self.ui.panels(columns, preferred);
         let monitor_rows = if self.ui.resources.open {
-            let total = GuiLayout::monitor_capacity(height, ch);
+            let total = GuiLayout::monitor_total(height, ch);
             self.ui.resources.rows(total)
         } else {
             0
@@ -1151,7 +1238,7 @@ impl WorkspaceView {
         } else if x >= layout.side {
             Area::Agent
         } else if x < layout.left
-            || y < layout.body_top + f32::from(layout.document_rows) * self.cell.1
+            || y < layout.body_top + f32::from(layout.cells.preview.rows) * self.cell.1
         {
             Area::Files
         } else {
@@ -1343,7 +1430,7 @@ impl WorkspaceView {
             return self.drag_scrollbar(point.1);
         }
         if self.ui.resources.dragging {
-            let total = GuiLayout::monitor_capacity(layout.height, self.cell.1);
+            let total = GuiLayout::monitor_total(layout.height, self.cell.1);
             let rows =
                 ((layout.status_divider - point.1 - MONITOR_GAP) / self.cell.1).round() as u16;
             self.dirty |= self.ui.resources.resize(rows, total);
@@ -1440,8 +1527,8 @@ impl WorkspaceView {
         self.scrollbars.clear();
         self.chrome(layout);
         let terminal_input = self.ui.terminal_input();
-        if layout.side > 0.
-            && layout.body_rows != 0
+        if let Some((terminal_left, terminal_top, terminal_right, terminal_bottom)) =
+            layout.terminal_bounds()
             && let Some((snapshot, screens)) = self.client.snapshot_and_screens_mut()
         {
             let right = snapshot
@@ -1458,36 +1545,43 @@ impl WorkspaceView {
                 .unwrap_or(0);
             self.caches.retain(|id, _| snapshot.pane(*id).is_some());
             for pane in &snapshot.panes {
+                if pane.rect.y == 0 {
+                    continue;
+                }
                 let origin = (
                     grid_x + f32::from(pane.rect.x) * self.cell.0,
                     grid_y + f32::from(pane.rect.y) * self.cell.1,
                 );
-                let w = if pane.rect.x + pane.rect.cols == right {
-                    layout.side - TERMINAL_INSET - origin.0
+                let right_edge = pane.rect.x + pane.rect.cols == right;
+                let w = if right_edge {
+                    terminal_right - origin.0
                 } else {
                     f32::from(pane.rect.cols) * self.cell.0
                 };
                 let h = f32::from(pane.rect.rows) * self.cell.1;
-                if w <= 0. || h <= 0. {
+                let Some((clip_left, clip_top, clip_width, clip_height)) =
+                    layout.clip_terminal((origin.0, origin.1, w, h))
+                else {
                     continue;
-                }
-                self.painter.clip(origin.0, origin.1, w, h);
+                };
+                let (clip_right, clip_bottom) = (clip_left + clip_width, clip_top + clip_height);
+                self.painter
+                    .clip(clip_left, clip_top, clip_width, clip_height);
                 let active = pane.id == snapshot.focused && self.focused && snapshot.controller;
                 let cache = self.caches.entry(pane.id).or_default();
                 if let Some(screen) = screens.get_mut(&pane.id) {
                     let (ime_column, ime_row) = cache.ime_position(screen);
                     let offset = screen.display_offset();
                     if !screen.mode().contains(Mode::ALT_SCREEN) {
-                        let right_edge = pane.rect.x + pane.rect.cols == right;
                         let x = if right_edge {
                             layout.side
                         } else {
-                            origin.0 + w
+                            (origin.0 + w).min(terminal_right)
                         };
                         let lines = screen.screen_lines();
                         let total = screen.history_size() + lines;
                         let target = ScrollTarget::Pane(pane.id);
-                        let bounds = (x - 3., origin.1, 3., h);
+                        let bounds = (x - 3., clip_top, 3., clip_bottom - clip_top);
                         let bar = Scrollbar::new(target, bounds, total, lines, offset);
                         self.scrollbars.extend(bar);
                     }
@@ -1545,36 +1639,48 @@ impl WorkspaceView {
                     if pane.id == snapshot.focused && terminal_input {
                         let x = origin.0 + ime_column as f32 * self.cell.0;
                         let y = origin.1 + ime_row as f32 * self.cell.1;
-                        if !self.preedit.is_empty() {
-                            let count = text_width(&self.preedit) as f32;
-                            self.painter.rect(
-                                x,
-                                y,
-                                self.cell.0 * count,
-                                self.cell.1,
-                                opaque(self.config.background),
-                            );
-                            self.painter
-                                .text(&self.preedit, x, y, opaque(self.config.foreground));
-                            self.painter.rect(
-                                x,
-                                y + self.cell.1 - 2.,
-                                self.cell.0 * count,
-                                1.,
-                                0x9c8fdcff,
+                        if x >= clip_left && x < clip_right && y >= clip_top && y < clip_bottom {
+                            if !self.preedit.is_empty() {
+                                let count = text_width(&self.preedit) as f32;
+                                self.painter.rect(
+                                    x,
+                                    y,
+                                    self.cell.0 * count,
+                                    self.cell.1,
+                                    opaque(self.config.background),
+                                );
+                                self.painter.text(
+                                    &self.preedit,
+                                    x,
+                                    y,
+                                    opaque(self.config.foreground),
+                                );
+                                self.painter.rect(
+                                    x,
+                                    y + self.cell.1 - 2.,
+                                    self.cell.0 * count,
+                                    1.,
+                                    0x9c8fdcff,
+                                );
+                            }
+                            // Anchor to the insertion point while the IME replaces its preedit text.
+                            self.window.cursor_rect(
+                                x as i32,
+                                y as i32,
+                                self.cell.0 as i32,
+                                self.cell.1 as i32,
                             );
                         }
-                        // Anchor to the insertion point while the IME replaces its preedit text.
-                        self.window.cursor_rect(
-                            x as i32,
-                            y as i32,
-                            self.cell.0 as i32,
-                            self.cell.1 as i32,
-                        );
                     }
                 }
                 self.painter.unclip();
             }
+            self.painter.clip(
+                terminal_left,
+                terminal_top,
+                terminal_right - terminal_left,
+                terminal_bottom - terminal_top,
+            );
             // Meet at gutter centers so nested splits share continuous dividers.
             for pane in &snapshot.panes {
                 let rect = pane.rect;
@@ -1603,10 +1709,17 @@ impl WorkspaceView {
                     );
                 }
             }
+            self.painter.unclip();
             if terminal_input && let Some((x, y, mark)) = crate::ui::focus_mark(snapshot) {
                 let x = grid_x + f32::from(x) * self.cell.0;
                 let y = grid_y + f32::from(y) * self.cell.1;
-                self.painter.text(mark, x, y, opaque(crate::panel::ACCENT));
+                if x >= terminal_left
+                    && x < terminal_right
+                    && y >= terminal_top
+                    && y < terminal_bottom
+                {
+                    self.painter.text(mark, x, y, opaque(crate::panel::ACCENT));
+                }
             }
         }
         self.draw_window_controls(layout);
@@ -1624,7 +1737,7 @@ impl WorkspaceView {
         ));
         let height = layout.body_bottom - layout.body_top;
         if layout.left > 0. && height > 0. {
-            let x = (f32::from(layout.panels.file_width) - 0.5) * self.cell.0;
+            let x = (f32::from(layout.cells.panels.file_width) - 0.5) * self.cell.0;
             self.painter.rect(x, layout.body_top, 1., height, divider);
         }
         if layout.side > 0. && layout.side < layout.width && height > 0. {
@@ -1633,7 +1746,7 @@ impl WorkspaceView {
         }
         self.painter.unclip();
 
-        if layout.body_rows != 0 && (layout.left > 0. || layout.document_rows != 0) {
+        if layout.body_rows != 0 && (layout.left > 0. || layout.cells.preview.rows != 0) {
             self.draw_files(layout);
         }
         self.draw_agent(layout)?;

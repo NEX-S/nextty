@@ -188,12 +188,18 @@ impl Workspace {
         }
         for (id, rect) in layouts {
             let pane = self.panes.get_mut(&id).unwrap();
-            pane.dirty = true;
-            pane.terminal.resize(WindowSize {
+            let size = WindowSize {
                 num_cols: rect.cols,
                 num_lines: rect.rows,
                 ..self.size
-            })?;
+            };
+            if pane.size == size {
+                continue;
+            }
+            pane.dirty |=
+                pane.size.num_cols != size.num_cols || pane.size.num_lines != size.num_lines;
+            pane.size = size;
+            pane.terminal.resize(size)?;
         }
         Ok(())
     }

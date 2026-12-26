@@ -29,6 +29,7 @@ struct Pane {
     terminal: Terminal,
     activity: TabActivity,
     dirty: bool,
+    size: WindowSize,
 }
 #[derive(Default)]
 struct AgentState {
@@ -63,14 +64,15 @@ impl Workspace {
         program: Option<Shell>,
     ) -> io::Result<PaneId> {
         let id = NEXT_PANE.fetch_add(1, Ordering::Relaxed);
+        let size = WindowSize {
+            num_cols: self.size.num_cols,
+            num_lines: self.size.num_lines - 1,
+            ..self.size
+        };
         let terminal = Terminal::new(
             program,
             directory,
-            WindowSize {
-                num_cols: self.size.num_cols,
-                num_lines: self.size.num_lines - 1,
-                ..self.size
-            },
+            size,
             self.foreground,
             self.background,
             self.budget.clone(),
@@ -81,6 +83,7 @@ impl Workspace {
                 terminal,
                 activity: TabActivity::Unknown,
                 dirty: true,
+                size,
             },
         );
         Ok(id)

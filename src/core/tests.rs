@@ -320,6 +320,47 @@ fn alternate_resize_truncates_without_reflowing() {
 }
 
 #[test]
+fn alternate_resize_keeps_its_own_selection() {
+    let (mut core, mut parser) = terminal(8, 3);
+    feed(&mut core, &mut parser, "main\x1b[?1049hALT-ONE\r\nALT-TWO");
+    core.selection_start(
+        Point { line: 0, column: 0 },
+        Side::Left,
+        SelectionType::Simple,
+    );
+    core.selection_update(Point { line: 1, column: 3 }, Side::Right);
+    assert_eq!(selection_to_string(&core).as_deref(), Some("ALT-ONE\nALT-"));
+    resize(&mut core, 20, 5);
+    assert_eq!(selection_to_string(&core).as_deref(), Some("ALT-ONE\nALT-"));
+    resize(&mut core, 20, 1);
+    assert_eq!(core.selection_range(), None);
+}
+
+#[test]
+fn main_resize_keeps_selection_with_hot_scrollback() {
+    let (mut core, mut parser) = terminal(8, 3);
+    feed(&mut core, &mut parser, &"line\r\n".repeat(30));
+    core.selection_start(
+        Point { line: 0, column: 0 },
+        Side::Left,
+        SelectionType::Simple,
+    );
+    core.selection_update(Point { line: 0, column: 3 }, Side::Right);
+    assert_eq!(selection_to_string(&core).as_deref(), Some("line"));
+    resize(&mut core, 16, 4);
+    assert_eq!(selection_to_string(&core).as_deref(), Some("line"));
+}
+
+#[test]
+fn combining_marks_per_cell_are_bounded() {
+    let (mut core, mut parser) = terminal(8, 3);
+    let text = format!("a{}", "\u{301}".repeat(100));
+    parser.advance(&mut core, text.as_bytes());
+    let marks = core.row(0).extra(0).unwrap().zerowidth.len();
+    assert!(marks > 0 && marks <= 32);
+}
+
+#[test]
 fn word_and_line_selection_follow_soft_wraps_and_wide_cells() {
     let (mut core, mut parser) = terminal(5, 4);
     feed(&mut core, &mut parser, "ab界cdef end");

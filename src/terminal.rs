@@ -17,7 +17,55 @@ use crate::sys::{check, owned_fd};
 
 pub(crate) const INPUT_CAPACITY: usize = 256 * 1024;
 const PTY_CHUNK: usize = 8192;
+// Undelivered replies are dropped beyond this bound rather than stalling output.
+const REPLY_CAPACITY: usize = 256 * 1024;
 const HANGUP_GRACE: Duration = Duration::from_millis(100);
+
+struct InputChunk {
+    bytes: Vec<u8>,
+    reply: bool,
+}
+
+#[derive(Default)]
+struct InputQueue {
+    chunks: VecDeque<InputChunk>,
+    offset: usize,
+    user: usize,
+    replies: usize,
+}
+
+impl InputQueue {
+    fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+    fn len(&self) -> usize {
+        self.user + self.replies
+    }
+    fn push(&mut self, bytes: Vec<u8>, reply: bool) {
+        if reply {
+            self.replies += bytes.len();
+        } else {
+            self.user += bytes.len();
+        }
+        self.chunks.push_back(InputChunk { bytes, reply });
+    }
+    fn front(&self) -> &[u8] {
+        &self.chunks[0].bytes[self.offset..]
+    }
+    fn consume(&mut self, count: usize) {
+        self.offset += count;
+        let chunk = &self.chunks[0];
+        if chunk.reply {
+            self.replies -= count;
+        } else {
+            self.user -= count;
+        }
+        if self.offset == chunk.bytes.len() {
+            self.chunks.pop_front();
+            self.offset = 0;
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Shell {
@@ -53,7 +101,7 @@ pub struct Terminal {
     pub core: Core,
     master: Option<File>,
     // Bytes for the child, not yet accepted by the PTY. Dropped once the child's side is gone.
-    input: Option<VecDeque<u8>>,
+    input: Option<InputQueue>,
     parser: crate::vt::Parser,
     child: Child,
     pidfd: OwnedFd,
@@ -144,7 +192,7 @@ impl Terminal {
         Ok(Self {
             core,
             master: Some(master.into()),
-            input: Some(VecDeque::new()),
+            input: Some(InputQueue::default()),
             parser: crate::vt::Parser::new(),
             child,
             pidfd,
@@ -206,10 +254,10 @@ impl Terminal {
             .min()
     }
     fn reading(&self) -> bool {
-        self.read_pos == self.read_len && self.core.history_read_ready()
+        self.master.is_some() && self.read_pos == self.read_len && self.core.history_read_ready()
     }
     pub fn input_pending_bytes(&self) -> usize {
-        self.input.as_ref().map_or(0, VecDeque::len)
+        self.input.as_ref().map_or(0, InputQueue::len)
     }
     pub fn process_metadata(&self) -> &Arc<ProcessMetadata> {
         &self.process_metadata
@@ -230,7 +278,7 @@ impl Terminal {
         }
         // A nonempty queue is already waiting for POLLOUT.
         let idle = queue.is_empty();
-        queue.extend(data);
+        queue.push(data.to_vec(), false);
         self.note_activity();
         if idle {
             self.flush_input()?;
@@ -239,19 +287,19 @@ impl Terminal {
     }
     pub fn try_write(&mut self, data: impl AsRef<[u8]>) -> io::Result<()> {
         let data = data.as_ref();
-        if self.input.is_none() {
+        let Some(queue) = &self.input else {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "PTY input is closed",
             ));
-        }
+        };
         if data.len() > INPUT_CAPACITY {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "input chunk exceeds 256 KiB",
             ));
         }
-        if self.input_pending_bytes() + data.len() > INPUT_CAPACITY {
+        if queue.user + data.len() > INPUT_CAPACITY {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "PTY input queue is full",
@@ -266,25 +314,45 @@ impl Terminal {
         }
         Ok(())
     }
+    fn write_reply(&mut self, data: Vec<u8>) -> io::Result<()> {
+        let Some(queue) = &mut self.input else {
+            return Ok(());
+        };
+        if data.is_empty() {
+            return Ok(());
+        }
+        // Keep reading output from a child that floods queries without draining its
+        // input, so it can still finish; replies beyond the bound are dropped.
+        if queue.replies + data.len() > REPLY_CAPACITY {
+            return Ok(());
+        }
+        let idle = queue.is_empty();
+        queue.push(data, true);
+        if idle {
+            self.flush_input()?;
+        }
+        Ok(())
+    }
     fn flush_input(&mut self) -> io::Result<()> {
-        let queue = self.input.as_mut().unwrap();
-        let master = self.master.as_mut().unwrap();
-        while !queue.is_empty() {
-            match master.write(queue.as_slices().0) {
+        loop {
+            let (Some(queue), Some(master)) = (self.input.as_mut(), self.master.as_mut()) else {
+                return Ok(());
+            };
+            if queue.is_empty() {
+                return Ok(());
+            }
+            match master.write(queue.front()) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-                Ok(count) => {
-                    queue.drain(..count);
-                }
+                Ok(count) => queue.consume(count),
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
                 Err(error) if error.raw_os_error() == Some(libc::EIO) => {
                     self.input = None;
-                    break;
+                    return Ok(());
                 }
                 Err(error) => return Err(error),
             }
         }
-        Ok(())
     }
     pub fn resize(&mut self, size: WindowSize) -> io::Result<()> {
         if let Some(master) = &self.master {
@@ -373,7 +441,7 @@ impl Terminal {
         }
         for event in self.core.take_events() {
             match event {
-                Event::Write(data) => self.write(data)?,
+                Event::Write(data) => self.write_reply(data)?,
                 event => self.core.events.push(event),
             }
         }
@@ -999,6 +1067,68 @@ os.write(1,b'\r\nINPUT:x')
         terminal.try_write(b"x".as_slice()).unwrap();
         assert!(exit_status(&mut terminal).success());
         assert!(content(&terminal).contains("INPUT:x"));
+        assert_eq!(terminal.input_pending_bytes(), 0);
+    }
+
+    #[test]
+    fn protocol_reply_batches_within_the_bound_are_fully_delivered() {
+        let script = r#"import os,tty,threading,time
+tty.setraw(0)
+count=6000
+queries=b'\x1b]4;0;?\x07'
+def write():
+    data=queries*count
+    while data:
+        data=data[os.write(1,data):]
+thread=threading.Thread(target=write)
+thread.start()
+time.sleep(0.1)
+received=0
+while received<count:
+    received+=os.read(0,4096).count(b'\x07')
+thread.join()
+os.write(1,b'\r\nINPUT:')
+assert os.read(0,1)==b'x'
+os.write(1,b'DONE')
+"#;
+        let mut terminal = test_terminal(
+            Some(Shell::new(
+                "python3".into(),
+                vec!["-c".into(), script.into()],
+            )),
+            None,
+            size(24, 80),
+            0xd8dee9,
+            0x14161b,
+        )
+        .unwrap();
+        wait_for(&mut terminal, "INPUT:");
+        assert_eq!(terminal.input_pending_bytes(), 0);
+        terminal.try_write(b"x".as_slice()).unwrap();
+        wait_for(&mut terminal, "DONE");
+        assert_eq!(terminal.input_pending_bytes(), 0);
+    }
+
+    #[test]
+    fn closed_pty_drains_output_even_when_reply_queue_overflows() {
+        let script = r#"import os,tty
+tty.setraw(0)
+data=b'\x1b]4;0;?\x07'*20000
+while data:
+    data=data[os.write(1,data):]
+"#;
+        let mut terminal = test_terminal(
+            Some(Shell::new(
+                "python3".into(),
+                vec!["-c".into(), script.into()],
+            )),
+            None,
+            size(24, 80),
+            0xd8dee9,
+            0x14161b,
+        )
+        .unwrap();
+        assert!(exit_status(&mut terminal).success());
         assert_eq!(terminal.input_pending_bytes(), 0);
     }
 

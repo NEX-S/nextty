@@ -12,7 +12,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, LazyLock, mpsc};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -308,6 +308,8 @@ impl Default for Cell {
         }
     }
 }
+
+const ZEROWIDTH_LIMIT: usize = 32;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Extra {
@@ -954,6 +956,7 @@ pub struct Core {
     pub(crate) events: Vec<Event>,
     title: Option<String>,
     titles: Vec<Option<String>>,
+    title_bytes: usize,
     history: Option<DiskHistory>,
     // Rows that left the hot area, kept to be cleared and scrolled in again.
     recycled: Vec<Row>,
@@ -996,6 +999,7 @@ impl Core {
             events: Vec::new(),
             title: None,
             titles: Vec::new(),
+            title_bytes: 0,
             history: None,
             recycled: Vec::new(),
             blocks: VecDeque::new(),
@@ -1416,13 +1420,30 @@ impl Core {
         }
         let old_base = self.block_origin;
         let alt = self.mode.contains(Mode::ALT_SCREEN);
-        let main_selection = self.selection.take();
+        let selection = self.selection.take();
         let (main, alternate) = if alt {
             (&mut self.inactive, &mut self.active)
         } else {
             (&mut self.active, &mut self.inactive)
         };
         let old_hot = main.rows.len() - old_lines;
+        let mut main_selection = None;
+        let alternate_selection = if let Some(selection) = selection {
+            if alt {
+                Some(selection)
+            } else {
+                let hot = |point: Point| {
+                    let row = i64::from(point.line) + old_hot as i64;
+                    (0..main.rows.len() as i64).contains(&row)
+                };
+                if hot(selection.start) && hot(selection.end) {
+                    main_selection = Some(selection);
+                }
+                None
+            }
+        } else {
+            None
+        };
         let hot_start = old_base - old_hot as u64;
         let cold_view_top =
             (main.offset > old_hot).then(|| old_base.saturating_sub(main.offset as u64));
@@ -1473,6 +1494,17 @@ impl Core {
             history.blank = Row::new(columns, Cell::default());
         }
         alternate.resize_alternate(columns, lines);
+        if let Some(mut selection) = alternate_selection {
+            let clamp = |point: &mut Point| point.column = point.column.min(columns - 1);
+            clamp(&mut selection.start);
+            clamp(&mut selection.end);
+            if [selection.start.line, selection.end.line]
+                .into_iter()
+                .all(|line| line >= 0 && (line as usize) < lines)
+            {
+                self.selection = Some(selection);
+            }
+        }
         self.size = size;
         self.tabs.truncate(columns);
         self.tabs.extend((self.tabs.len()..columns).map(tab_stop));
@@ -1829,10 +1861,20 @@ impl Core {
             } else {
                 return;
             };
-            let row = self.screen_row_mut(line);
-            column = row.leading_column(column);
-            row.extra_mut(column).zerowidth.push(c);
-            self.damage_line(line);
+            let changed = {
+                let row = self.screen_row_mut(line);
+                column = row.leading_column(column);
+                let extra = row.extra_mut(column);
+                if extra.zerowidth.len() < ZEROWIDTH_LIMIT {
+                    extra.zerowidth.push(c);
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                self.damage_line(line);
+            }
             return;
         }
         self.wrap_if_pending();
@@ -2300,11 +2342,16 @@ impl Core {
                     } = self.size;
                     self.write_reply(format_args!("\x1b[8;{num_lines};{num_cols}t"));
                 }
-                22 if self.titles.len() < 4096 => {
+                22 if self.titles.len() < 4096
+                    && self.title_bytes + self.title.as_ref().map_or(0, String::len)
+                        <= TITLE_STACK_BYTES =>
+                {
+                    self.title_bytes += self.title.as_ref().map_or(0, String::len);
                     self.titles.push(self.title.clone());
                 }
                 23 => {
                     if let Some(title) = self.titles.pop() {
+                        self.title_bytes -= title.as_ref().map_or(0, String::len);
                         self.set_title(title);
                     }
                 }
@@ -2417,11 +2464,14 @@ impl Core {
         match command {
             0 | 2 => {
                 let offset = (command_bytes.len() + 1).min(osc.len());
-                self.set_title(Some(String::from_utf8_lossy(&osc[offset..]).into_owned()));
+                if osc.len() - offset <= TITLE_LIMIT {
+                    self.set_title(Some(String::from_utf8_lossy(&osc[offset..]).into_owned()));
+                }
             }
             7 => {
-                if let Some(directory) = parts.next() {
-                    self.set_directory_uri(directory);
+                let offset = (command_bytes.len() + 1).min(osc.len());
+                if osc.len() - offset <= DIRECTORY_LIMIT {
+                    self.set_directory_uri(&osc[offset..]);
                 }
             }
             8 => {
@@ -2447,7 +2497,10 @@ impl Core {
                 }
             }
             4 => {
-                while let (Some(index), Some(value)) = (parts.next(), parts.next()) {
+                for _ in 0..OSC_QUERY_LIMIT {
+                    let (Some(index), Some(value)) = (parts.next(), parts.next()) else {
+                        break;
+                    };
                     if let Some(index) = decimal(index).filter(|i| *i < 256) {
                         self.color_spec(format_args!("4;{index}"), index, value, terminator);
                     }
@@ -2549,6 +2602,11 @@ fn parse_color(bytes: &[u8]) -> Option<Rgb> {
 
 // A view this far outside the cached cold rows loads a new page, so scrolling does not show blanks.
 const PAGE_MARGIN: u64 = 256;
+const TITLE_LIMIT: usize = 4 * 1024;
+const TITLE_STACK_BYTES: usize = 64 * 1024;
+const DIRECTORY_LIMIT: usize = 16 * 1024;
+// A palette query cannot produce more replies than this regardless of OSC length.
+const OSC_QUERY_LIMIT: usize = 1024;
 
 impl Core {
     pub fn enable_history(&mut self, budget: Arc<HistoryBudget>) {
@@ -2769,6 +2827,8 @@ impl Core {
     }
     pub(crate) fn set_directory_uri(&mut self, uri: &[u8]) {
         use std::os::unix::ffi::OsStringExt;
+        static HOSTNAME: LazyLock<Vec<u8>> =
+            LazyLock::new(|| std::fs::read("/proc/sys/kernel/hostname").unwrap_or_default());
         let Some(uri) = uri.strip_prefix(b"file://") else {
             return;
         };
@@ -2776,10 +2836,7 @@ impl Core {
             return;
         };
         let host = &uri[..slash];
-        if !matches!(host, b"" | b"localhost")
-            && !std::fs::read("/proc/sys/kernel/hostname")
-                .is_ok_and(|name| name.trim_ascii_end() == host)
-        {
+        if !matches!(host, b"" | b"localhost") && HOSTNAME.trim_ascii_end() != host {
             return;
         }
         let mut decoded = Vec::with_capacity(uri.len() - slash);

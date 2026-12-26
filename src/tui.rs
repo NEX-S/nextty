@@ -293,14 +293,60 @@ fn terminal_size(fd: RawFd) -> io::Result<WindowSize> {
 /// Where the TUI places each region on the host terminal.
 #[derive(Clone, Copy)]
 struct Layout {
-    /// The panes' size; they start below the tab row, right of the file panel.
+    /// The panes' size; their workspace coordinates start at row one.
     view: WindowSize,
-    /// The window without its tab row and footer; previews float over it.
-    canvas: Rect,
-    panels: crate::ui::PanelLayout,
-    files: Rect,
-    preview: Rect,
-    agent: Rect,
+    cells: crate::ui::WorkspaceLayout,
+    divider: Option<Rect>,
+    /// Monitor graph rows, excluding the divider above and footer below.
+    monitor: Rect,
+    footer: Rect,
+}
+
+impl std::ops::Deref for Layout {
+    type Target = crate::ui::WorkspaceLayout;
+    fn deref(&self) -> &Self::Target {
+        &self.cells
+    }
+}
+
+impl Layout {
+    /// Rows available to the monitor's graph, after the tab, divider and footer.
+    fn monitor_capacity(rows: u16) -> u16 {
+        rows.saturating_sub(3)
+    }
+
+    /// Rows below the tab and above the footer, including workspace and divider.
+    fn monitor_total(rows: u16) -> u16 {
+        rows.saturating_sub(2)
+    }
+
+    fn new(size: WindowSize, panels: crate::ui::PanelLayout, requested_monitor_rows: u16) -> Self {
+        let columns = size.num_cols;
+        let rows = size.num_lines;
+        let footer = rect(0, rows.saturating_sub(1), columns, 1);
+        let monitor_rows = requested_monitor_rows.min(Self::monitor_capacity(rows));
+        let divider = (monitor_rows != 0).then(|| rect(0, footer.y - monitor_rows - 1, columns, 1));
+        let monitor_top = divider.map_or(footer.y, |divider| divider.y + 1);
+        let body_rows = divider
+            .map_or(footer.y, |divider| divider.y)
+            .saturating_sub(1);
+        let cells = crate::ui::WorkspaceLayout::new(columns, body_rows, panels);
+        Self {
+            view: WindowSize {
+                num_cols: cells.terminal.cols,
+                num_lines: (cells.terminal.rows + 1).max(2),
+                ..size
+            },
+            cells,
+            divider,
+            monitor: rect(0, monitor_top, columns, monitor_rows),
+            footer,
+        }
+    }
+
+    fn pane_origin(self, pane: Rect) -> Option<(u16, u16)> {
+        self.cells.workspace_cell(pane.x, pane.y)
+    }
 }
 
 struct Frontend {
@@ -323,6 +369,8 @@ struct Frontend {
     /// Copies queue behind a running transfer so a cut never loses its text.
     copies: VecDeque<ClipboardTransfer>,
     pointer: Option<(u16, u16)>,
+    /// Last workspace cell while the terminal owns a captured pointer drag.
+    terminal_capture_point: Option<(u16, u16)>,
 }
 
 impl Frontend {
@@ -342,38 +390,24 @@ impl Frontend {
             paste: None,
             copies: VecDeque::new(),
             pointer: None,
+            terminal_capture_point: None,
         })
     }
 
     fn layout(&self) -> Layout {
-        let (columns, rows) = (self.size.num_cols, self.size.num_lines);
-        let panels = self.ui.panels(columns, None);
-        let agent = panels.agent_width;
-        let monitor = &self.ui.resources;
-        let chrome = monitor.rows(rows.saturating_sub(2)) + if monitor.open { 2 } else { 1 };
-        let body = rows.saturating_sub(chrome + 1);
-        let document = crate::file_panel::document_rows(body, panels.document);
-        let view = WindowSize {
-            num_cols: panels.terminal_columns,
-            num_lines: (body + 1 - document).max(2),
-            ..self.size
-        };
-        let canvas = rect(0, 1, columns, rows.saturating_sub(2));
-        Layout {
-            view,
-            panels,
-            canvas,
-            files: rect(0, 1, panels.file_width, body),
-            preview: rect(panels.file_width, 1, panels.terminal_columns, document),
-            agent: rect(columns - agent, 1, agent, body),
-        }
+        let panels = self.ui.panels(self.size.num_cols, None);
+        let monitor_rows = self
+            .ui
+            .resources
+            .rows(Layout::monitor_total(self.size.num_lines));
+        Layout::new(self.size, panels, monitor_rows)
     }
 
     fn resize(&mut self) -> io::Result<()> {
         self.ui.search.close(&mut self.client)?;
         self.uncover_focus();
         let layout = self.layout();
-        if layout.files.rows != 0 {
+        if layout.canvas.rows != 0 {
             self.client.send(Action::Resize(layout.view))?;
         }
         self.dirty = true;
@@ -383,8 +417,8 @@ impl Frontend {
     fn uncover_focus(&mut self) {
         let layout = self.layout();
         self.ui.uncover_focus(
-            layout.files.rows == 0,
-            self.ui.agent.open && layout.agent.cols == 0,
+            layout.canvas.rows == 0,
+            self.ui.agent.open && layout.agent_covers(),
         );
     }
 
@@ -452,24 +486,28 @@ impl Frontend {
         Ok(())
     }
 
-    fn draw_resources(&mut self, grid: &mut Grid, top: u16, hover: Option<(Area, u16, u16)>) {
+    fn draw_resources(&mut self, grid: &mut Grid, layout: Layout, hover: Option<(Area, u16, u16)>) {
         use crate::panel::BACKGROUND;
-        let (columns, rows) = (self.size.num_cols, self.size.num_lines);
-        let last = rows - 1;
+        let columns = layout.footer.cols;
         let focused = self.ui.focus == Focus::Monitor;
-        for row in top..rows {
+        let panel_top = layout.divider.map_or(layout.footer.y, |divider| divider.y);
+        for row in panel_top..=layout.footer.y {
             grid.text(0, row, columns, "", MUTED, BACKGROUND);
         }
-        if self.ui.resources.open {
-            draw_border(grid, 0, top, columns, false);
-            let body = i32::from(top) + 1..i32::from(last);
+        if layout.monitor.rows != 0 {
+            let divider = layout.divider.expect("monitor has a divider");
+            draw_border(grid, divider.x, divider.y, divider.cols, false);
+            let body =
+                i32::from(layout.monitor.y)..i32::from(layout.monitor.y + layout.monitor.rows);
             let seconds = self.ui.resources.range as f32;
             let pointer = match hover {
                 Some((Area::Monitor, column, row)) => Some((column, row)),
                 _ => None,
             };
-            let height = last.saturating_sub(top + 1);
-            let view = self.ui.resources.view(columns, height, pointer);
+            let view = self
+                .ui
+                .resources
+                .view(columns, layout.monitor.rows, pointer);
             for plot in view.plots {
                 let visible = body.start + i32::from(plot.clip_top)..body.end;
                 let (width, height) = (usize::from(plot.width), usize::from(plot.height));
@@ -506,7 +544,14 @@ impl Frontend {
         let footer = self.ui.footer(&self.client, columns, pointer);
         for text in &footer.texts {
             let background = text.background(focused).unwrap_or(BACKGROUND);
-            grid.text(text.x, last, text.width, &text.text, text.color, background);
+            grid.text(
+                text.x,
+                layout.footer.y,
+                text.width,
+                &text.text,
+                text.color,
+                background,
+            );
         }
     }
 
@@ -514,29 +559,34 @@ impl Frontend {
     /// cell in that area's grid.
     fn locate(&self, column: u16, row: u16) -> (Area, u16, u16) {
         let layout = self.layout();
-        let (top, last) = (layout.files.rows + 1, self.size.num_lines - 1);
-        let area = self.ui.capture().unwrap_or(if row == 0 {
+        let capture = self.ui.capture();
+        let area = capture.unwrap_or(if row == 0 {
             Area::Tabs
-        } else if row == last {
+        } else if row == layout.footer.y {
             Area::Footer
-        } else if row == top {
+        } else if layout.divider.is_some_and(|divider| row == divider.y) {
             Area::Divider
-        } else if row > top {
+        } else if layout.monitor.contains(column, row) {
             Area::Monitor
         } else if layout.agent.contains(column, row) {
             Area::Agent
-        } else if column < layout.files.cols || layout.preview.contains(column, row) {
+        } else if layout.files.contains(column, row) || layout.preview.contains(column, row) {
             Area::Files
-        } else {
+        } else if layout.terminal.contains(column, row) {
             Area::Terminal
+        } else {
+            Area::Overlay
         });
         match area {
-            Area::Terminal => (
-                area,
-                column.saturating_sub(layout.files.cols),
-                row.saturating_sub(layout.preview.rows),
-            ),
-            Area::Monitor => (area, column, row - top - 1),
+            Area::Terminal => (if capture.is_some() {
+                layout.terminal_cell_clamped(column, row)
+            } else {
+                layout.terminal_cell(column, row)
+            })
+            .map_or((Area::Overlay, column, row), |(column, row)| {
+                (area, column, row)
+            }),
+            Area::Monitor => (area, column, row - layout.monitor.y),
             Area::Footer => (area, column, 0),
             _ => (area, column, row),
         }
@@ -552,12 +602,27 @@ impl Frontend {
         let previous = self.pointer.replace((column, row));
         let moved = previous != self.pointer;
         if self.ui.resources.dragging && kind == PointerKind::Motion {
-            let rows = self.size.num_lines.saturating_sub(row + 2);
+            let layout = self.layout();
+            let rows = layout.footer.y.saturating_sub(row.saturating_add(1));
+            let total = Layout::monitor_total(self.size.num_lines);
             self.dirty |= moved;
-            self.dirty |= self.ui.resources.resize(rows, self.size.num_lines - 2);
+            self.dirty |= self.ui.resources.resize(rows, total);
             return Ok(());
         }
-        let (area, column, row) = self.locate(column, row);
+        let (mut area, mut column, mut row) = self.locate(column, row);
+        let captured = self.ui.capture() == Some(Area::Terminal);
+        if captured {
+            if area == Area::Terminal {
+                self.terminal_capture_point = Some((column, row));
+            } else if matches!(kind, PointerKind::Release(_)) {
+                (column, row) = self
+                    .terminal_capture_point
+                    .expect("terminal capture starts at a visible terminal cell");
+                area = Area::Terminal;
+            } else {
+                return Ok(());
+            }
+        }
         // Motion within the terminal only affects hover. Drawing already checks both
         // the previous and current highlights before allowing an incremental update.
         if kind == PointerKind::Motion
@@ -589,6 +654,14 @@ impl Frontend {
             // The host terminal keeps the primary selection.
             Effect::None | Effect::Primary(_) | Effect::Selected(_) => (),
         }
+        if !captured && self.ui.capture() == Some(Area::Terminal) && area == Area::Terminal {
+            // `Ui::pointer` can begin a selection, split resize or mouse report
+            // on this press. Seed the fallback before a release can arrive
+            // outside the visible terminal without an intervening motion.
+            self.terminal_capture_point = Some((column, row));
+        } else if self.ui.capture() != Some(Area::Terminal) {
+            self.terminal_capture_point = None;
+        }
         Ok(())
     }
 
@@ -603,30 +676,37 @@ impl Frontend {
         output.extend_from_slice(if keypad { b"\x1b=" } else { b"\x1b>" });
         if let (Some(pane), Some(screen)) = (pane, screen) {
             let (point, shape) = screen.cursor();
-            let row = point.line + screen.display_offset() as i32;
-            let x = u32::from(pane.rect.x) + point.column as u32;
-            let y = i32::from(pane.rect.y) + row;
-            if layout.files.rows != 0
-                && shape != CursorShape::Hidden
-                && (0..i32::from(pane.rect.rows)).contains(&row)
-                && x < u32::from(layout.view.num_cols)
-                && y < i32::from(layout.view.num_lines)
+            let screen_row = point.line + screen.display_offset() as i32;
+            if shape != CursorShape::Hidden
+                && let Some((origin_x, origin_y)) = layout.pane_origin(pane.rect)
+                && let (Ok(column), Ok(row)) = (
+                    u16::try_from(u32::from(origin_x) + point.column as u32),
+                    u16::try_from(i32::from(origin_y) + screen_row),
+                )
+                && layout
+                    .pane_rect(pane.rect)
+                    .is_some_and(|visible| visible.contains(column, row))
             {
                 let shape = match shape {
                     CursorShape::Underline => 4,
                     CursorShape::Beam => 6,
                     _ => 2,
                 };
-                let column = x + u32::from(layout.files.cols) + 1;
                 return write!(
                     output,
-                    "\x1b[0m\x1b[{shape} q\x1b[{};{column}H\x1b[?25h",
-                    y + i32::from(layout.preview.rows) + 1
+                    "\x1b[0m\x1b[{shape} q\x1b[{};{}H\x1b[?25h",
+                    u32::from(row) + 1,
+                    u32::from(column) + 1
                 );
             }
         }
         if let Some((column, row)) = self.panel_cursor {
-            write!(output, "\x1b[{};{}H\x1b[?25h", row + 1, column + 1)
+            write!(
+                output,
+                "\x1b[{};{}H\x1b[?25h",
+                u32::from(row) + 1,
+                u32::from(column) + 1
+            )
         } else {
             output.write_all(b"\x1b[?25l")
         }
@@ -756,14 +836,14 @@ impl Frontend {
         output.write_all(b"\x1b[?2026h")?;
         let layout = self.layout();
         let Layout {
-            view: size,
+            view: size, cells, ..
+        } = layout;
+        let crate::ui::WorkspaceLayout {
             preview,
             files,
             agent,
             ..
-        } = layout;
-        let left = files.cols;
-        let host_columns = size.num_cols + left;
+        } = cells;
         let screen = rect(0, 0, self.size.num_cols, self.size.num_lines);
         let (foreground, background) = (self.config.foreground, self.config.background);
         let hover = self.pointer.map(|(column, row)| self.locate(column, row));
@@ -817,17 +897,17 @@ impl Frontend {
             frame.damage.fill(false);
         }
         for pane in &snapshot.panes {
-            if files.rows == 0 || agent.x == 0 {
+            if layout.terminal.rows == 0 || layout.terminal.cols == 0 || layout.agent_covers() {
                 break;
             }
             let Some(screen) = self.client.screens().get(&pane.id) else {
                 continue;
             };
-            let rows = screen
-                .screen_lines()
-                .min(usize::from(pane.rect.rows))
-                .min(usize::from(size.num_lines.saturating_sub(pane.rect.y)));
-            let top = usize::from(preview.rows + pane.rect.y);
+            let Some(visible) = layout.pane_rect(pane.rect) else {
+                continue;
+            };
+            let rows = screen.screen_lines().min(usize::from(visible.rows));
+            let top = usize::from(visible.y);
             let scroll = screen.scrolled;
             // ANSI scroll margins span the entire host width, including any sidebars.
             let full_width = size.num_cols == self.size.num_cols
@@ -876,36 +956,21 @@ impl Frontend {
                             .is_some_and(|current| current.id == block)
                 });
                 let painted = (highlight, object);
-                paint_row(
-                    &mut frame,
-                    screen,
-                    pane,
-                    row,
-                    host_columns,
-                    painted,
-                    (left, preview.rows),
-                );
+                paint_row(&mut frame, screen, visible, row, painted);
             }
         }
         if !incremental {
             self.panel_cursor = None;
-            draw_separators(&mut frame, snapshot, size, left, preview.rows);
+            draw_separators(&mut frame, snapshot, layout);
             if self.ui.terminal_input()
                 && let Some((x, y, mark)) = crate::ui::focus_mark(snapshot)
-                && x < size.num_cols
-                && y < size.num_lines
+                && let Some((x, y)) = layout.workspace_cell(x, y)
+                && layout.terminal.contains(x, y)
             {
-                frame.text(
-                    x + left,
-                    y + preview.rows,
-                    1,
-                    mark,
-                    crate::panel::ACCENT,
-                    background,
-                );
+                frame.text(x, y, 1, mark, crate::panel::ACCENT, background);
             }
-            self.draw_resources(&mut frame, files.rows + 1, hover);
-            if files.rows != 0 && (files.cols != 0 || preview.rows != 0) {
+            self.draw_resources(&mut frame, layout, hover);
+            if layout.canvas.rows != 0 && (files.cols != 0 || preview.rows != 0) {
                 for grid in self.ui.file_grids(files, preview, "", &self.config) {
                     frame.blit(&grid);
                 }
@@ -1002,18 +1067,13 @@ fn draw_tabs(
 fn paint_row(
     frame: &mut Grid,
     screen: &Screen,
-    pane: &PaneView,
+    visible: Rect,
     row: usize,
-    host_columns: u16,
     (highlight, object): (bool, Option<SelectionRange>),
-    (left, top): (u16, u16),
 ) {
-    let x = pane.rect.x + left;
-    if x >= host_columns {
-        return;
-    }
-    let y = top + pane.rect.y + row as u16;
-    let physical_columns = usize::from(pane.rect.cols.min(host_columns - x));
+    let x = visible.x;
+    let y = visible.y + row as u16;
+    let physical_columns = usize::from(visible.cols);
     let columns = screen.columns().min(physical_columns);
     let data = screen.row(row);
     let previous_used = frame.rows[usize::from(y)].used;
@@ -1107,15 +1167,27 @@ fn draw_border(frame: &mut Grid, x: u16, y: u16, count: u16, vertical: bool) {
     }
 }
 
-fn draw_separators(frame: &mut Grid, snapshot: &Snapshot, size: WindowSize, left: u16, top: u16) {
+fn draw_separators(frame: &mut Grid, snapshot: &Snapshot, layout: Layout) {
     for PaneView { rect, .. } in &snapshot.panes {
-        if rect.x > 0 && rect.x <= size.num_cols {
-            let rows = rect.rows.min(size.num_lines.saturating_sub(rect.y));
-            draw_border(frame, rect.x + left - 1, top + rect.y, rows, true);
+        if rect.x > 0
+            && let Some(visible) = layout.project(Rect {
+                x: rect.x - 1,
+                y: rect.y,
+                cols: 1,
+                rows: rect.rows,
+            })
+        {
+            draw_border(frame, visible.x, visible.y, visible.rows, true);
         }
-        if rect.y > 1 && rect.y <= size.num_lines {
-            let columns = rect.cols.min(size.num_cols.saturating_sub(rect.x));
-            draw_border(frame, rect.x + left, top + rect.y - 1, columns, false);
+        if rect.y > 1
+            && let Some(visible) = layout.project(Rect {
+                x: rect.x,
+                y: rect.y - 1,
+                cols: rect.cols,
+                rows: 1,
+            })
+        {
+            draw_border(frame, visible.x, visible.y, visible.cols, false);
         }
     }
 }

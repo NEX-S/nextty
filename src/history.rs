@@ -775,13 +775,65 @@ struct ReadLine {
     cursor: HistoryCursor,
     length: usize,
 }
+struct QueryMatcher {
+    pattern: Vec<u8>,
+    failure: Vec<usize>,
+    matched: usize,
+}
+
+impl QueryMatcher {
+    fn new(pattern: &[u8]) -> Self {
+        let mut failure = vec![0; pattern.len()];
+        let mut matched = 0;
+        for index in 1..pattern.len() {
+            while matched > 0 && pattern[index] != pattern[matched] {
+                matched = failure[matched - 1];
+            }
+            if pattern[index] == pattern[matched] {
+                matched += 1;
+            }
+            failure[index] = matched;
+        }
+        Self {
+            pattern: pattern.to_vec(),
+            failure,
+            matched: 0,
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8], base: u64) -> Option<u64> {
+        if self.pattern.is_empty() {
+            return Some(base);
+        }
+        for (index, &byte) in bytes.iter().enumerate() {
+            while self.matched > 0 && self.pattern[self.matched] != byte {
+                self.matched = self.failure[self.matched - 1];
+            }
+            if self.pattern[self.matched] == byte {
+                self.matched += 1;
+            }
+            if self.matched == self.pattern.len() {
+                let start = base + index as u64 + 1 - self.pattern.len() as u64;
+                self.matched = self.failure[self.matched - 1];
+                return Some(start);
+            }
+        }
+        None
+    }
+
+    fn reset(&mut self) {
+        self.matched = 0;
+    }
+}
+
 struct ReadText<'a> {
     read: &'a HistoryRead,
-    finder: Option<memchr::memmem::Finder<'a>>,
+    matcher: Option<QueryMatcher>,
     cursor: HistoryCursor,
     text: String,
     pending: VecDeque<ReadLine>,
     pending_text: String,
+    stream_len: u64,
     found: bool,
     remaining: usize,
 }
@@ -806,6 +858,10 @@ impl ReadText<'_> {
     fn skip_to(&mut self, row: u64) {
         self.pending.clear();
         self.pending_text.clear();
+        if let Some(matcher) = &mut self.matcher {
+            matcher.reset();
+        }
+        self.stream_len = 0;
         self.cursor.row = row.min(self.read.end.0);
         self.cursor.offset = 0;
         if self.found {
@@ -847,7 +903,7 @@ impl ReadText<'_> {
             offset: offset as u64,
             ..self.cursor
         };
-        let Some(finder) = &self.finder else {
+        let Some(query_len) = self.matcher.as_ref().map(|matcher| matcher.pattern.len()) else {
             return Ok(self.append(cursor, input));
         };
         if self.found {
@@ -857,17 +913,21 @@ impl ReadText<'_> {
             return Ok(clipped);
         }
 
-        let query_len = finder.needle().len();
         let overlap = query_len.saturating_sub(1);
-        let start = self.pending_text.len().saturating_sub(overlap);
         self.pending_text.push_str(input);
         self.pending.push_back(ReadLine {
             cursor,
             length: input.len(),
         });
-        let found = finder
-            .find(&self.pending_text.as_bytes()[start..])
-            .map(|i| start + i);
+        let start = self.stream_len;
+        self.stream_len += input.len() as u64;
+        let base = self.stream_len - self.pending_text.len() as u64;
+        let found = self
+            .matcher
+            .as_mut()
+            .unwrap()
+            .feed(input.as_bytes(), start)
+            .map(|absolute| (absolute - base) as usize);
         if found.is_none() {
             self.advance(cursor, input.len(), input.len());
             // Compact in batches, not once per row of a long query.
@@ -918,14 +978,15 @@ fn read_archive(
 ) -> io::Result<HistoryPage> {
     let mut output = ReadText {
         read,
-        finder: read
+        matcher: read
             .query
             .as_ref()
-            .map(|query| memchr::memmem::Finder::new(query.as_bytes())),
+            .map(|query| QueryMatcher::new(query.as_bytes())),
         cursor: read.cursor,
         text: String::new(),
         pending: VecDeque::new(),
         pending_text: String::new(),
+        stream_len: 0,
         found: false,
         remaining: READ_LIMIT,
     };
@@ -1464,6 +1525,16 @@ pub(crate) mod tests {
         let all = read(&history, 191, hot, None);
         assert_eq!(all.text.lines().count(), 192);
         assert!(!all.has_more);
+    }
+
+    #[test]
+    fn read_query_matches_across_compacted_batches_without_rescanning() {
+        let mut history = History::new(budget(8 << 20));
+        history.append(0, rows(0..300));
+        let query = "xxx\n000151 ";
+        let page = read(&history, 299, (300, Vec::new()), Some(query));
+        assert_eq!(page.matched, Some(true));
+        assert!(page.text.contains(query));
     }
 
     #[test]

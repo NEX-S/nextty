@@ -48,6 +48,351 @@ fn mouse(frontend: &mut Frontend, kind: PointerKind, column: u16, row: u16) {
 }
 
 #[test]
+fn layout_partitions_every_row_without_gaps_or_overlap() {
+    for rows in 2..=80 {
+        for requested_monitor_rows in [0, 1, 4, u16::MAX] {
+            for document in [false, true] {
+                let size = size(100, rows);
+                let panels = crate::ui::PanelLayout {
+                    terminal_columns: size.num_cols - 36,
+                    file_width: 12,
+                    agent_width: 24,
+                    document,
+                };
+                let layout = Layout::new(size, panels, requested_monitor_rows);
+                let body_bottom = layout.canvas.y + layout.canvas.rows;
+
+                assert_eq!(layout.footer, rect(0, rows - 1, size.num_cols, 1));
+                assert_eq!(
+                    layout.monitor.rows,
+                    requested_monitor_rows.min(Layout::monitor_capacity(rows))
+                );
+                assert_eq!(
+                    layout.files,
+                    rect(0, 1, panels.file_width, layout.canvas.rows)
+                );
+                assert_eq!(layout.terminal.x, panels.file_width);
+                assert_eq!(layout.terminal.cols, panels.terminal_columns);
+                assert_eq!(layout.terminal.y, layout.canvas.y + layout.preview.rows);
+                assert_eq!(
+                    layout.terminal.rows + layout.preview.rows,
+                    layout.canvas.rows
+                );
+                assert_eq!(layout.view.num_cols, layout.terminal.cols);
+                assert_eq!(layout.view.num_lines, (layout.terminal.rows + 1).max(2));
+                assert_eq!(
+                    layout.agent,
+                    rect(
+                        size.num_cols - panels.agent_width,
+                        1,
+                        panels.agent_width,
+                        layout.canvas.rows
+                    )
+                );
+                assert!(layout.preview.y >= layout.canvas.y);
+                assert!(layout.preview.y + layout.preview.rows <= body_bottom);
+                assert_eq!(
+                    layout.view.num_lines,
+                    (layout.canvas.rows + 1 - layout.preview.rows).max(2)
+                );
+
+                if layout.monitor.rows == 0 {
+                    assert!(layout.divider.is_none());
+                    assert_eq!(body_bottom, layout.footer.y);
+                    assert_eq!(layout.monitor.y, layout.footer.y);
+                } else {
+                    let divider = layout.divider.unwrap();
+                    assert_eq!(body_bottom, divider.y);
+                    assert_eq!(divider.rows, 1);
+                    assert_eq!(layout.monitor.y, divider.y + 1);
+                    assert_eq!(layout.monitor.y + layout.monitor.rows, layout.footer.y);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn layout_cell_mapping_round_trips_and_clips_stale_panes() {
+    for rows in [2, 3, 4, 8, 24, 80] {
+        for requested_monitor_rows in [0, 1, 7, u16::MAX] {
+            for document in [false, true] {
+                let size = size(100, rows);
+                let panels = crate::ui::PanelLayout {
+                    terminal_columns: 64,
+                    file_width: 12,
+                    agent_width: 24,
+                    document,
+                };
+                let layout = Layout::new(size, panels, requested_monitor_rows);
+                for row in 0..layout.terminal.rows {
+                    for column in 0..layout.terminal.cols {
+                        let workspace = (column, row + 1);
+                        let host = layout.workspace_cell(workspace.0, workspace.1).unwrap();
+                        assert!(layout.terminal.contains(host.0, host.1));
+                        let mapped = layout.terminal_cell(host.0, host.1).unwrap();
+                        assert_eq!(mapped, workspace);
+                        assert_eq!(layout.workspace_cell(mapped.0, mapped.1), Some(host));
+                    }
+                }
+
+                let stale_pane = rect(
+                    0,
+                    1,
+                    panels.terminal_columns.saturating_add(10),
+                    layout.terminal.rows.saturating_add(10),
+                );
+                assert_eq!(
+                    layout.pane_rect(stale_pane),
+                    (layout.terminal.rows != 0).then_some(layout.terminal)
+                );
+                assert_eq!(
+                    layout.project(rect(0, layout.canvas.y + layout.canvas.rows + 1, 1, 1)),
+                    None
+                );
+                assert_eq!(
+                    layout.project(rect(layout.terminal.cols + 1, 1, 1, 1)),
+                    None
+                );
+                // Row zero belongs to the host tab bar, never to a workspace
+                // pane.  Reject it instead of saturating into the terminal's
+                // first row.
+                assert_eq!(layout.project(rect(0, 0, 1, 1)), None);
+                assert_eq!(layout.pane_rect(rect(0, 0, 1, 1)), None);
+                assert_eq!(layout.workspace_cell(0, 0), None);
+                assert_eq!(
+                    layout.terminal_cell(layout.terminal.x, layout.terminal.y),
+                    (layout.terminal.rows != 0 && layout.terminal.cols != 0).then_some((0, 1))
+                );
+                assert_eq!(
+                    layout.terminal_cell(layout.terminal.x.saturating_sub(1), layout.terminal.y),
+                    None
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn monitor_total_keeps_four_terminal_rows_when_the_window_allows_them() {
+    let (client, _) = pair(&[(1, "shell", TabActivity::Idle)], None);
+    let mut frontend = Frontend::new(client, size(80, 13), Config::default()).unwrap();
+    frontend.ui.resources.open = true;
+    let layout = frontend.layout();
+    assert_eq!(layout.monitor.rows, 6);
+    assert_eq!(layout.canvas.rows, 4);
+    assert_eq!(layout.monitor.y, layout.canvas.y + layout.canvas.rows + 1);
+
+    frontend.size = size(80, 12);
+    let layout = frontend.layout();
+    assert_eq!(layout.monitor.rows, 9);
+    assert_eq!(layout.canvas.rows, 0);
+}
+
+#[test]
+fn hit_testing_uses_the_same_monitor_and_footer_rows_as_rendering() {
+    let (client, _) = pair(&[(1, "shell", TabActivity::Idle)], None);
+    let mut frontend = Frontend::new(client, size(80, 24), Config::default()).unwrap();
+    let closed = frontend.layout();
+    assert!(frontend.locate(0, closed.footer.y).0 == Area::Footer);
+    assert!(frontend.locate(0, closed.footer.y - 1).0 == Area::Terminal);
+
+    frontend.ui.resources.open = true;
+    let open = frontend.layout();
+    let divider = open.divider.unwrap();
+    assert!(frontend.locate(0, divider.y).0 == Area::Divider);
+    assert!(frontend.locate(0, open.monitor.y).0 == Area::Monitor);
+    assert!(frontend.locate(0, open.monitor.y + open.monitor.rows - 1).0 == Area::Monitor);
+    assert!(frontend.locate(0, open.footer.y).0 == Area::Footer);
+
+    frontend.size = size(80, 3);
+    let tiny = frontend.layout();
+    assert_eq!(tiny.monitor.rows, 0);
+    assert!(tiny.divider.is_none());
+    assert!(frontend.locate(0, tiny.footer.y - 1).0 == Area::Terminal);
+    assert!(frontend.locate(0, tiny.footer.y).0 == Area::Footer);
+}
+
+#[test]
+fn captured_terminal_drags_clamp_to_the_visible_terminal_grid() {
+    let (mut frontend, mut peer, _) = frontend_with_text(size(80, 24), 22);
+    let layout = frontend.layout();
+    let column = layout.terminal.x + 4;
+    let row = layout.terminal.y + 2;
+    mouse(&mut frontend, PointerKind::Press(0), column, row);
+    assert!(matches!(frontend.ui.capture(), Some(Area::Terminal)));
+
+    assert!(matches!(
+        frontend.locate(0, layout.footer.y),
+        (Area::Terminal, 0, row) if row == layout.terminal.rows
+    ));
+    mouse(&mut frontend, PointerKind::Motion, 0, layout.footer.y);
+    assert!(matches!(
+        actions(&mut frontend.client, &mut peer).last(),
+        Some(Action::SelectionUpdate {
+            pane: 1,
+            point: crate::core::Point {
+                line: 21,
+                column: 0
+            },
+            ..
+        })
+    ));
+    mouse(&mut frontend, PointerKind::Release(0), 0, layout.footer.y);
+    assert!(frontend.ui.capture().is_none());
+}
+
+#[test]
+fn terminal_capture_release_without_motion_survives_a_hidden_terminal() {
+    let (mut frontend, mut peer, _) = frontend_with_text(size(80, 24), 22);
+    let layout = frontend.layout();
+    mouse(
+        &mut frontend,
+        PointerKind::Press(0),
+        layout.terminal.x + 4,
+        layout.terminal.y + 2,
+    );
+    assert!(matches!(frontend.ui.capture(), Some(Area::Terminal)));
+    assert!(frontend.terminal_capture_point.is_some());
+
+    // At two host rows the tab and footer consume the whole screen. A captured
+    // release can no longer map a host cell into a visible terminal grid.
+    frontend.size = size(80, 2);
+    assert_eq!(frontend.layout().terminal.rows, 0);
+    mouse(&mut frontend, PointerKind::Release(0), 4, 1);
+
+    assert!(frontend.ui.capture().is_none());
+    assert!(frontend.terminal_capture_point.is_none());
+    assert!(matches!(
+        actions(&mut frontend.client, &mut peer).as_slice(),
+        [Action::SelectionStart { pane: 1, .. }]
+    ));
+}
+
+#[test]
+fn terminal_cursor_maps_workspace_cells_to_one_based_host_coordinates() {
+    let (mut frontend, mut peer, mut terminal) = frontend_with_text(size(120, 24), 22);
+    Parser::new().advance(&mut terminal, b"\x1b[?25h\x1b[3;5H");
+    peer.send_response(Response::State(
+        None,
+        vec![(1, Update::capture(&terminal, true))],
+        0,
+    ))
+    .unwrap();
+    peer.flush().unwrap();
+    frontend.poll().unwrap();
+    frontend.ui.files_open = true;
+
+    let layout = frontend.layout();
+    assert!(layout.terminal.x > 0);
+    let mut output = Vec::new();
+    frontend.draw_cursor(&mut output, layout).unwrap();
+    let expected = format!("\x1b[4;{}H\x1b[?25h", layout.terminal.x + 5);
+    assert!(
+        output
+            .windows(expected.len())
+            .any(|window| window == expected.as_bytes()),
+        "cursor output {:?} did not contain {:?}",
+        String::from_utf8_lossy(&output),
+        expected
+    );
+}
+
+#[test]
+fn rendered_terminal_ends_at_the_layout_boundary_before_divider_and_footer() {
+    for monitor_open in [false, true] {
+        let (mut frontend, _, _) = frontend_with_text(size(80, 24), 22);
+        frontend.ui.resources.open = monitor_open;
+        draw(&mut frontend);
+
+        let layout = frontend.layout();
+        let frame = frontend.frame.as_ref().unwrap();
+        let terminal_bottom = layout.canvas.y + layout.canvas.rows - 1;
+        assert_eq!(frame.rows[usize::from(terminal_bottom)].cells[0].c, 'r');
+        assert!(frame.rows[usize::from(layout.footer.y)].used > 0);
+
+        if let Some(divider) = layout.divider {
+            assert!(layout.monitor.contains(0, divider.y + 1));
+            assert_eq!(frame.rows[usize::from(divider.y)].cells[0].c, '─');
+            assert_eq!(layout.monitor.y, terminal_bottom + 2);
+            assert_eq!(layout.monitor.y + layout.monitor.rows, layout.footer.y);
+        } else {
+            assert_eq!(terminal_bottom + 1, layout.footer.y);
+        }
+    }
+}
+
+#[test]
+fn resources_restore_the_panel_background_before_drawing_content() {
+    let (mut frontend, _, _) = frontend_with_text(size(80, 24), 22);
+    frontend.ui.resources.open = true;
+    frontend.config.background = 0xabcdef;
+    draw(&mut frontend);
+
+    let layout = frontend.layout();
+    let divider = layout.divider.unwrap();
+    let frame = frontend.frame.as_ref().unwrap();
+    let background = crate::panel::rgb(crate::panel::BACKGROUND);
+    assert!(
+        frame.rows[usize::from(divider.y)]
+            .cells
+            .iter()
+            .all(|cell| cell.bg == background),
+        "divider must use the panel background rather than the terminal theme"
+    );
+}
+
+#[test]
+fn tiny_windows_draw_without_crossing_their_layout_bounds() {
+    for columns in 2..=24 {
+        for rows in 2..=8 {
+            let (client, _) = pair(&[(1, "shell", TabActivity::Idle)], None);
+            let mut frontend =
+                Frontend::new(client, size(columns, rows), Config::default()).unwrap();
+            frontend.ui.resources.open = true;
+            draw(&mut frontend);
+            frontend.ui.resources.open = false;
+            draw(&mut frontend);
+        }
+    }
+}
+
+#[test]
+fn stale_pane_separators_never_paint_the_monitor_or_footer() {
+    let (mut frontend, _, _) = frontend_with_text(size(80, 24), 22);
+    frontend.ui.resources.open = true;
+    let layout = frontend.layout();
+    let mut snapshot = frontend.client.snapshot().unwrap().clone();
+    snapshot.panes[0].rect = rect(1, layout.canvas.rows + 1, layout.terminal.cols, u16::MAX);
+
+    let mut frame = Grid::new(
+        rect(0, 0, frontend.size.num_cols, frontend.size.num_lines),
+        Config::default().foreground,
+        crate::panel::BACKGROUND,
+    );
+    for row in &mut frame.rows {
+        for cell in &mut row.cells {
+            cell.c = 'X';
+        }
+    }
+    draw_separators(&mut frame, &snapshot, layout);
+
+    let divider = layout.divider.unwrap();
+    assert!(
+        frame.rows[usize::from(divider.y)]
+            .cells
+            .iter()
+            .all(|cell| cell.c == 'X')
+    );
+    assert!(
+        frame.rows[usize::from(layout.footer.y)]
+            .cells
+            .iter()
+            .all(|cell| cell.c == 'X')
+    );
+}
+
+#[test]
 fn stdout_hangup_child() {
     let Some(socket) = std::env::var_os("NEXTTY_TEST_OUTPUT_HANGUP_SOCKET") else {
         return;
@@ -331,14 +676,30 @@ fn agent_editor_takes_whole_characters_and_replaces_invalid_bytes() {
 #[test]
 fn sparse_redraw_erases_old_text_and_keeps_styled_trailing_spaces() {
     use crate::core::{Cell, Row};
-    let pane = pane(1, 1, rect(0, 0, 40, 2));
+    let layout = Layout::new(
+        size(40, 3),
+        crate::ui::PanelLayout {
+            terminal_columns: 40,
+            file_width: 0,
+            agent_width: 0,
+            document: false,
+        },
+        0,
+    );
+    let pane = pane(1, 1, rect(0, 1, 40, 2));
     // The bytes that repaint pane row 0 over a host row holding stale text.
     let draw_row = |screen: &Screen| {
-        let area = rect(0, 0, 40, 2);
+        let area = rect(0, 0, 40, 3);
         let mut previous = Grid::new(area, 0xcccccc, 0x202020);
-        previous.text(0, 0, 1, "?", 0xcccccc, 0x202020);
+        previous.text(0, 1, 1, "?", 0xcccccc, 0x202020);
         let mut grid = Grid::new(area, 0xcccccc, 0x202020);
-        paint_row(&mut grid, screen, &pane, 0, 40, (false, None), (0, 0));
+        paint_row(
+            &mut grid,
+            screen,
+            layout.pane_rect(pane.rect).unwrap(),
+            0,
+            (false, None),
+        );
         let mut output = Vec::new();
         grid.ansi(&mut output, Some(&previous)).unwrap();
         output
@@ -351,14 +712,14 @@ fn sparse_redraw_erases_old_text_and_keeps_styled_trailing_spaces() {
     update.rows[0].1 = Row::from_parts(cells, false, 1, Vec::new());
     let mut screen = Screen::default();
     screen.apply(update);
-    let mut host = Core::new(size(40, 2), 0xcccccc, 0x202020);
+    let mut host = Core::new(size(40, 3), 0xcccccc, 0x202020);
     let mut parser = Parser::new();
-    parser.advance(&mut host, b"old contents must disappear");
+    parser.advance(&mut host, b"\x1b[2;1Hold contents must disappear");
     parser.advance(&mut host, &draw_row(&screen));
-    assert_eq!(host.row(0).cells[0].c, 'x');
-    assert!(host.row(0).cells[1..].iter().all(|cell| cell.c == ' '));
+    assert_eq!(host.row(1).cells[0].c, 'x');
+    assert!(host.row(1).cells[1..].iter().all(|cell| cell.c == ' '));
     assert_eq!(
-        host.row(0).cells[39].bg,
+        host.row(1).cells[39].bg,
         Color::Spec(screen.color(Color::Indexed(1)))
     );
 
@@ -371,7 +732,7 @@ fn sparse_redraw_erases_old_text_and_keeps_styled_trailing_spaces() {
     parser.advance(&mut host, &output);
     let background = Color::Spec(screen.color(Color::Named(NamedColor::Background)));
     assert!(
-        host.row(0)
+        host.row(1)
             .cells
             .iter()
             .all(|cell| cell.c == ' ' && cell.bg == background)

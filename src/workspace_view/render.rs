@@ -305,10 +305,10 @@ impl WorkspaceView {
     }
 
     pub(super) fn draw_files(&mut self, layout: GuiLayout) {
-        let left = layout.panels.file_width;
+        let left = layout.cells.panels.file_width;
         let list = rect(0, 1, left, layout.body_rows);
         let width = ((layout.side / self.cell.0) as u16).saturating_sub(left);
-        let preview = rect(left, 1, width, layout.document_rows);
+        let preview = rect(left, 1, width, layout.cells.preview.rows);
         for grid in self
             .ui
             .file_grids(list, preview, &self.preedit, &self.config)

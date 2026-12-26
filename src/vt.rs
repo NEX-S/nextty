@@ -191,6 +191,8 @@ impl Csi {
 }
 
 const OSC_RETAIN_LIMIT: usize = 16 * 1024;
+// Longer OSC strings are consumed through their terminator but never retained.
+const OSC_LIMIT: usize = 1024 * 1024;
 
 /// Frames input into text and control sequences for `Core`; only incomplete input stays here.
 #[derive(Default)]
@@ -200,6 +202,7 @@ pub struct Parser {
     utf8: [u8; 4],
     utf8_len: usize,
     osc: Vec<u8>,
+    osc_overflow: bool,
 }
 
 #[inline]
@@ -309,6 +312,7 @@ impl Parser {
 
     fn clear_osc(&mut self) {
         self.osc.clear();
+        self.osc_overflow = false;
         // A large clipboard or title must not stay resident in an idle parser.
         self.osc.shrink_to(OSC_RETAIN_LIMIT);
     }
@@ -336,14 +340,16 @@ impl Parser {
                     };
                 }
                 b'\\' if matches!(self.state, State::OscEscape | State::IgnoreStringEscape) => {
-                    if self.state == State::OscEscape {
+                    if self.state == State::OscEscape && !self.osc_overflow {
                         core.osc(&self.osc, "\x1b\\");
                     }
                     self.clear_osc();
                     self.state = State::Ground;
                 }
                 0x07 if matches!(self.state, State::Osc | State::OscEscape) => {
-                    core.osc(&self.osc, "\x07");
+                    if !self.osc_overflow {
+                        core.osc(&self.osc, "\x07");
+                    }
                     self.clear_osc();
                     self.state = State::Ground;
                 }
@@ -354,7 +360,10 @@ impl Parser {
                 }
                 _ if self.state == State::Osc && !byte.is_ascii_control() => {
                     let length = text_prefix(bytes);
-                    self.osc.extend_from_slice(&bytes[..length]);
+                    let room = OSC_LIMIT.saturating_sub(self.osc.len());
+                    let keep = length.min(room);
+                    self.osc.extend_from_slice(&bytes[..keep]);
+                    self.osc_overflow |= keep != length;
                     return length;
                 }
                 _ => (),
@@ -386,6 +395,7 @@ impl Parser {
                 }
                 b']' => {
                     self.osc.clear();
+                    self.osc_overflow = false;
                     self.state = State::Osc;
                 }
                 b'P' | b'X' | b'^' | b'_' => self.state = State::IgnoreString,
@@ -537,5 +547,62 @@ mod tests {
         assert_eq!(titles(&mut core), [None]);
         parser.advance(&mut core, b"\x1b]2;\x07\x1b]0;\x07");
         assert_eq!(titles(&mut core), [Some(String::new())]);
+    }
+
+    #[test]
+    fn one_palette_query_batch_keeps_replies_bounded() {
+        let (mut core, _) = terminal(8, 3);
+        let mut query = b"4;".to_vec();
+        for _ in 0..10_000 {
+            query.extend_from_slice(b"0;?;");
+        }
+        query.pop();
+        core.osc(&query, "\x07");
+        let events = core.take_events();
+        let [Event::Write(reply)] = events.as_slice() else {
+            panic!("expected one reply batch, got {events:?}");
+        };
+        assert!(reply.len() <= 32 * 1024);
+    }
+
+    #[test]
+    fn oversized_osc_payloads_are_bounded_and_directory_uris_keep_semicolons() {
+        let (mut core, mut parser) = terminal(8, 3);
+        let title = |core: &mut Core| {
+            core.take_events()
+                .into_iter()
+                .find_map(|event| match event {
+                    crate::core::Event::Title(title) => Some(title),
+                    _ => None,
+                })
+        };
+        parser.advance(&mut core, b"\x1b]2;keep\x07");
+        assert_eq!(title(&mut core), Some(Some("keep".into())));
+
+        // Oversized payloads are consumed and ignored without blocking later output.
+        let mut bounded = Vec::new();
+        bounded.extend_from_slice(b"\x1b]2;");
+        bounded.extend(std::iter::repeat_n(b't', 5000));
+        bounded.extend_from_slice(b"\x07\x1b]7;file:///tmp/a;b\x07");
+        bounded.extend_from_slice(b"\x1b]7;file:///");
+        bounded.extend(std::iter::repeat_n(b'x', 20 * 1024));
+        bounded.extend_from_slice(b"\x07Z");
+        parser.advance(&mut core, &bounded);
+        assert_eq!(title(&mut core), None);
+        assert_eq!(core.title(), "keep");
+        assert_eq!(
+            core.current_directory(),
+            Some(std::path::Path::new("/tmp/a;b"))
+        );
+        assert_eq!(core.row(0).cells[0].c, 'Z');
+
+        let mut huge = Vec::new();
+        huge.extend_from_slice(b"\x1b]52;c;");
+        huge.extend(std::iter::repeat_n(b'A', OSC_LIMIT));
+        huge.extend_from_slice(b"\x1b\\after");
+        parser.advance(&mut core, &huge);
+        assert!(core.take_events().is_empty());
+        assert!(parser.osc.is_empty());
+        assert!(parser.osc.capacity() < OSC_LIMIT);
     }
 }

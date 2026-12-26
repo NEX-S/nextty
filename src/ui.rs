@@ -319,12 +319,114 @@ pub(crate) fn block_at(client: &Client, pane: PaneId, point: Point) -> Option<(P
     screen.row_output(row).map(|block| (pane, block.id))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PanelLayout {
     pub terminal_columns: u16,
     pub file_width: u16,
     pub agent_width: u16,
     pub document: bool,
+}
+
+/// Cell-grid workspace geometry shared by both frontends.
+///
+/// Workspace coordinates start at row one and columns relative to the terminal
+/// grid. Methods map them to host-terminal cells and clip against the visible grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WorkspaceLayout {
+    pub canvas: Rect,
+    pub panels: PanelLayout,
+    pub files: Rect,
+    pub preview: Rect,
+    pub terminal: Rect,
+    pub agent: Rect,
+}
+
+impl WorkspaceLayout {
+    pub fn new(columns: u16, body_rows: u16, panels: PanelLayout) -> Self {
+        let document_rows = crate::file_panel::document_rows(body_rows, panels.document);
+        let terminal = rect(
+            panels.file_width,
+            1 + document_rows,
+            panels.terminal_columns,
+            body_rows - document_rows,
+        );
+        Self {
+            canvas: rect(0, 1, columns, body_rows),
+            panels,
+            files: rect(0, 1, panels.file_width, body_rows),
+            preview: rect(panels.file_width, 1, panels.terminal_columns, document_rows),
+            terminal,
+            agent: rect(
+                columns.saturating_sub(panels.agent_width),
+                1,
+                panels.agent_width,
+                body_rows,
+            ),
+        }
+    }
+
+    /// Maps a workspace cell to host-terminal coordinates.
+    pub fn workspace_cell(self, column: u16, row: u16) -> Option<(u16, u16)> {
+        let row = row.checked_sub(1)?;
+        Some((
+            self.terminal.x.checked_add(column)?,
+            self.terminal.y.checked_add(row)?,
+        ))
+    }
+
+    /// Maps a host cell in the terminal grid to workspace coordinates.
+    pub fn terminal_cell(self, column: u16, row: u16) -> Option<(u16, u16)> {
+        if !self.terminal.contains(column, row) {
+            return None;
+        }
+        Some((
+            column - self.terminal.x,
+            (row - self.terminal.y).checked_add(1)?,
+        ))
+    }
+
+    /// Clamps a captured drag into the visible terminal grid.
+    pub fn terminal_cell_clamped(self, column: u16, row: u16) -> Option<(u16, u16)> {
+        if self.terminal.cols == 0 || self.terminal.rows == 0 {
+            return None;
+        }
+        self.terminal_cell(
+            column.clamp(self.terminal.x, self.terminal.x + self.terminal.cols - 1),
+            row.clamp(self.terminal.y, self.terminal.y + self.terminal.rows - 1),
+        )
+    }
+
+    /// Clips a workspace rectangle to the visible terminal grid.
+    pub fn project(self, area: Rect) -> Option<Rect> {
+        let (x, y) = self.workspace_cell(area.x, area.y)?;
+        let (x, y) = (u32::from(x), u32::from(y));
+        let right = (x + u32::from(area.cols)).min(u32::from(self.terminal.x + self.terminal.cols));
+        let bottom =
+            (y + u32::from(area.rows)).min(u32::from(self.terminal.y + self.terminal.rows));
+        let x = x.max(u32::from(self.terminal.x));
+        let y = y.max(u32::from(self.terminal.y));
+        if x >= right || y >= bottom {
+            return None;
+        }
+        Some(rect(
+            u16::try_from(x).ok()?,
+            u16::try_from(y).ok()?,
+            u16::try_from(right - x).ok()?,
+            u16::try_from(bottom - y).ok()?,
+        ))
+    }
+
+    pub fn pane_rect(self, pane: Rect) -> Option<Rect> {
+        if pane.y == 0 {
+            return None;
+        }
+        self.project(pane)
+    }
+
+    /// Whether the Agent panel occupies the whole workspace.
+    pub fn agent_covers(self) -> bool {
+        self.agent.cols != 0 && self.agent.cols >= self.canvas.cols
+    }
 }
 
 #[derive(Clone, Copy)]
