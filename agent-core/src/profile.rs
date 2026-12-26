@@ -126,35 +126,44 @@ impl Profile {
     ) -> Result<Self> {
         let root = crate::xdg("XDG_CONFIG_HOME", ".config")?.join("agent/profiles");
         ensure!(root.is_absolute(), "profile config root must be absolute");
-        let (cfg, skills) = definition(&root, name)?;
-        let delegates = delegates(&root, &cfg.delegates)?;
         let dir = root.join(name);
-        // Reject a substituted command or handbook before starting any profile process.
-        if let Some(old) = saved {
-            ensure!(
-                old.get("delegates")
-                    .map_or(delegates.is_empty(), |prior| *prior == json!(delegates)),
-                "delegate profiles or skill manuals changed; restore them or start a new session"
-            );
-            ensure!(
-                old["instructions"] == cfg.instructions
-                    && old["tools"] == json!(cfg.tools)
-                    && old["mcp"] == json!(cfg.mcp),
-                "profile {} changed; restore it or start a new session",
-                dir.join("profile.toml").display()
-            );
-            let index = json!(skills);
-            let before = old["skills"]
-                .as_array()
-                .context("invalid saved skill index")?;
-            let now = index.as_array().unwrap();
-            if let Some(s) = now
-                .iter()
-                .find(|s| !before.contains(s))
-                .or_else(|| before.iter().find(|s| !now.contains(s)))
-            {
-                bail!("skill index changed: {}", s["path"]);
+        let (profile_name, profile_root, previous) =
+            (name.to_owned(), root.clone(), saved.cloned());
+        // Profile files, skills and delegate handbooks are read and hashed off the runtime.
+        let (cfg, skills, delegates) = tokio::task::spawn_blocking(move || {
+            let (cfg, skills) = definition(&profile_root, &profile_name)?;
+            let delegates = delegates(&profile_root, &cfg.delegates)?;
+            // Reject a substituted command or handbook before starting any profile process.
+            if let Some(old) = &previous {
+                ensure!(
+                    old.get("delegates")
+                        .map_or(delegates.is_empty(), |prior| *prior == json!(delegates)),
+                    "delegate profiles or skill manuals changed; restore them or start a new session"
+                );
+                ensure!(
+                    old["instructions"] == cfg.instructions
+                        && old["tools"] == json!(cfg.tools)
+                        && old["mcp"] == json!(cfg.mcp),
+                    "profile {} changed; restore it or start a new session",
+                    profile_root.join(&profile_name).join("profile.toml").display()
+                );
+                let index = json!(skills);
+                let before = old["skills"]
+                    .as_array()
+                    .context("invalid saved skill index")?;
+                let now = index.as_array().unwrap();
+                if let Some(s) = now
+                    .iter()
+                    .find(|s| !before.contains(s))
+                    .or_else(|| before.iter().find(|s| !now.contains(s)))
+                {
+                    bail!("skill index changed: {}", s["path"]);
+                }
             }
+            Ok((cfg, skills, delegates))
+        })
+        .await??;
+        if saved.is_some() {
             crate::files::verify(read_skills)
                 .await
                 .context("previously read skill changed")?;

@@ -9,6 +9,7 @@ use std::{
     io::Read,
     os::unix::fs::PermissionsExt,
     path::PathBuf,
+    sync::OnceLock,
     time::{Duration, SystemTime},
 };
 
@@ -383,7 +384,10 @@ pub struct Model {
     pub settings: ModelSettings,
     client: reqwest::Client,
     url: reqwest::Url,
-    key: String,
+    key_file: Option<PathBuf>,
+    selected_base: String,
+    configured_base: Option<String>,
+    key: OnceLock<Result<String>>,
     store: Store,
     max_retries: u8,
 }
@@ -433,15 +437,38 @@ impl Model {
             format!("{path}/responses")
         };
         url.set_path(&path);
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .connect_timeout(Duration::from_secs(30))
+            .tcp_user_timeout(MODEL_IDLE)
+            .read_timeout(MODEL_IDLE)
+            .build()?;
+        Ok(Self {
+            settings,
+            client,
+            url,
+            key_file,
+            selected_base: selected.clone(),
+            configured_base: base,
+            key: OnceLock::new(),
+            store,
+            max_retries,
+        })
+    }
+    fn load_key(&self) -> Result<String> {
         let key = match env::var("LLMUX_API_KEY") {
             Ok(key) => key,
             Err(env::VarError::NotPresent) => {
-                let path = key_file.context("Set LLMUX_API_KEY or configure agent_key_file")?;
+                let path = self
+                    .key_file
+                    .as_ref()
+                    .context("Set LLMUX_API_KEY or configure agent_key_file")?;
                 ensure!(
-                    Some(selected) == base.as_ref(),
+                    Some(&self.selected_base) == self.configured_base.as_ref(),
                     "agent_key_file is only used with its configured agent_base_url; set LLMUX_API_KEY for a different route"
                 );
-                let mut file = File::open(&path)
+                let mut file = File::open(path)
                     .with_context(|| format!("open agent_key_file {}", path.display()))?;
                 let metadata = file.metadata()?;
                 ensure!(
@@ -455,21 +482,16 @@ impl Model {
             Err(e) => return Err(e).context("LLMUX_API_KEY is not valid text"),
         };
         ensure!(!key.is_empty(), "llmux API key is empty");
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .connect_timeout(Duration::from_secs(30))
-            .tcp_user_timeout(MODEL_IDLE)
-            .read_timeout(MODEL_IDLE)
-            .build()?;
-        Ok(Self {
-            settings,
-            client,
-            url,
-            key,
-            store,
-            max_retries,
-        })
+        Ok(key)
+    }
+    fn key(&self) -> Result<&str> {
+        match self.key.get_or_init(|| self.load_key()) {
+            Ok(key) => Ok(key),
+            Err(error) => Err(anyhow::anyhow!("{error:#}")),
+        }
+    }
+    pub fn validate_key(&self) -> Result<()> {
+        self.key().map(|_| ())
     }
     pub fn messages(&self) -> bool {
         self.url.path().ends_with("/messages")
@@ -511,13 +533,14 @@ impl Model {
     }
 
     fn post(&self, bytes: Vec<u8>) -> Result<reqwest::Request> {
+        let key = self.key()?;
         let request = self.client.post(self.url.clone());
         let request = if self.messages() {
             request
-                .header("x-api-key", &self.key)
+                .header("x-api-key", key)
                 .header("anthropic-version", "2023-06-01")
         } else {
-            request.bearer_auth(&self.key)
+            request.bearer_auth(key)
         };
         Ok(request
             .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -595,6 +618,7 @@ impl Model {
             .len() as u64;
         let reserved = bytes + output;
         let seq = self.store.reserve(task, reserved).await?;
+        let key = self.key()?;
         let response = self.client.execute(request).await.map_err(|e| {
             let phase = if e.is_connect() {
                 "could not connect to the model gateway"
@@ -607,7 +631,7 @@ impl Model {
                 format!(
                     "Model {}: {phase}: {}. No tools dispatched from this response.",
                     self.settings.model,
-                    detail.replace(&self.key, "[redacted]")
+                    detail.replace(key, "[redacted]")
                 ),
                 retry,
                 None,
@@ -643,7 +667,7 @@ impl Model {
                 format!(
                     "Model {}, HTTP {status}: {}. No tools dispatched from this response.",
                     self.settings.model,
-                    detail.replace(&self.key, "[redacted]")
+                    detail.replace(key, "[redacted]")
                 ),
                 retry,
                 after,
@@ -701,7 +725,7 @@ impl Model {
                     .effort
                     .as_deref()
                     .unwrap_or("upstream default"),
-                message.replace(&self.key, "[redacted]")
+                message.replace(key, "[redacted]")
             );
             if full {
                 return Err(anyhow::Error::msg(ContextFull(detail)));

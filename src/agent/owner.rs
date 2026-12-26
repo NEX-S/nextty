@@ -220,7 +220,7 @@ mod tests {
         assert_eq!(patch.messages.len(), 1);
         assert_eq!(patch.messages[0].text, "中文🙂");
         assert!(patch.changes.is_none());
-        assert!(!mirror.restore_patch(&patch).unwrap());
+        assert!(!mirror.restore_patch(&patch).unwrap().redraw);
         assert_eq!(mirror.messages, agent.messages);
         agent.messages[1].text.push_str("done");
         agent.messages.push(message("Tool", "checked".into()));
@@ -230,11 +230,41 @@ mod tests {
         assert_eq!(mirror.messages, agent.messages);
         agent.messages[1].role = "shell · done".into();
         agent.published = None;
-        assert!(mirror.restore_patch(&agent.patch()).unwrap());
+        assert!(mirror.restore_patch(&agent.patch()).unwrap().redraw);
         agent.messages.remove(0);
         agent.published = None;
         let patch = agent.patch();
         assert_eq!((patch.start, patch.prefix_bytes), (0, 0));
+        mirror.restore_patch(&patch).unwrap();
+        assert_eq!(mirror.messages, agent.messages);
+    }
+
+    #[test]
+    fn changed_tool_message_publishes_only_the_suffix() {
+        let message = |role: &str, text: &str, id: Option<&str>| AgentMessage {
+            turn: 1,
+            role: role.into(),
+            text: text.into(),
+            id: id.map(Into::into),
+            tool: None,
+        };
+        let mut agent = Agent {
+            messages: vec![
+                message("You", "question", None),
+                message("Tool", "first", Some("a")),
+                message("Tool", "second", Some("b")),
+                message("Agent", "done", None),
+            ],
+            ..Agent::default()
+        };
+        let mut mirror = AgentView::default();
+        mirror.restore_patch(&agent.patch()).unwrap();
+        agent.messages[1].text = "updated".into();
+        agent.message_changed(1);
+        let patch = agent.patch();
+        assert_eq!((patch.start, patch.prefix_bytes), (1, 0));
+        assert_eq!(patch.messages.len(), 3);
+        assert_eq!(patch.messages[0].text, "updated");
         mirror.restore_patch(&patch).unwrap();
         assert_eq!(mirror.messages, agent.messages);
     }
@@ -250,12 +280,12 @@ mod tests {
             removed: 1,
             ..AgentChange::default()
         });
-        assert!(mirror.restore_patch(&agent.patch()).unwrap());
+        assert!(mirror.restore_patch(&agent.patch()).unwrap().redraw);
         assert_eq!(mirror.changes, agent.changes);
         agent.published = None;
         assert!(agent.patch().changes.is_none());
         agent.changes_omitted = 1;
-        assert!(mirror.restore_patch(&agent.patch()).unwrap());
+        assert!(mirror.restore_patch(&agent.patch()).unwrap().redraw);
         assert_eq!((mirror.changes.len(), mirror.changes_omitted), (1, 1));
     }
 

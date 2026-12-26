@@ -69,7 +69,7 @@ impl AgentView {
 
     /// Applies an owner patch; returns false when it only extends the streamed reply, which
     /// is redrawn once its Markdown is ready.
-    pub fn restore_patch(&mut self, patch: &AgentModelPatch) -> io::Result<bool> {
+    pub fn restore_patch(&mut self, patch: &AgentModelPatch) -> io::Result<ModelChange> {
         let reply = |message: &AgentMessage| message.role == "Agent" && message.id.is_none();
         let appended = match (
             self.messages.get(patch.start as usize..),
@@ -92,6 +92,10 @@ impl AgentView {
             || busy != self.busy
             || patch.changes.is_some()
             || patch.changes_omitted != self.changes_omitted;
+        let full = patch.changes.is_some()
+            || patch.changes_omitted != self.changes_omitted
+            || (!appended && patch.start == 0 && !patch.messages.is_empty());
+        let from = (!full && redraw && !patch.messages.is_empty()).then_some(patch.start as usize);
         if self.awaiting_input
             && patch.messages.iter().any(|message| {
                 message.role == "You"
@@ -111,8 +115,14 @@ impl AgentView {
         self.confirming_settings &= busy;
         self.awaiting_input &= busy;
         self.busy = busy;
-        Ok(redraw)
+        Ok(ModelChange { redraw, full, from })
     }
+}
+
+pub(crate) struct ModelChange {
+    pub(crate) redraw: bool,
+    full: bool,
+    from: Option<usize>,
 }
 
 #[derive(Default)]
@@ -1294,16 +1304,19 @@ impl AgentPanel {
             return Ok(false);
         };
         let stamp = session.selection_stamp();
-        let redraw = session.model.restore_patch(&patch)?;
+        let change = session.model.restore_patch(&patch)?;
         session.send_blocked &= session.model.busy;
         if session.rewind.is_some() && session.rewind_index().is_none() {
             session.finish_rewind();
         }
-        if redraw {
+        session.sync_rendered();
+        if change.full || session.columns == 0 {
             session.columns = 0;
-            session.sync_rendered();
+            session.layout_from = None;
+        } else if let Some(from) = change.from {
+            session.invalidate_from(from);
         }
-        Ok(redraw | session.keep_selection(stamp))
+        Ok(change.redraw | session.keep_selection(stamp))
     }
 
     fn restore_view_state(&mut self, drafts: AgentDrafts) {
@@ -1790,6 +1803,7 @@ pub(crate) struct AgentSession {
     pub lines: Vec<AgentLine>,
     pub columns: usize,
     append_from: Option<(usize, usize)>,
+    layout_from: Option<usize>,
     rendered: Vec<Option<RenderedMarkdown>>,
     pub editor_scroll: Option<usize>,
     rewind: Option<(u64, Prompt)>,
@@ -2373,9 +2387,38 @@ impl AgentSession {
         Ok(())
     }
 
+    fn invalidate_from(&mut self, index: usize) {
+        if self.columns == 0 || index >= self.model.messages.len() {
+            return;
+        }
+        let messages = &self.model.messages;
+        let mut from = index;
+        while from > 0
+            && messages[from - 1].turn == messages[from].turn
+            && routine_action(&messages[from - 1])
+            && routine_action(&messages[from])
+        {
+            from -= 1;
+        }
+        self.layout_from = Some(self.layout_from.map_or(from, |old| old.min(from)));
+    }
+
     pub fn layout(&mut self, columns: usize) {
-        let append = self.append_from.take().filter(|_| self.columns == columns);
-        if self.columns == columns && append.is_none() {
+        let resized = self.columns != columns;
+        let append = if resized {
+            self.append_from = None;
+            None
+        } else {
+            self.append_from.take()
+        };
+        let invalidate = if resized {
+            self.layout_from = None;
+            None
+        } else {
+            self.layout_from.take()
+        };
+        let append = append.filter(|_| invalidate.is_none());
+        if !resized && append.is_none() && invalidate.is_none() {
             return;
         }
         let previous_lines = self.lines.len();
@@ -2390,21 +2433,47 @@ impl AgentSession {
             })
             .flatten();
         let mut lines = std::mem::take(&mut self.lines);
-        if let Some((line, _)) = append {
+        let messages = &self.model.messages;
+        let present = |id: &String| {
+            messages
+                .iter()
+                .any(|message| message.id.as_ref() == Some(id))
+        };
+        self.expanded_tools.retain(present);
+        self.expanded_groups.retain(present);
+        let (first, offset) = if let Some((line, offset)) = append {
             lines.truncate(line);
+            (messages.len() - 1, offset)
+        } else if let Some(from) = invalidate {
+            let cut = lines.iter().position(|line| match line {
+                AgentLine::Role(message) | AgentLine::Text { message, .. } => *message >= from,
+                AgentLine::ToolGroup(range) => range.end > from,
+                AgentLine::Edit(_) | AgentLine::Blank => false,
+            });
+            let aligned = cut.is_some_and(|cut| {
+                (from == 0 || cut > 0)
+                    && match &lines[cut] {
+                        AgentLine::Role(message) | AgentLine::Text { message, .. } => {
+                            *message == from
+                        }
+                        AgentLine::ToolGroup(range) => range.start == from,
+                        AgentLine::Edit(_) | AgentLine::Blank => false,
+                    }
+            });
+            if aligned {
+                lines.truncate(cut.unwrap());
+                (from, 0)
+            } else if cut.is_none() && !lines.is_empty() {
+                // The changed suffix starts after every existing line.
+                (from, 0)
+            } else {
+                lines.clear();
+                (0, 0)
+            }
         } else {
             lines.clear();
-            let messages = &self.model.messages;
-            let present = |id: &String| {
-                messages
-                    .iter()
-                    .any(|message| message.id.as_ref() == Some(id))
-            };
-            self.expanded_tools.retain(present);
-            self.expanded_groups.retain(present);
-        }
-        let first = append.map_or(0, |_| self.model.messages.len() - 1);
-        let offset = append.map_or(0, |(_, offset)| offset);
+            (0, 0)
+        };
         if let Some((_, edit)) = &mut self.rewind {
             edit.layout(columns.saturating_sub(usize::from(MARKED_INDENT)), 1, None);
         }
@@ -3575,6 +3644,75 @@ mod tests {
         session.layout(32);
         assert!(session.line_of(6).is_some());
         assert_eq!(session.model.messages.len(), 9);
+    }
+
+    #[test]
+    fn incremental_tool_update_matches_full_layout() {
+        let mut panel = AgentPanel {
+            open: true,
+            ..AgentPanel::default()
+        };
+        let mut messages = vec![message(1, "You", "goal", None)];
+        messages.extend((0..6).map(|i| command(&format!("cmd {i}"), Some(0))));
+        let mut running = command("building", None);
+        running.tool.as_mut().unwrap().status = ToolStatus::Running;
+        running.tool.as_mut().unwrap().exit_code = None;
+        messages.push(running);
+        let session = panel.active_mut();
+        session.model.messages = messages;
+        session.model.scroll = 3;
+        session.layout(28);
+        let updated = command("building", Some(0));
+        let patch = AgentModelPatch {
+            session: session.id,
+            busy: true,
+            start: 7,
+            prefix_bytes: 0,
+            messages: vec![updated],
+            ..AgentModelPatch::default()
+        };
+        panel.apply_model(patch).unwrap();
+        let session = panel.active_mut();
+        assert_eq!(session.layout_from, Some(1));
+        session.layout(28);
+        let keys = |session: &AgentSession| {
+            session
+                .lines
+                .iter()
+                .map(|line| match line {
+                    AgentLine::Role(message) => ('r', *message, 0..0),
+                    AgentLine::ToolGroup(group) => ('g', group.start, group.clone()),
+                    AgentLine::Text { message, range } => ('t', *message, range.clone()),
+                    AgentLine::Blank => ('b', 0, 0..0),
+                    AgentLine::Edit(index) => ('e', *index, 0..0),
+                })
+                .collect::<Vec<_>>()
+        };
+        let incremental = keys(session);
+        let scroll = session.model.scroll;
+        session.columns = 0;
+        session.layout(28);
+        assert_eq!(keys(session), incremental);
+        assert_eq!(session.model.scroll, scroll);
+
+        let next = message(1, "You", "follow-up", None);
+        let patch = AgentModelPatch {
+            session: session.id,
+            busy: true,
+            start: session.model.messages.len() as u32,
+            messages: vec![next],
+            ..AgentModelPatch::default()
+        };
+        panel.apply_model(patch).unwrap();
+        let session = panel.active_mut();
+        assert_eq!(session.layout_from, Some(8));
+        session.layout(28);
+        let incremental = keys(session);
+        let scroll = session.model.scroll;
+        session.columns = 0;
+        session.layout(28);
+        assert_eq!(keys(session), incremental);
+        assert_eq!(session.model.scroll, scroll);
     }
 
     #[test]

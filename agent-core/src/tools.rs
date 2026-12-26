@@ -123,6 +123,7 @@ pub(crate) fn edit(path: &Path, args: &Value, limit: usize) -> Result<String> {
     let old = args["old_text"].as_str().context(
         "Existing files require old_text. Read the current file and supply a unique exact match",
     )?;
+    files::check_edit_size(path, limit)?;
     let (current, bytes, before) = files::observe(path, 0, limit)?;
     ensure!(
         current == base,
@@ -346,6 +347,19 @@ mod tests {
         args["text"] = json!("newer");
         assert!(edit(&path, &args, VIEW).is_err());
         assert_eq!(fs::read_to_string(&path)?, original.replace('8', "9"));
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_edit_rejects_before_hashing() -> Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("large.bin");
+        let file = fs::File::create(&path)?;
+        file.set_len((VIEW + 1) as u64)?;
+        let args = json!({"base":"ignored","old_text":"a","text":"b"});
+        let error = edit(&path, &args, VIEW).unwrap_err();
+        assert!(format!("{error:#}").contains(&format!("exceeds {VIEW} byte edit limit")));
+        assert_eq!(fs::metadata(&path)?.len(), (VIEW + 1) as u64);
         Ok(())
     }
 

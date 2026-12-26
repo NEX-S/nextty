@@ -298,11 +298,18 @@ impl Evidence {
                     || (base != "missing"
                         && self.edited.get(path).is_some_and(|old| old.base != base))
                 {
+                    let pane = if pane_write {
+                        pane
+                    } else if call.name == "read" {
+                        self.edited.get(path).and_then(|old| old.pane)
+                    } else {
+                        None
+                    };
                     self.edited.insert(
                         path.into(),
                         EditedFile {
                             base: base.into(),
-                            pane: if pane_write { pane } else { None },
+                            pane,
                         },
                     );
                     self.revision += 1;
@@ -594,6 +601,42 @@ async fn pending_checks_gate_delivery_even_without_an_edit() -> Result<()> {
     }
     evidence.record(&shell, &json!({"command":124,"exit_code":0}));
     assert_eq!(evidence.verdict("done", true, None).await?, "done");
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn rereading_a_pane_edit_keeps_its_workspace_version_check() -> Result<()> {
+    let mut evidence = Evidence::default();
+    let write = Call {
+        id: "write".into(),
+        name: "edit_file".into(),
+        args: json!({"pane":7}),
+    };
+    evidence.record(
+        &write,
+        &json!({"written":true,"path":"/workspace/a","base":"v1"}),
+    );
+    let read = Call {
+        id: "read".into(),
+        name: "read".into(),
+        args: json!({}),
+    };
+    evidence.record(&read, &json!({"path":"/workspace/a","base":"v2"}));
+    assert_eq!(evidence.edited["/workspace/a"].pane, Some(7));
+    assert_eq!(evidence.edited["/workspace/a"].base, "v2");
+    let (calls, mut rx) = mpsc::unbounded_channel();
+    let workspace = WorkspaceTools {
+        schemas: vec![],
+        calls,
+    };
+    let (verdict, ()) = tokio::join!(evidence.verdict("ok", false, Some(&workspace)), async {
+        let req = rx.recv().await.unwrap();
+        assert_eq!(req.name, "file_version");
+        assert_eq!(req.args, json!({"path":"/workspace/a","pane":7}));
+        req.reply.send(Ok(json!({"base":"v2"}))).unwrap();
+    });
+    assert!(verdict?.starts_with("Unverified"));
     Ok(())
 }
 
@@ -1187,6 +1230,10 @@ impl Session {
             None => settings,
         };
         let model = Model::new(settings, base_url, key_file, store.clone(), max_retries)?;
+        if history.replay.end.is_none() {
+            // Reopening a finished session only reports its saved outcome and needs no key.
+            model.validate_key()?;
+        }
         let protocol = if model.messages() {
             "messages"
         } else {
@@ -1310,14 +1357,13 @@ impl Session {
         text: &str,
         observation: String,
         rewind: Option<u64>,
-        steering: bool,
     ) -> Result<()> {
-        self.submit(Some(turn), text, Some(observation), rewind, steering)
+        self.submit(Some(turn), text, Some(observation), rewind)
             .await
     }
 
     pub async fn input(&self, text: &str) -> Result<()> {
-        self.submit(None, text, None, None, false).await
+        self.submit(None, text, None, None).await
     }
 
     async fn submit(
@@ -1326,7 +1372,6 @@ impl Session {
         text: &str,
         observation: Option<String>,
         rewind: Option<u64>,
-        steering: bool,
     ) -> Result<()> {
         self.ensure_active()?;
         ensure!(!text.trim().is_empty(), "empty message");
@@ -1353,7 +1398,7 @@ impl Session {
         // A cancelled write may still commit; don't retain a stale in-memory copy.
         let mut replay = self.replay.lock().await;
         let current = replay.take();
-        let event = self.store.input(turn, rewind, body, steering).await?;
+        let event = self.store.input(turn, rewind, body).await?;
         if rewind.is_none()
             && let Some(mut state) = current
         {

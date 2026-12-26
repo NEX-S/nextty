@@ -58,8 +58,10 @@ pub(crate) struct Agent {
     pending_send: Option<AgentSend>,
     sent_context: BTreeMap<u64, Vec<ContextItem>>,
     dirty: bool,
-    // Only the last published message can grow. Any other edit invalidates this cursor.
+    // Only the last published message can grow. Any other edit publishes from the first
+    // changed message through the end instead of resending the whole transcript.
     published: Option<(usize, usize)>,
+    dirty_from: Option<usize>,
     published_changes: Arc<Vec<AgentChange>>,
 }
 
@@ -212,7 +214,7 @@ impl Agent {
         self.runtime
             .as_mut()
             .unwrap()
-            .send(self.turn + 1, send, target, root, self.busy)?;
+            .send(self.turn + 1, send, target, root)?;
         self.observed_input
             .insert(pane, screen.shell.input_generation);
         self.observed_activity.insert(pane, screen.activity);
@@ -243,8 +245,18 @@ impl Agent {
         Ok(())
     }
 
+    fn message_changed(&mut self, index: usize) {
+        self.dirty_from = Some(self.dirty_from.map_or(index, |from| from.min(index)));
+    }
+
+    fn reset_published(&mut self) {
+        self.published = None;
+        self.dirty_from = None;
+    }
+
     fn interrupt_tools(&mut self) {
-        for message in &mut self.messages {
+        let mut changed = None;
+        for (index, message) in self.messages.iter_mut().enumerate() {
             if let Some(tool) = &mut message.tool
                 && tool.status == ToolStatus::Running
                 && !self
@@ -254,8 +266,11 @@ impl Agent {
             {
                 tool.elapsed_ms = tool.elapsed();
                 tool.status = ToolStatus::Interrupted;
-                self.published = None;
+                changed = Some(changed.map_or(index, |from: usize| from.min(index)));
             }
+        }
+        if let Some(index) = changed {
+            self.message_changed(index);
         }
     }
 
@@ -270,7 +285,7 @@ impl Agent {
                         || (m.role == "Agent" && matches!(event, Event::Message("Retry", _))))
             }) {
                 self.messages.pop();
-                self.published = None;
+                self.reset_published();
             }
             match event {
                 Event::Tool { id, tool } => {
@@ -283,14 +298,13 @@ impl Agent {
                     });
                 }
                 Event::ToolDetail { id, text } => {
-                    if let Some(message) = self
+                    if let Some(index) = self
                         .messages
-                        .iter_mut()
-                        .rev()
-                        .find(|m| m.turn == self.turn && m.id.as_ref() == Some(&id))
+                        .iter()
+                        .rposition(|m| m.turn == self.turn && m.id.as_ref() == Some(&id))
                     {
-                        message.text = text;
-                        self.published = None;
+                        self.messages[index].text = text;
+                        self.message_changed(index);
                     }
                 }
                 Event::Receipt {
@@ -301,21 +315,21 @@ impl Agent {
                     status,
                     shell,
                 } => {
-                    if let Some(message) = self
+                    let index = self
                         .messages
-                        .iter_mut()
-                        .rev()
-                        .find(|m| m.turn == self.turn && m.id.as_ref() == Some(&id))
-                        && let Some(tool) = &mut message.tool
+                        .iter()
+                        .rposition(|m| m.turn == self.turn && m.id.as_ref() == Some(&id));
+                    if let Some(index) = index
+                        && let Some(tool) = &mut self.messages[index].tool
                     {
                         tool.status = status;
                         tool.elapsed_ms = elapsed_ms;
                         tool.sampled_at = Instant::now();
                         tool.exit_code = exit_code;
-                        if tool.name != "delegate" || message.text.is_empty() {
-                            message.text = text;
+                        if tool.name != "delegate" || self.messages[index].text.is_empty() {
+                            self.messages[index].text = text;
                         }
-                        self.published = None;
+                        self.message_changed(index);
                         if status == ToolStatus::Running
                             && let Some(key) = shell
                         {
@@ -339,16 +353,8 @@ impl Agent {
                     }
                 }
                 Event::Message(role, text) => {
-                    if role == "Agent"
-                        && let Some(message) = self
-                            .messages
-                            .last_mut()
-                            .filter(|m| m.role == "Agent" && m.turn == self.turn)
-                    {
-                        if message.text != text {
-                            message.text = text;
-                            self.published = None;
-                        }
+                    if role == "Agent" {
+                        self.set_agent_message(text);
                     } else {
                         self.message(role, text);
                     }
@@ -361,7 +367,7 @@ impl Agent {
                     if let Some(turn) = send.rewind {
                         self.messages.retain(|message| message.turn < turn);
                         self.sent_context.retain(|key, _| *key < turn);
-                        self.published = None;
+                        self.reset_published();
                     }
                     self.turn += 1;
                     if !send.basket.is_empty() {
@@ -403,15 +409,16 @@ impl Agent {
         }
         self.advance(client);
         if client.snapshot().is_some() {
+            let mut changed = None;
             self.running_shells.retain(|&(pane, cmd), (turn, id)| {
-                let Some(message) = self
+                let Some(index) = self
                     .messages
-                    .iter_mut()
-                    .rev()
-                    .find(|m| m.turn == *turn && m.id.as_ref() == Some(id))
+                    .iter()
+                    .rposition(|m| m.turn == *turn && m.id.as_ref() == Some(id))
                 else {
                     return false;
                 };
+                let message = &mut self.messages[index];
                 let tool = message.tool.as_mut().unwrap();
                 let block = client
                     .screens()
@@ -432,20 +439,32 @@ impl Agent {
                     tool.status = status;
                     tool.exit_code = exit_code;
                     self.dirty = true;
-                    self.published = None;
+                    changed = Some(changed.map_or(index, |from: usize| from.min(index)));
                 }
                 status == ToolStatus::Running
             });
+            if let Some(index) = changed {
+                self.message_changed(index);
+            }
         }
         Ok(())
     }
 
     fn patch(&mut self) -> AgentModelPatch {
+        let changed = self.dirty_from.take();
         let (start, prefix_bytes) = match self.published {
-            Some((count, bytes)) if count > 0 && self.messages[count - 1].text.len() != bytes => {
-                (count - 1, bytes)
+            Some((count, bytes)) => {
+                let (cursor_start, cursor_prefix) =
+                    if count > 0 && self.messages[count - 1].text.len() != bytes {
+                        (count - 1, bytes)
+                    } else {
+                        (count, 0)
+                    };
+                match changed {
+                    Some(index) if index <= cursor_start => (index, 0),
+                    _ => (cursor_start, cursor_prefix),
+                }
             }
-            Some((count, _)) => (count, 0),
             None => {
                 self.sent_context
                     .retain(|turn, _| self.messages.iter().any(|m| m.turn == *turn));
@@ -495,6 +514,23 @@ impl Agent {
         });
     }
 
+    /// Replaces the trailing streamed reply; a completed answer after tool rows starts a new one.
+    fn set_agent_message(&mut self, text: String) {
+        let trailing = self
+            .messages
+            .last()
+            .is_some_and(|m| m.role == "Agent" && m.turn == self.turn);
+        if trailing {
+            let index = self.messages.len() - 1;
+            if self.messages[index].text != text {
+                self.messages[index].text = text;
+                self.message_changed(index);
+            }
+        } else {
+            self.message("Agent", text);
+        }
+    }
+
     fn trim(&mut self) {
         let mut bytes = self.messages.iter().map(|m| m.text.len()).sum::<usize>();
         while self.messages.len() > 1 && (bytes > TRANSCRIPT_LIMIT || self.messages.len() > 128) {
@@ -505,7 +541,7 @@ impl Agent {
                 break;
             };
             bytes -= self.messages.remove(index).text.len();
-            self.published = None;
+            self.reset_published();
         }
         if bytes > TRANSCRIPT_LIMIT {
             let index = self
@@ -519,7 +555,7 @@ impl Agent {
                 .text
                 .ceil_char_boundary((bytes - TRANSCRIPT_LIMIT).max(16 * 1024));
             message.text.drain(..start);
-            self.published = None;
+            self.reset_published();
         }
     }
 }
@@ -1149,6 +1185,34 @@ mod tests {
         ] {
             assert_eq!(settings_command(prompt), None, "{prompt}");
         }
+    }
+
+    #[test]
+    fn final_answer_after_tools_keeps_earlier_progress() {
+        let mut agent = Agent {
+            turn: 1,
+            ..Agent::default()
+        };
+        agent.message("You", "goal".into());
+        agent.message("Agent", "checking".into());
+        agent.message("Tool", "result".into());
+        agent.set_agent_message("done".into());
+        assert_eq!(
+            agent
+                .messages
+                .iter()
+                .map(|m| (m.role.as_str(), m.text.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("You", "goal"),
+                ("Agent", "checking"),
+                ("Tool", "result"),
+                ("Agent", "done"),
+            ]
+        );
+        agent.set_agent_message("done!".into());
+        assert_eq!(agent.messages.len(), 4);
+        assert_eq!(agent.messages[3].text, "done!");
     }
 
     #[test]

@@ -57,6 +57,25 @@ pub(crate) enum Tool {
     FileVersion,
 }
 
+struct OutputSize(usize);
+impl io::Write for OutputSize {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 += bytes.len();
+        if self.0 > TOOL_OUTPUT_LIMIT {
+            Err(io::Error::other("tool output exceeds limit"))
+        } else {
+            Ok(bytes.len())
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn fits_output(value: &Value) -> bool {
+    serde_json::to_writer(OutputSize(0), value).is_ok()
+}
+
 pub(crate) struct ToolRequest {
     pub id: String,
     pub tool: Tool,
@@ -89,7 +108,7 @@ impl ToolRequest {
                     value[key] = fact.clone();
                 }
             }
-            if value.to_string().len() <= TOOL_OUTPUT_LIMIT {
+            if fits_output(&value) {
                 return Ok(value);
             }
             let mut facts =
@@ -192,7 +211,6 @@ enum Command {
         observation: String,
         pane: u64,
         rewind: Option<u64>,
-        steering: bool,
         canceled: Arc<AtomicBool>,
     },
     Configure(ModelSettings),
@@ -280,7 +298,6 @@ impl Harness {
         send: &crate::workspace::AgentSend,
         target: Value,
         root: &Path,
-        steering: bool,
     ) -> io::Result<()> {
         if self.root != root {
             return Err(io::Error::other(format!(
@@ -300,7 +317,6 @@ impl Harness {
             observation,
             pane: send.pane,
             rewind: send.rewind,
-            steering,
             canceled: canceled.clone(),
         })?;
         self.canceled.store(true, Ordering::Release);
@@ -348,7 +364,6 @@ async fn work(
                 observation,
                 pane,
                 rewind,
-                steering,
                 canceled,
             } => {
                 if canceled.load(Ordering::Acquire) {
@@ -356,10 +371,7 @@ async fn work(
                     command = commands.recv().await;
                     continue;
                 }
-                if let Err(e) = session
-                    .input_turn(turn, &text, observation, rewind, steering)
-                    .await
-                {
+                if let Err(e) = session.input_turn(turn, &text, observation, rewind).await {
                     events.push(Event::Rejected(format!("{e:#}")));
                     command = commands.recv().await;
                     continue;

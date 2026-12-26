@@ -85,7 +85,7 @@ fn slow_owner_can_resume_a_burst_or_abort_with_a_receipt_outstanding() {
     for stop_during_stream in [true, false] {
         let mut harness =
             Harness::start(&config, &root, Some("fixture"), ModelSettings::default()).unwrap();
-        harness.send(1, &send, json!({}), &root, false).unwrap();
+        harness.send(1, &send, json!({}), &root).unwrap();
         let mut fd = [crate::sys::watch(listener.as_raw_fd(), libc::POLLIN)];
         crate::sys::poll(&mut fd, 5000).unwrap();
         assert_ne!(fd[0].revents, 0);

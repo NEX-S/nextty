@@ -220,7 +220,6 @@ impl Store {
         turn: Option<u64>,
         rewind: Option<u64>,
         mut body: Value,
-        steering: bool,
     ) -> Result<Value> {
         self.with(move |db, current_goal| {
             let tx = db.transaction()?;
@@ -240,7 +239,7 @@ impl Store {
                      FROM events NOT INDEXED WHERE task='root' AND kind IN ('Input','End') ORDER BY seq DESC LIMIT 1",
                     [], |row| row.get::<_,bool>(0)
                 ).optional()?;
-                if new_task.is_none() || (!steering && new_task == Some(true)) {
+                if new_task.unwrap_or(true) {
                     tx.query_row("SELECT coalesce(max(seq),0)+1 FROM events", [], |row| row.get(0))?
                 } else {
                     *current_goal
@@ -286,7 +285,7 @@ async fn charges_follow_the_original_task_through_steering_and_rewind() -> Resul
     let dir = tempfile::tempdir()?;
     let store = Store::open(dir.path(), None).await?;
     let input = json!({"text":"task"});
-    let first = store.input(Some(1), None, input.clone(), false).await?;
+    let first = store.input(Some(1), None, input.clone()).await?;
     let reservation = store.reserve("root", 200_000).await?;
     store
         .settle(
@@ -296,13 +295,13 @@ async fn charges_follow_the_original_task_through_steering_and_rewind() -> Resul
         )
         .await?;
     store.reserve("worker", 70_000).await?;
-    store.input(Some(2), None, input.clone(), true).await?;
+    store.input(Some(2), None, input.clone()).await?;
     store.reserve("root", 10_000).await?;
     store.end(End::Answered).await?;
-    let next = store.input(Some(3), None, input.clone(), false).await?;
+    let next = store.input(Some(3), None, input.clone()).await?;
     assert_ne!(first["goal"], next["goal"]);
     store.reserve("root", 100_307).await?;
-    let rewind = store.input(Some(4), Some(1), input, false).await?;
+    let rewind = store.input(Some(4), Some(1), input).await?;
     assert_eq!(first["goal"], rewind["goal"]);
     store.reserve("root", 10_000).await?;
     store
