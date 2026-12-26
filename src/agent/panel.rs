@@ -6,7 +6,7 @@ use crate::input::{InputTarget, LEFT, MIDDLE, PointerKind, RIGHT, SHIFT, keysym}
 use crate::panel::{
     ACCENT, DANGER, FAILED, Grid, MIX_MUTED, MIX_POPUP, MIX_SOFT, WARNING, mix_color, rect, rgb,
 };
-use crate::ui::{Effect, Focus, Pointer, Ui, WHEEL_LINES};
+use crate::ui::{Effect, Focus, Pointer, SELECT_SCROLL_INTERVAL, Ui, WHEEL_LINES};
 use crate::width::{scalar_width, text_width};
 use crate::worker::Worker;
 use crate::workspace::{
@@ -234,7 +234,6 @@ pub(crate) struct Panel {
     pub editor: (usize, usize),
     hits: Vec<(Rect, AgentAction)>,
     chat: Rect,
-    chat_rows: Vec<(usize, Rect)>,
     bg: u32,
 }
 
@@ -299,12 +298,8 @@ pub(crate) fn draw(
         .take()
         .unwrap_or_else(|| Grid::new(area, foreground, bg));
     grid.reset(area, foreground, bg);
-    let (mut hits, mut chat_rows) = (
-        std::mem::take(&mut ui.agent.hits),
-        std::mem::take(&mut ui.agent.chat_rows),
-    );
+    let mut hits = std::mem::take(&mut ui.agent.hits);
     hits.clear();
-    chat_rows.clear();
     let mut painter = AgentPainter {
         ui,
         side,
@@ -315,7 +310,6 @@ pub(crate) fn draw(
             backdrop,
             hits,
             chat: Rect::default(),
-            chat_rows,
             preview: None,
             cursor: None,
             editor: (editor_rows, editor_layout.first),
@@ -353,7 +347,6 @@ pub(crate) fn draw(
     result?;
     let AgentPainter { ui, mut frame, .. } = painter;
     ui.agent.hits = std::mem::take(&mut frame.hits);
-    ui.agent.chat_rows = std::mem::take(&mut frame.chat_rows);
     ui.agent.chat = frame.chat;
     ui.agent.editor = editor;
     Ok(frame)
@@ -584,25 +577,51 @@ impl AgentPainter<'_> {
         for (index, line) in session.lines.iter().enumerate().skip(first).take(rows) {
             let y = top + gap + (index - first) as u16;
             let indent = line.indent(&session.model.messages);
-            if let Some(indent) = indent {
-                let row = rect(editor.x + indent, y, editor.cols - indent, 1);
-                self.frame.chat_rows.push((index, row));
-            }
             match *line {
                 AgentLine::Blank => (),
                 AgentLine::ToolGroup(ref group) => {
-                    let arrow = if session.group_expanded(group) {
-                        "▾"
+                    let latest = &session.model.messages[group.end - 1];
+                    let expanded = session.group_expanded(group);
+                    let (green, red) = crate::panel::diff_colors(p.foreground);
+                    let status = latest.tool.as_ref().map(|t| t.status);
+                    let (color, ink) = match status {
+                        Some(ToolStatus::Success) => (green, p.muted),
+                        Some(ToolStatus::Failed) => (red, red),
+                        Some(ToolStatus::Running) => (WARNING, WARNING),
+                        _ => (p.muted, p.muted),
+                    };
+                    self.frame
+                        .text(editor.x + 1, y, 1, if expanded { "▾" } else { "▸" }, color);
+                    let x = editor.x + 3;
+                    let width = editor.cols.saturating_sub(3);
+                    let name = tool_label(latest);
+                    let available = usize::from(width).saturating_sub(text_width(name).min(8) + 2);
+                    let suffix =
+                        group_suffix(latest.tool.as_ref(), group.len(), available, expanded);
+                    let cols = width - suffix.len() as u16 - 2 * u16::from(!suffix.is_empty());
+                    let label_color = if status == Some(ToolStatus::Success) && !expanded {
+                        p.muted
                     } else {
-                        "▸"
+                        p.foreground
                     };
                     self.frame.text(
-                        editor.x + 1,
+                        x,
                         y,
-                        editor.cols - 1,
-                        &format!("{arrow} {} earlier actions", group.len()),
-                        p.muted,
+                        cols,
+                        &crate::width::fit_middle(name, cols),
+                        label_color,
                     );
+                    if !suffix.is_empty() {
+                        self.frame
+                            .text(x + cols + 2, y, suffix.len() as u16, &suffix, ink);
+                    }
+                    if latest
+                        .tool
+                        .as_ref()
+                        .is_some_and(|t| t.status == ToolStatus::Running && !suffix.is_empty())
+                    {
+                        ticking = true;
+                    }
                     self.frame.hit(
                         editor.x,
                         y,
@@ -1141,10 +1160,31 @@ fn tool_suffix(tool: &AgentTool, available: usize, expanded: bool) -> String {
     label
 }
 
-fn routine_action(message: &AgentMessage) -> bool {
+fn group_suffix(
+    tool: Option<&AgentTool>,
+    count: usize,
+    available: usize,
+    expanded: bool,
+) -> String {
+    let mut suffix = format!("{count} actions");
+    if let Some(tool) = tool {
+        let detail = tool_suffix(tool, available.saturating_sub(suffix.len() + 1), expanded);
+        if !detail.is_empty() && suffix.len() + 1 + detail.len() <= available {
+            suffix.push(' ');
+            suffix.push_str(&detail);
+        }
+    }
+    if suffix.len() <= available {
+        suffix
+    } else {
+        String::new()
+    }
+}
+
+fn foldable_action(message: &AgentMessage) -> bool {
     message.id.is_some()
         && message.tool.as_ref().is_some_and(|tool| {
-            tool.status == ToolStatus::Success
+            matches!(tool.status, ToolStatus::Success | ToolStatus::Running)
                 && matches!(
                     tool.name.as_str(),
                     "shell"
@@ -1194,6 +1234,9 @@ struct ChatSelection {
     anchor: TranscriptPoint,
     head: TranscriptPoint,
     dragging: bool,
+    /// Latest drag cell in the Agent panel grid, for extending while scrolling.
+    pointer: Option<(f32, u16)>,
+    next_scroll: Option<Instant>,
 }
 
 struct RenderedMarkdown {
@@ -1252,7 +1295,6 @@ pub(crate) struct AgentPanel {
     // Where the last frame drew the controls, transcript rows and editor.
     hits: Vec<(Rect, AgentAction)>,
     pub chat: Rect,
-    chat_rows: Vec<(usize, Rect)>,
     pub editor: Rect,
     /// A press in the editor drags its selection until released.
     pub selecting_editor: bool,
@@ -1283,7 +1325,6 @@ impl Default for AgentPanel {
             keyboard: AgentAction::Editor,
             hits: Vec::new(),
             chat: Rect::default(),
-            chat_rows: Vec::new(),
             editor: Rect::default(),
             selecting_editor: false,
             tool_click: None,
@@ -1304,6 +1345,8 @@ impl AgentPanel {
             return Ok(false);
         };
         let stamp = session.selection_stamp();
+        let patch_from = patch.start as usize;
+        let old_run = session.foldable_run_start(patch_from);
         let change = session.model.restore_patch(&patch)?;
         session.send_blocked &= session.model.busy;
         if session.rewind.is_some() && session.rewind_index().is_none() {
@@ -1314,6 +1357,8 @@ impl AgentPanel {
             session.columns = 0;
             session.layout_from = None;
         } else if let Some(from) = change.from {
+            let new_run = session.foldable_run_start(patch_from);
+            let from = old_run.into_iter().chain(new_run).fold(from, usize::min);
             session.invalidate_from(from);
         }
         Ok(change.redraw | session.keep_selection(stamp))
@@ -1386,13 +1431,104 @@ impl AgentPanel {
 
     /// The transcript text nearest to column `x` of `row`.
     fn transcript_point(&self, x: f32, row: u16) -> Option<TranscriptPoint> {
-        let rows = &self.chat_rows;
-        let (line, rect) = rows
-            .iter()
-            .rfind(|(_, rect)| rect.y <= row)
-            .or(rows.first())?;
-        let column = (x - f32::from(rect.x)).clamp(0., f32::from(rect.cols));
-        self.active().point(*line, column)
+        let session = self.active();
+        let chat = self.chat;
+        let rows = usize::from(chat.rows);
+        let total = session.lines.len();
+        if rows == 0 || total == 0 {
+            return None;
+        }
+        let scroll = session.model.scroll.min(total.saturating_sub(rows));
+        let first = total.saturating_sub(rows + scroll);
+        let gap = u16::from(total < rows);
+        let top = chat.y + gap;
+        let target = row.clamp(top, chat.y + chat.rows - 1);
+        let slot = usize::from(target - top).min(rows - 1);
+        let visible = (first + slot).min(total - 1);
+        let messages = &session.model.messages;
+        let selectable = |line: usize| session.lines[line].indent(messages).is_some();
+        let end = (first + rows).min(total);
+        let line = (first..=visible)
+            .rev()
+            .find(|&line| selectable(line))
+            .or_else(|| (visible + 1..end).find(|&line| selectable(line)))?;
+        let indent = session.lines[line].indent(messages)?;
+        let column =
+            (x - f32::from(chat.x + indent)).clamp(0., f32::from(chat.cols.saturating_sub(indent)));
+        session.point(line, column)
+    }
+
+    pub fn selection_scroll_deadline(&self) -> Option<Instant> {
+        if !self.open {
+            return None;
+        }
+        let selection = self.active().selection.as_ref()?;
+        selection
+            .dragging
+            .then_some(selection.next_scroll)
+            .flatten()
+    }
+
+    /// Advances a transcript selection whose drag pointer is above or below the chat.
+    pub fn scroll_selection(&mut self, now: Instant) -> bool {
+        if !self.open || self.chat.rows == 0 {
+            return false;
+        }
+        let chat = self.chat;
+        let session = self.active_mut();
+        let Some(selection) = session.selection.as_mut() else {
+            return false;
+        };
+        if !selection.dragging {
+            selection.next_scroll = None;
+            return false;
+        }
+        let Some((x, row)) = selection.pointer else {
+            return false;
+        };
+        let rows = usize::from(chat.rows);
+        let total = session.lines.len();
+        let max_scroll = total.saturating_sub(rows);
+        let (delta, edge) = if row < chat.y {
+            (1, chat.y)
+        } else if row >= chat.y + chat.rows {
+            (-1, chat.y + chat.rows - 1)
+        } else {
+            selection.next_scroll = None;
+            return false;
+        };
+        let current = session.model.scroll.min(max_scroll);
+        let next = if delta > 0 {
+            (current + 1).min(max_scroll)
+        } else {
+            current.saturating_sub(1)
+        };
+        if next == current {
+            selection.next_scroll = None;
+            return false;
+        }
+        if let Some(due) = selection.next_scroll
+            && now < due
+        {
+            return false;
+        }
+        session.model.scroll = next;
+        let point = self.transcript_point(x, edge);
+        let session = self.active_mut();
+        if let Some(point) = point {
+            session.extend_selection(point);
+        }
+        if let Some(selection) = &mut session.selection {
+            selection.next_scroll = Some(now + SELECT_SCROLL_INTERVAL);
+        }
+        true
+    }
+
+    fn drag_transcript(&mut self, x: f32, row: u16) {
+        self.active_mut().drag_selection(x, row);
+        if let Some(point) = self.transcript_point(x, row) {
+            self.active_mut().extend_selection(point);
+        }
     }
 
     fn prepare_layout(&mut self, columns: usize) -> io::Result<()> {
@@ -2040,6 +2176,8 @@ impl AgentSession {
             anchor,
             head: point,
             dragging: true,
+            pointer: None,
+            next_scroll: None,
         });
     }
 
@@ -2049,9 +2187,18 @@ impl AgentSession {
         }
     }
 
+    pub fn drag_selection(&mut self, x: f32, row: u16) {
+        if let Some(selection) = &mut self.selection {
+            selection.pointer = Some((x, row));
+            selection.next_scroll = None;
+        }
+    }
+
     pub fn end_selection(&mut self) {
         if let Some(selection) = &mut self.selection {
             selection.dragging = false;
+            selection.pointer = None;
+            selection.next_scroll = None;
         }
     }
 
@@ -2200,21 +2347,25 @@ impl AgentSession {
 
     fn transcript(&self, mut start: usize) -> impl Iterator<Item = TranscriptItem> + '_ {
         self.model.messages[start..]
-            .chunk_by(|a, b| a.turn == b.turn && routine_action(a) && routine_action(b))
+            .chunk_by(|a, b| a.turn == b.turn && foldable_action(a) && foldable_action(b))
             .flat_map(move |run| {
-                let mut first = start;
+                let first = start;
                 start += run.len();
-                // Keep the last two actions visible, even when the group is closed.
-                let header = (run.len() >= 5).then(|| {
-                    let group = first..start - 2;
-                    if !self.group_expanded(&group) {
-                        first = group.end;
-                    }
-                    TranscriptItem::Group(group)
-                });
-                header
+                let (group, messages) = if run.len() >= 2 {
+                    let group = first..start;
+                    let messages = if self.group_expanded(&group) {
+                        first
+                    } else {
+                        start
+                    };
+                    (Some(group), messages)
+                } else {
+                    (None, first)
+                };
+                group
                     .into_iter()
-                    .chain((first..start).map(TranscriptItem::Message))
+                    .map(TranscriptItem::Group)
+                    .chain((messages..start).map(TranscriptItem::Message))
             })
     }
 
@@ -2387,6 +2538,21 @@ impl AgentSession {
         Ok(())
     }
 
+    fn foldable_run_start(&self, index: usize) -> Option<usize> {
+        let messages = &self.model.messages;
+        if !messages.get(index).is_some_and(foldable_action) {
+            return None;
+        }
+        let mut start = index;
+        while start > 0
+            && messages[start - 1].turn == messages[start].turn
+            && foldable_action(&messages[start - 1])
+        {
+            start -= 1;
+        }
+        Some(start)
+    }
+
     fn invalidate_from(&mut self, index: usize) {
         if self.columns == 0 || index >= self.model.messages.len() {
             return;
@@ -2395,8 +2561,8 @@ impl AgentSession {
         let mut from = index;
         while from > 0
             && messages[from - 1].turn == messages[from].turn
-            && routine_action(&messages[from - 1])
-            && routine_action(&messages[from])
+            && foldable_action(&messages[from - 1])
+            && foldable_action(&messages[from])
         {
             from -= 1;
         }
@@ -2826,20 +2992,21 @@ impl Ui {
         let shift = modifiers & SHIFT != 0;
         let agent = &mut self.agent;
         if agent.active().selecting() {
-            let (chat, point) = (agent.chat, agent.transcript_point(x, row));
-            let session = agent.active_mut();
             if kind != PointerKind::Release(LEFT) {
-                // Dragging past the transcript scrolls it.
-                if row < chat.y {
-                    session.model.scroll = session.model.scroll.saturating_add(1);
-                } else if row >= chat.y + chat.rows {
-                    session.model.scroll = session.model.scroll.saturating_sub(1);
+                if let PointerKind::Wheel(lines) = kind {
+                    let rows = usize::from(agent.chat.rows);
+                    let session = agent.active_mut();
+                    let scroll = session
+                        .model
+                        .scroll
+                        .saturating_add_signed((lines * WHEEL_LINES) as isize);
+                    let max = session.lines.len().saturating_sub(rows);
+                    session.model.scroll = scroll.min(max);
                 }
-                if let Some(point) = point {
-                    session.extend_selection(point);
-                }
+                agent.drag_transcript(x, row);
                 return Effect::None;
             }
+            let session = agent.active_mut();
             session.end_selection();
             let text = session.selected_text();
             let tool = agent.tool_click.take();
@@ -2913,6 +3080,7 @@ impl Ui {
                 self.focus = Focus::Output;
                 if let Some(point) = self.agent.transcript_point(x, row) {
                     self.agent.active_mut().begin_selection(point, shift);
+                    self.agent.active_mut().drag_selection(x, row);
                     self.agent.tool_click = match action {
                         AgentAction::Tool(index) => Some(index),
                         _ => None,
@@ -3055,7 +3223,6 @@ impl Ui {
                 )
             };
             agent.hits.retain(|(_, action)| !transcript(action));
-            agent.chat_rows.clear();
             agent.tool_click = None;
         }
         if agent.remote != RemoteState::Ready {
@@ -3562,8 +3729,8 @@ mod tests {
         ui.agent.active_mut().model.messages = vec![
             message(1, "You", "check", None),
             command("inspect", None),
-            command("cargo test", Some(0)),
             command("missing", Some(127)),
+            command("cargo test", Some(0)),
             message(1, "Agent", "done", None),
         ];
         let paint = |ui: &mut Ui, width| {
@@ -3588,8 +3755,8 @@ mod tests {
         assert!(rows[1].is_empty());
         assert!(rows[2].starts_with("▎ check"));
         assert_eq!(rows[4], "● inspect");
-        assert_eq!(rows[5], "● cargo test");
-        assert!(rows[6].starts_with("● missing") && rows[6].ends_with("exit 127"));
+        assert!(rows[5].starts_with("● missing") && rows[5].ends_with("exit 127"));
+        assert_eq!(rows[6], "● cargo test");
         assert!(rows[7].is_empty());
         assert_eq!(rows[8], "done");
         let session = ui.agent.active_mut();
@@ -3597,17 +3764,17 @@ mod tests {
         session.extend_selection(session.point(4, 99.).unwrap());
         assert_eq!(
             session.selected_text().as_deref(),
-            Some("inspect\ncargo test\nmissing")
+            Some("inspect\nmissing\ncargo test")
         );
-        session.toggle_tool(2);
+        session.toggle_tool(3);
         let expanded = paint(&mut ui, 38);
-        assert!(expanded[5].starts_with("▾ cargo test"));
-        assert!(expanded[5].ends_with("exit 0 0.7s"));
-        assert_eq!(expanded[6], "details");
-        ui.agent.active_mut().toggle_tool(2);
+        assert!(expanded[6].starts_with("▾ cargo test"));
+        assert!(expanded[6].ends_with("exit 0 0.7s"));
+        assert_eq!(expanded[7], "details");
+        ui.agent.active_mut().toggle_tool(3);
         let narrow = paint(&mut ui, 17);
-        assert_eq!(narrow[6], "● missing");
-        assert!(narrow[5].starts_with("● cargo"));
+        assert_eq!(narrow[5], "● missing");
+        assert!(narrow[6].starts_with("● cargo"));
     }
 
     #[test]
@@ -3618,13 +3785,13 @@ mod tests {
             .map(|i| command(&format!("cmd {i}"), Some(0)))
             .collect();
         session.layout(32);
-        assert!(matches!(session.lines.as_slice(), [
-            AgentLine::ToolGroup(group), AgentLine::Role(6), AgentLine::Role(7), AgentLine::Blank
-        ] if *group == (0..6)));
+        assert!(
+            matches!(session.lines.as_slice(), [AgentLine::ToolGroup(group)] if *group == (0..8))
+        );
         let controls = panel.controls();
         assert!(controls.contains(&AgentAction::ToolGroup(0)));
         assert!(!controls.contains(&AgentAction::Tool(5)));
-        assert!(controls.contains(&AgentAction::Tool(6)));
+        assert!(!controls.contains(&AgentAction::Tool(6)));
 
         let session = panel.active_mut();
         session.reveal(0);
@@ -3716,18 +3883,222 @@ mod tests {
     }
 
     #[test]
+    fn batches_fold_to_the_latest_call_and_stay_expandable() {
+        let mut ui = Ui::new().unwrap();
+        ui.toggle_agent();
+        let mut running = command("building", None);
+        running.tool.as_mut().unwrap().status = ToolStatus::Running;
+        running.tool.as_mut().unwrap().exit_code = None;
+        running.tool.as_mut().unwrap().elapsed_ms = Some(1500);
+        ui.agent.active_mut().model.messages = vec![
+            message(1, "You", "task", None),
+            command("first", Some(0)),
+            command("second", Some(0)),
+            running,
+        ];
+        let paint = |ui: &mut Ui| {
+            let side = rect(0, 0, 38, 16);
+            ui.agent.wait_layout(usize::from(side.cols - 2));
+            draw(ui, &Config::default(), side, side, None, "")
+                .unwrap()
+                .grid
+                .rows
+                .iter()
+                .map(|row| {
+                    row.cells
+                        .iter()
+                        .map(|c| c.c)
+                        .collect::<String>()
+                        .trim()
+                        .to_owned()
+                })
+                .collect::<Vec<_>>()
+        };
+        let rows = paint(&mut ui);
+        assert!(rows[4].starts_with("▸ building"), "{:?}", rows[4]);
+        assert!(rows[4].ends_with("3 actions 00:01"), "{:?}", rows[4]);
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.contains("first") || row.contains("second"))
+        );
+        let session = ui.agent.active();
+        assert!(matches!(session.lines.as_slice(), [
+            AgentLine::Text { .. },
+            AgentLine::Blank,
+            AgentLine::ToolGroup(group),
+        ] if *group == (1..4)));
+        let controls = ui.agent.controls();
+        assert!(controls.contains(&AgentAction::ToolGroup(1)));
+        assert!(!controls.contains(&AgentAction::Tool(1)));
+
+        let patch = AgentModelPatch {
+            session: session.id,
+            busy: false,
+            start: 3,
+            messages: vec![command("building", Some(0))],
+            ..AgentModelPatch::default()
+        };
+        ui.agent.apply_model(patch).unwrap();
+        assert_eq!(ui.agent.active().layout_from, Some(1));
+        let rows = paint(&mut ui);
+        assert_eq!(rows[4], "▸ building                3 actions");
+        let session = ui.agent.active_mut();
+        session.toggle_group(1, 8);
+        let rows = paint(&mut ui);
+        assert!(rows[4].starts_with("▾ building"), "{:?}", rows[4]);
+        assert!(rows[5].contains("first"));
+        assert!(rows[6].contains("second"));
+        assert!(rows[7].contains("building"));
+        let controls = ui.agent.controls();
+        assert!(controls.contains(&AgentAction::Tool(1)));
+        ui.agent.active_mut().toggle_group(1, 8);
+        assert!(matches!(ui.agent.active().lines.as_slice(), [
+            AgentLine::Text { .. },
+            AgentLine::Blank,
+            AgentLine::ToolGroup(group),
+        ] if *group == (1..4)));
+    }
+
+    #[test]
+    fn failing_latest_action_splits_the_batch_without_stale_layout() {
+        let mut panel = AgentPanel::default();
+        let mut running = command("building", None);
+        running.tool.as_mut().unwrap().status = ToolStatus::Running;
+        running.tool.as_mut().unwrap().exit_code = None;
+        panel.active_mut().model.messages = vec![
+            command("step 0", Some(0)),
+            command("step 1", Some(0)),
+            running,
+        ];
+        panel.active_mut().layout(32);
+        assert!(matches!(panel.active().lines.as_slice(), [
+            AgentLine::ToolGroup(group)
+        ] if *group == (0..3)));
+        let session = panel.active();
+        let patch = AgentModelPatch {
+            session: session.id,
+            busy: true,
+            start: 2,
+            messages: vec![command("building", Some(1))],
+            ..AgentModelPatch::default()
+        };
+        panel.apply_model(patch).unwrap();
+        let session = panel.active_mut();
+        assert_eq!(session.layout_from, Some(0));
+        session.layout(32);
+        assert!(matches!(session.lines.as_slice(), [
+            AgentLine::ToolGroup(group),
+            AgentLine::Role(2),
+            AgentLine::Blank,
+        ] if *group == (0..2)));
+        let keys = |session: &AgentSession| {
+            session
+                .lines
+                .iter()
+                .map(|line| match line {
+                    AgentLine::Role(message) => ('r', *message, 0..0),
+                    AgentLine::ToolGroup(group) => ('g', group.start, group.clone()),
+                    AgentLine::Text { message, range } => ('t', *message, range.clone()),
+                    AgentLine::Blank => ('b', 0, 0..0),
+                    AgentLine::Edit(index) => ('e', *index, 0..0),
+                })
+                .collect::<Vec<_>>()
+        };
+        let incremental = keys(session);
+        session.columns = 0;
+        session.layout(32);
+        assert_eq!(keys(session), incremental);
+    }
+
+    #[test]
+    fn dragging_transcript_selection_scrolls_beyond_the_chat() {
+        let (client, _peer) =
+            crate::ui::tests::pair(&[(1, "test", crate::workspace::TabActivity::Idle)], None);
+        let mut ui = Ui::new().unwrap();
+        ui.toggle_agent();
+        ui.agent.active_mut().model.messages = (0..20)
+            .map(|i| message(1, "Agent", format!("row {i}"), None))
+            .collect();
+        let side = rect(0, 0, 38, 16);
+        ui.agent.wait_layout(usize::from(side.cols - 2));
+        let paint = |ui: &mut Ui| {
+            draw(ui, &Config::default(), side, side, None, "").unwrap();
+        };
+        paint(&mut ui);
+        let chat = ui.agent.chat;
+        let (hit, _) = ui
+            .agent
+            .hits
+            .iter()
+            .find(|(rect, action)| {
+                matches!(action, AgentAction::Copy(_))
+                    && rect.y >= chat.y
+                    && rect.y < chat.y + chat.rows
+            })
+            .cloned()
+            .unwrap();
+        let column = hit.x + 1;
+        let row = hit.y;
+        let pointer = |kind, row| Pointer {
+            kind,
+            modifiers: 0,
+            area: crate::ui::Area::Agent,
+            column,
+            row,
+            side: Side::Left,
+        };
+        ui.agent_pointer(&client, pointer(PointerKind::Press(LEFT), row));
+        assert!(ui.agent.active().selecting());
+        ui.agent_pointer(
+            &client,
+            pointer(PointerKind::Motion, chat.y.saturating_sub(1)),
+        );
+        let now = Instant::now();
+        assert!(ui.agent.scroll_selection(now));
+        assert!(ui.agent.active().model.scroll > 0);
+        for step in 1..=4 {
+            assert!(
+                ui.agent
+                    .scroll_selection(now + SELECT_SCROLL_INTERVAL * step)
+            );
+        }
+        paint(&mut ui);
+        let selected = ui.agent.active().selected_text().unwrap();
+        assert!(selected.contains("row "), "{selected}");
+        assert!(ui.agent.selection_scroll_deadline().is_some());
+        let scroll = ui.agent.active().model.scroll;
+        let inside = chat.y + 1;
+        ui.agent_pointer(&client, pointer(PointerKind::Wheel(1), inside));
+        assert_eq!(
+            ui.agent.active().model.scroll,
+            scroll.saturating_add(WHEEL_LINES as usize)
+        );
+        assert!(ui.agent.active().selecting());
+        assert!(ui.agent.selection_scroll_deadline().is_none());
+        let pointer = Pointer {
+            kind: PointerKind::Release(LEFT),
+            modifiers: 0,
+            area: crate::ui::Area::Agent,
+            column,
+            row: inside,
+            side: Side::Left,
+        };
+        ui.agent_pointer(&client, pointer);
+        assert!(!ui.agent.active().selecting());
+        assert!(ui.agent.selection_scroll_deadline().is_none());
+    }
+
+    #[test]
     fn tool_groups_do_not_cross_progress_failures_writes_or_turns() {
         let mut session = AgentSession::default();
         let mut write = command("write", None);
         write.tool.as_mut().unwrap().name = "edit_file".into();
-        let mut running = command("building", None);
-        running.tool.as_mut().unwrap().status = ToolStatus::Running;
         let mut messages = Vec::new();
         for boundary in [
             message(1, "Agent", "Checking the export", None),
             command("diff", Some(1)),
             write,
-            running,
         ] {
             for _ in 0..4 {
                 messages.push(command(&format!("step {}", messages.len()), Some(0)));
@@ -3743,12 +4114,22 @@ mod tests {
         }
         session.model.messages = messages;
         session.layout(32);
-        assert!(
-            !session
-                .lines
-                .iter()
-                .any(|line| matches!(line, AgentLine::ToolGroup(_)))
-        );
+        let groups = session
+            .lines
+            .iter()
+            .filter_map(|line| match line {
+                AgentLine::ToolGroup(group) => Some(group.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(groups.len(), 5);
+        for group in &groups {
+            assert!(
+                session.model.messages[group.clone()]
+                    .iter()
+                    .all(foldable_action)
+            );
+        }
     }
 
     #[test]

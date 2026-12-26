@@ -214,7 +214,7 @@ fn hit_testing_uses_the_same_monitor_and_footer_rows_as_rendering() {
 }
 
 #[test]
-fn captured_terminal_drags_clamp_to_the_visible_terminal_grid() {
+fn captured_terminal_drags_keep_rows_past_the_terminal_grid() {
     let (mut frontend, mut peer, _) = frontend_with_text(size(80, 24), 22);
     let layout = frontend.layout();
     let column = layout.terminal.x + 4;
@@ -224,7 +224,7 @@ fn captured_terminal_drags_clamp_to_the_visible_terminal_grid() {
 
     assert!(matches!(
         frontend.locate(0, layout.footer.y),
-        (Area::Terminal, 0, row) if row == layout.terminal.rows
+        (Area::Terminal, 0, row) if row > layout.terminal.y + layout.terminal.rows - 1
     ));
     mouse(&mut frontend, PointerKind::Motion, 0, layout.footer.y);
     assert!(matches!(

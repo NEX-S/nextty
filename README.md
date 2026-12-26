@@ -139,7 +139,7 @@ Drop a file into the agent composer to insert an `@` path, quoted when needed. D
 <details>
 <summary><strong>Mouse and clipboard</strong></summary>
 
-Drag to select, double-click to select a word or triple-click to select a line. Double-clicking a highlighted link, path or IP address opens it with `xdg-open`. Right-click copies the selection first, then the highlighted object or command output. Hold `Alt` to select or scroll locally when an application captures the mouse.
+Drag to select, double-click to select a word or triple-click to select a line. Dragging past the top or bottom of a pane or transcript scrolls it, and the wheel keeps scrolling while selecting. Double-clicking a highlighted link, path or IP address opens it with `xdg-open`. Right-click copies the selection first, then the highlighted object or command output. Hold `Alt` to select or scroll locally when an application captures the mouse.
 
 On the desktop, `Ctrl+Shift+C` / `Ctrl+Shift+V` copies and pastes. Middle-click pastes the primary selection. Right-click pastes if there's nothing to copy. In the terminal interface, copying uses OSC 52 if the outer terminal allows it. The outer terminal handles paste.
 
@@ -219,7 +219,7 @@ Each message includes the selected pane's live screen and a list of panes. The a
 
 At an idle, integrated Bash or Zsh prompt, the agent can run a command in your existing shell environment. A new tab inherits the directory but starts a fresh shell. The agent can also read and edit files while a debugger or another program occupies the pane.
 
-- **Follow the run.** The agent may give short progress updates between actions. After five consecutive successful commands or reads in one turn, the panel keeps the last two visible. Click `earlier actions` or use `Tab` and `Enter` to expand the rest. Failures, writes and messages break the group.
+- **Follow the run.** The agent may give short progress updates between actions. Consecutive commands and reads in one turn fold into one row that shows the latest call, including the call currently running; the row also shows how many calls the batch contains. Click the row or use `Tab` and `Enter` to expand or collapse that batch, including in finished history. Failures, writes and messages break the group.
 - **Inspect a command.** Yellow, green and red dots indicate running, successful and failed calls. Expand a row for timing and exit status when known, including subsecond durations and exit code `0`. A `monitor` row times the wait. A timeout leaves the program running.
 - **Review a change.** Open a `write` row for the diff at the time of the edit. Press `Esc` to return. The summary adds up the agent's `edit_file` operations, excluding manual edits and shell commands. Use Git to see the net changes in your working tree.
 

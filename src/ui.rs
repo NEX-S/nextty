@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 
 /// Lines one wheel notch scrolls.
 pub(crate) const WHEEL_LINES: i32 = 3;
+/// Repeat interval while a selection drag scrolls past a viewport edge.
+pub(crate) const SELECT_SCROLL_INTERVAL: Duration = Duration::from_millis(30);
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 pub(crate) const READ_ONLY: &str = "Attach again to take control · Alt+q detach";
@@ -114,16 +116,48 @@ pub(crate) enum Effect {
 
 /// What a press on the panes keeps doing until its release.
 enum Drag {
-    Select {
-        pane: PaneId,
-        point: Point,
-        side: Side,
-        kind: SelectionType,
-    },
+    Select(SelectionDrag),
     /// A split divider, with the column or row last sent.
     Split(SplitDrag, u16),
     /// The buttons, as bits by number, reported to the application in `pane`.
-    Report { pane: PaneId, buttons: u8 },
+    Report {
+        pane: PaneId,
+        buttons: u8,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct SelectionDrag {
+    pane: PaneId,
+    point: Point,
+    side: Side,
+    kind: SelectionType,
+    /// Latest pointer cell in the workspace grid; rows outside the pane scroll.
+    cell: (u16, u16),
+    cell_side: Side,
+    sent: (Point, Side),
+    next_scroll: Option<Instant>,
+}
+
+/// Maps a workspace cell in `rect` to a content point at `offset`, clamped into the pane.
+fn clamped_point(
+    rect: Rect,
+    columns: usize,
+    (column, row): (u16, u16),
+    side: Side,
+    row_override: Option<u16>,
+    offset: usize,
+) -> (Point, Side) {
+    let last = columns.saturating_sub(1);
+    let (column, side) = match column.checked_sub(rect.x).map(usize::from) {
+        None => (0, Side::Left),
+        Some(column) if column > last => (last, Side::Right),
+        Some(column) => (column, side),
+    };
+    let row = row_override
+        .unwrap_or_else(|| row.clamp(rect.y, rect.y + rect.rows.saturating_sub(1)) - rect.y);
+    let line = i32::from(row) - offset as i32;
+    (Point { line, column }, side)
 }
 
 /// The pane and point at a workspace view cell, or in `captured`, clamped into it.
@@ -140,16 +174,15 @@ pub(crate) fn pane_point(
         None => snapshot.pane_at(column, row)?,
     };
     let screen = client.screens().get(&pane.id)?;
-    let rect = pane.rect;
-    let last = screen.columns().saturating_sub(1);
-    let (column, side) = match column.checked_sub(rect.x).map(usize::from) {
-        None => (0, Side::Left),
-        Some(column) if column > last => (last, Side::Right),
-        Some(column) => (column, side),
-    };
-    let row = row.clamp(rect.y, rect.y + rect.rows.saturating_sub(1)) - rect.y;
-    let line = i32::from(row) - screen.display_offset() as i32;
-    Some((pane.id, Point { line, column }, side))
+    let (point, side) = clamped_point(
+        pane.rect,
+        screen.columns(),
+        (column, row),
+        side,
+        None,
+        screen.display_offset(),
+    );
+    Some((pane.id, point, side))
 }
 
 fn open_object(client: &Client, pane: PaneId, text: &str) -> io::Result<()> {
@@ -385,15 +418,15 @@ impl WorkspaceLayout {
         ))
     }
 
-    /// Clamps a captured drag into the visible terminal grid.
-    pub fn terminal_cell_clamped(self, column: u16, row: u16) -> Option<(u16, u16)> {
+    /// Maps a captured drag cell, leaving rows outside the terminal to scroll past its edge.
+    pub fn terminal_cell_captured(self, column: u16, row: u16) -> Option<(u16, u16)> {
         if self.terminal.cols == 0 || self.terminal.rows == 0 {
             return None;
         }
-        self.terminal_cell(
-            column.clamp(self.terminal.x, self.terminal.x + self.terminal.cols - 1),
-            row.clamp(self.terminal.y, self.terminal.y + self.terminal.rows - 1),
-        )
+        Some((
+            column.saturating_sub(self.terminal.x),
+            row.saturating_add(1).saturating_sub(self.terminal.y),
+        ))
     }
 
     /// Clips a workspace rectangle to the visible terminal grid.
@@ -777,8 +810,9 @@ impl Ui {
             self.drag = Some(Drag::Split(split, along(split)));
             return Ok(Effect::None);
         }
-        let captured = match self.drag {
-            Some(Drag::Select { pane, .. } | Drag::Report { pane, .. }) => Some(pane),
+        let captured = match &self.drag {
+            Some(Drag::Select(select)) => Some(select.pane),
+            Some(Drag::Report { pane, .. }) => Some(*pane),
             _ => None,
         };
         let Some((pane, point, side)) = pane_point(client, column, row, side, captured) else {
@@ -833,14 +867,18 @@ impl Ui {
                     return Ok(report(button, false, 1));
                 }
                 match button {
-                    LEFT => self.select(client, pane, point, side)?,
+                    LEFT => self.select(client, pane, point, side, (column, row))?,
                     MIDDLE => return Ok(Effect::Paste(paste, true)),
                     _ => return Ok(Effect::Paste(paste, false)),
                 }
             }
             PointerKind::Motion => match self.drag {
-                Some(Drag::Select { .. }) => {
-                    client.send(Action::SelectionUpdate { pane, point, side })?;
+                Some(Drag::Select(mut select)) => {
+                    select.cell = (column, row);
+                    select.cell_side = side;
+                    select.next_scroll = None;
+                    self.drag = Some(Drag::Select(select));
+                    self.sync_selection(client)?;
                 }
                 Some(Drag::Report { buttons, .. })
                     if reporting && mode.intersects(Mode::MOUSE_DRAG | Mode::MOUSE_MOTION) =>
@@ -853,15 +891,12 @@ impl Ui {
                 _ => (),
             },
             PointerKind::Release(button) => match self.drag {
-                Some(Drag::Select {
-                    point: start,
-                    side: start_side,
-                    kind,
-                    ..
-                }) if button == LEFT => {
+                Some(Drag::Select(select)) if button == LEFT => {
                     // The release comes where the last motion already moved the selection.
                     self.drag = None;
-                    if kind != SelectionType::Simple || (point, side) != (start, start_side) {
+                    if select.kind != SelectionType::Simple
+                        || (point, side) != (select.point, select.side)
+                    {
                         return Ok(Effect::Selected(pane));
                     }
                 }
@@ -883,8 +918,14 @@ impl Ui {
                     let arrows = arrow.repeat(count * WHEEL_LINES as usize);
                     return Ok(Effect::Input(pane, arrows));
                 }
+                if let Some(Drag::Select(mut select)) = self.drag {
+                    select.cell = (column, row);
+                    select.cell_side = side;
+                    self.drag = Some(Drag::Select(select));
+                }
                 let scroll = Scroll::Delta(lines * WHEEL_LINES);
                 client.send(Action::Scroll { pane, scroll })?;
+                self.scroll_selection(client, lines * WHEEL_LINES)?;
             }
         }
         Ok(Effect::None)
@@ -898,6 +939,7 @@ impl Ui {
         pane: PaneId,
         point: Point,
         side: Side,
+        cell: (u16, u16),
     ) -> io::Result<()> {
         let now = Instant::now();
         let count = match self.click {
@@ -919,18 +961,173 @@ impl Ui {
             SelectionType::Semantic,
             SelectionType::Lines,
         ][usize::from(count - 1)];
-        self.drag = Some(Drag::Select {
+        self.drag = Some(Drag::Select(SelectionDrag {
             pane,
             point,
             side,
             kind,
-        });
+            cell,
+            cell_side: side,
+            sent: (point, side),
+            next_scroll: None,
+        }));
         client.send(Action::SelectionStart {
             pane,
             point,
             side,
             kind,
         })
+    }
+
+    fn selection_target(
+        &self,
+        client: &Client,
+        select: &SelectionDrag,
+        row: Option<u16>,
+        offset: usize,
+    ) -> Option<(Point, Side)> {
+        let rect = client.snapshot()?.pane(select.pane)?.rect;
+        let columns = client.screens().get(&select.pane)?.columns();
+        Some(clamped_point(
+            rect,
+            columns,
+            select.cell,
+            select.cell_side,
+            row,
+            offset,
+        ))
+    }
+
+    /// Keeps a drag selection endpoint on its pointer cell after the view scrolls.
+    fn sync_selection(&mut self, client: &mut Client) -> io::Result<bool> {
+        let mut select = match &self.drag {
+            Some(Drag::Select(select)) => *select,
+            _ => return Ok(false),
+        };
+        let Some(offset) = client
+            .screens()
+            .get(&select.pane)
+            .map(|s| s.display_offset())
+        else {
+            return Ok(false);
+        };
+        let Some((point, side)) = self.selection_target(client, &select, None, offset) else {
+            return Ok(false);
+        };
+        if select.sent == (point, side) {
+            return Ok(false);
+        }
+        client.send(Action::SelectionUpdate {
+            pane: select.pane,
+            point,
+            side,
+        })?;
+        select.sent = (point, side);
+        self.drag = Some(Drag::Select(select));
+        Ok(true)
+    }
+
+    /// Keeps a selection endpoint at the dragged edge after a wheel scroll.
+    fn scroll_selection(&mut self, client: &mut Client, delta: i32) -> io::Result<bool> {
+        let mut select = match &self.drag {
+            Some(Drag::Select(select)) => *select,
+            _ => return Ok(false),
+        };
+        let Some(screen) = client.screens().get(&select.pane) else {
+            return Ok(false);
+        };
+        let offset = screen
+            .display_offset()
+            .saturating_add_signed(delta as isize)
+            .min(screen.history_size());
+        let Some((point, side)) = self.selection_target(client, &select, None, offset) else {
+            return Ok(false);
+        };
+        if select.sent == (point, side) {
+            return Ok(false);
+        }
+        client.send(Action::SelectionUpdate {
+            pane: select.pane,
+            point,
+            side,
+        })?;
+        select.sent = (point, side);
+        select.next_scroll = None;
+        self.drag = Some(Drag::Select(select));
+        Ok(true)
+    }
+
+    /// Scrolls and extends a terminal selection dragged beyond the pane's rows.
+    fn selection_tick(&mut self, client: &mut Client, now: Instant) -> io::Result<bool> {
+        let mut select = match &self.drag {
+            Some(Drag::Select(select)) => *select,
+            _ => return Ok(false),
+        };
+        let Some(screen) = client.screens().get(&select.pane) else {
+            return Ok(false);
+        };
+        let Some(rect) = client
+            .snapshot()
+            .and_then(|s| s.pane(select.pane))
+            .map(|p| p.rect)
+        else {
+            return Ok(false);
+        };
+        let (offset, history, columns) = (
+            screen.display_offset(),
+            screen.history_size(),
+            screen.columns(),
+        );
+        let edge = if select.cell.1 < rect.y {
+            Some((1, 0))
+        } else if select.cell.1 >= rect.y.saturating_add(rect.rows) {
+            Some((-1, rect.rows.saturating_sub(1)))
+        } else {
+            None
+        };
+        let Some((delta, edge_row)) = edge else {
+            if select.next_scroll.take().is_some() {
+                self.drag = Some(Drag::Select(select));
+            }
+            return self.sync_selection(client);
+        };
+        let next_offset = if delta > 0 {
+            (offset + 1).min(history)
+        } else {
+            offset.saturating_sub(1)
+        };
+        if next_offset == offset {
+            if select.next_scroll.take().is_some() {
+                self.drag = Some(Drag::Select(select));
+            }
+            return self.sync_selection(client);
+        }
+        if let Some(due) = select.next_scroll
+            && now < due
+        {
+            return Ok(false);
+        }
+        let (point, side) = clamped_point(
+            rect,
+            columns,
+            select.cell,
+            select.cell_side,
+            Some(edge_row),
+            next_offset,
+        );
+        client.send(Action::Scroll {
+            pane: select.pane,
+            scroll: Scroll::Delta(delta),
+        })?;
+        client.send(Action::SelectionUpdate {
+            pane: select.pane,
+            point,
+            side,
+        })?;
+        select.sent = (point, side);
+        select.next_scroll = Some(now + SELECT_SCROLL_INTERVAL);
+        self.drag = Some(Drag::Select(select));
+        Ok(true)
     }
 
     /// Whether typed keys go to the file browser instead of the terminal.
@@ -1492,6 +1689,11 @@ impl Ui {
             self.status.as_ref().map(|(_, until)| *until),
             self.resources.stats.deadline(),
             self.agent.clock_tick.filter(|_| self.agent.open),
+            self.agent.selection_scroll_deadline(),
+            match &self.drag {
+                Some(Drag::Select(select)) => select.next_scroll,
+                _ => None,
+            },
         ]
         .into_iter()
         .flatten()
@@ -1516,12 +1718,12 @@ impl Ui {
             .status
             .take_if(|(_, until)| Instant::now() >= *until)
             .is_some();
-        let tick = self
-            .agent
-            .clock_tick
-            .take_if(|at| Instant::now() >= *at)
-            .is_some();
-        let mut changed = ((agent || tick) && self.agent.open) | layout | expired;
+        let now = Instant::now();
+        let tick = self.agent.clock_tick.take_if(|at| now >= *at).is_some();
+        let scrolled = self.agent.scroll_selection(now);
+        let dragged = self.selection_tick(client, now)?;
+        let mut changed =
+            ((agent || tick) && self.agent.open) | layout | expired | scrolled | dragged;
         if let Some(snapshot) = client.snapshot() {
             let directory = if client.is_remote() {
                 Some(Path::new("/"))
@@ -2261,6 +2463,189 @@ pub(crate) mod tests {
                 false
             )
         ));
+    }
+
+    fn show_terminal(core: &crate::core::Core, client: &mut Client) {
+        let update = crate::screen::Update {
+            columns: core.columns(),
+            lines: core.screen_lines(),
+            scroll: 0,
+            rows: (0..core.screen_lines())
+                .map(|index| (index, core.row(index).clone()))
+                .collect(),
+            cursor: core.cursor(),
+            mode: core.mode(),
+            palette: Some(Box::new(std::array::from_fn(|index| {
+                core.palette_color(index)
+            }))),
+            selection: core.selection_range(),
+            offset: core.display_offset(),
+            history: core.history_size(),
+            shell: Default::default(),
+        };
+        client
+            .snapshot_and_screens_mut()
+            .unwrap()
+            .1
+            .entry(1)
+            .or_default()
+            .apply(update);
+    }
+
+    fn terminal_with_scrollback() -> (crate::core::Core, crate::vt::Parser) {
+        let mut core = crate::core::tests::disk_core(80, 22, 1 << 20);
+        let mut parser = crate::vt::Parser::new();
+        let text = (0..40)
+            .map(|line| format!("line {line}\r\n"))
+            .collect::<String>();
+        crate::core::tests::parse_all(&mut core, &mut parser, text.as_bytes());
+        assert!(core.history_size() >= 4);
+        (core, parser)
+    }
+
+    #[test]
+    fn dragging_selection_past_pane_edges_scrolls_and_extends_the_endpoint() {
+        let (mut client, mut peer) = pair(&[(1, "shell", TabActivity::Idle)], None);
+        let (mut core, _parser) = terminal_with_scrollback();
+        show_terminal(&core, &mut client);
+        let mut ui = Ui::new().unwrap();
+        let pointer = |kind, row, side| Pointer {
+            kind,
+            modifiers: 0,
+            area: Area::Terminal,
+            column: 0,
+            row,
+            side,
+        };
+        ui.pointer(
+            &mut client,
+            pointer(PointerKind::Press(LEFT), 1, Side::Left),
+        )
+        .unwrap();
+        actions(&mut client, &mut peer);
+        ui.pointer(&mut client, pointer(PointerKind::Motion, 0, Side::Left))
+            .unwrap();
+        assert!(ui.service(&mut client, &Config::default(), &[]).unwrap());
+        assert!(matches!(
+            actions(&mut client, &mut peer).as_slice(),
+            [
+                Action::Scroll {
+                    pane: 1,
+                    scroll: Scroll::Delta(1)
+                },
+                Action::SelectionUpdate {
+                    pane: 1,
+                    point: Point {
+                        line: -1,
+                        column: 0
+                    },
+                    side: Side::Left
+                },
+            ]
+        ));
+        let due = ui.deadline().unwrap();
+        core.scroll_display(Scroll::Delta(1));
+        show_terminal(&core, &mut client);
+        assert!(
+            !ui.selection_tick(&mut client, due - Duration::from_millis(1))
+                .unwrap()
+        );
+        assert!(actions(&mut client, &mut peer).is_empty());
+        assert!(ui.selection_tick(&mut client, due).unwrap());
+        assert!(matches!(
+            actions(&mut client, &mut peer).as_slice(),
+            [
+                Action::Scroll {
+                    pane: 1,
+                    scroll: Scroll::Delta(1)
+                },
+                Action::SelectionUpdate {
+                    pane: 1,
+                    point: Point {
+                        line: -2,
+                        column: 0
+                    },
+                    side: Side::Left
+                },
+            ]
+        ));
+
+        core.scroll_display(Scroll::Delta(1));
+        show_terminal(&core, &mut client);
+        ui.pointer(&mut client, pointer(PointerKind::Motion, 23, Side::Right))
+            .unwrap();
+        actions(&mut client, &mut peer);
+        let now = Instant::now() + SELECT_SCROLL_INTERVAL;
+        assert!(ui.selection_tick(&mut client, now).unwrap());
+        assert!(matches!(
+            actions(&mut client, &mut peer).as_slice(),
+            [
+                Action::Scroll {
+                    pane: 1,
+                    scroll: Scroll::Delta(-1)
+                },
+                Action::SelectionUpdate {
+                    pane: 1,
+                    point: Point {
+                        line: 20,
+                        column: 0
+                    },
+                    side: Side::Right
+                },
+            ]
+        ));
+        ui.pointer(
+            &mut client,
+            pointer(PointerKind::Release(LEFT), 23, Side::Right),
+        )
+        .unwrap();
+        assert!(ui.capture().is_none());
+        assert!(
+            !ui.selection_tick(&mut client, now + SELECT_SCROLL_INTERVAL)
+                .unwrap()
+        );
+        assert!(ui.drag.is_none());
+    }
+
+    #[test]
+    fn wheel_while_selecting_scrolls_and_moves_the_endpoint() {
+        let (mut client, mut peer) = pair(&[(1, "shell", TabActivity::Idle)], None);
+        let (mut core, _parser) = terminal_with_scrollback();
+        show_terminal(&core, &mut client);
+        let mut ui = Ui::new().unwrap();
+        let pointer = |kind, row| Pointer {
+            kind,
+            modifiers: 0,
+            area: Area::Terminal,
+            column: 0,
+            row,
+            side: Side::Left,
+        };
+        ui.pointer(&mut client, pointer(PointerKind::Press(LEFT), 5))
+            .unwrap();
+        actions(&mut client, &mut peer);
+        ui.pointer(&mut client, pointer(PointerKind::Wheel(1), 5))
+            .unwrap();
+        assert!(matches!(
+            actions(&mut client, &mut peer).as_slice(),
+            [
+                Action::Scroll {
+                    pane: 1,
+                    scroll: Scroll::Delta(WHEEL_LINES)
+                },
+                Action::SelectionUpdate {
+                    pane: 1,
+                    point: Point { line: 1, column: 0 },
+                    side: Side::Left
+                },
+            ]
+        ));
+        core.scroll_display(Scroll::Delta(WHEEL_LINES));
+        show_terminal(&core, &mut client);
+        assert!(!ui.selection_tick(&mut client, Instant::now()).unwrap());
+        assert!(actions(&mut client, &mut peer).is_empty());
+        ui.pointer(&mut client, pointer(PointerKind::Release(LEFT), 5))
+            .unwrap();
     }
 
     #[test]

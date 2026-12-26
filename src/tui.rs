@@ -579,7 +579,7 @@ impl Frontend {
         });
         match area {
             Area::Terminal => (if capture.is_some() {
-                layout.terminal_cell_clamped(column, row)
+                layout.terminal_cell_captured(column, row)
             } else {
                 layout.terminal_cell(column, row)
             })
