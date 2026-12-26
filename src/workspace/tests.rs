@@ -524,8 +524,10 @@ fn hup_resistant_children_share_one_shutdown_grace_period() {
         clients.push(client);
     }
     let started = Instant::now();
-    for client in &mut clients {
-        client.send(Action::Terminate).unwrap();
+    for (i, client) in clients.iter_mut().enumerate() {
+        client
+            .send(Action::TerminateName(format!("closing-{i}")))
+            .unwrap();
         client.flush().unwrap();
     }
     for mut client in clients {
@@ -1016,13 +1018,13 @@ fn automatic_session_names_reuse_the_lowest_free_number() {
     // A frontend that lost control can still end the workspace.
     let mut takeover = attach(&server, "0");
     wait_snapshot(&mut first, |snapshot| !snapshot.controller);
-    first.send(Action::Terminate).unwrap();
+    first.send(Action::TerminateName("0".into())).unwrap();
     first.flush().unwrap();
     wait_detached(&mut takeover);
     let mut reused = start(&server, "", options);
     assert_eq!(reused.snapshot().unwrap().name, "0");
     // The old frontend has not polled Detached and still displays the old 0.
-    first.send(Action::Terminate).unwrap();
+    first.send(Action::TerminateName("0".into())).unwrap();
     wait_detached(&mut first);
     let pane = reused.snapshot().unwrap().focused;
     input(&mut reused, pane, "printf '\\162eused-session-alive\\n'\n");

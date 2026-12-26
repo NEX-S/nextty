@@ -186,16 +186,7 @@ impl Reply {
             item["content"] = content;
             return vec![item];
         }
-        if !self.output.is_empty() {
-            return std::mem::take(&mut self.output);
-        }
-        // Older Responses journals recorded only the visible text and tool calls.
-        let mut items = Vec::new();
-        if !self.text.is_empty() {
-            items.push(json!({"role":"assistant","content":self.text}));
-        }
-        items.extend(self.calls.iter().map(|c| json!({"type":"function_call","name":c.name,"call_id":c.id,"arguments":c.args.to_string()})));
-        items
+        std::mem::take(&mut self.output)
     }
     fn parse(mut v: Value) -> Result<Self> {
         ensure!(

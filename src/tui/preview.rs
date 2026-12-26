@@ -321,7 +321,6 @@ fn fixture(
     f.ui.files = Some(nav);
     f.ui.files_open = true;
     f.ui.agent.open = true;
-    f.ui.agent.offline_preview = true;
     f.ui.focus = Focus::Editor;
     Ok((f, socket))
 }

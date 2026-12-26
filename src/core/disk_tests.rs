@@ -103,7 +103,13 @@ fn prompt_scope_tracks_secondary_right_prompt_padding_and_overwrites() {
         parser.advance(&mut core, b"\x07");
         assert_eq!(core.dirty_rows().count(), 0);
     }
-    assert_eq!(core.visible_blocks().last().unwrap().status, Some(1));
+    assert_eq!(
+        core.blocks_at_offset(core.display_offset())
+            .last()
+            .unwrap()
+            .status,
+        Some(1)
+    );
 }
 #[test]
 fn styled_history_pages_from_disk_and_cross_boundary_copy_is_exact() {
@@ -568,7 +574,7 @@ fn alternate_clear_and_resize_keep_main_command_boundaries_and_output() {
     resize(&mut core, 9, 4);
     settle(&mut core);
     assert_eq!(core.history_size(), 0);
-    assert!(core.visible_blocks().is_empty());
+    assert!(core.blocks_at_offset(core.display_offset()).is_empty());
     assert_eq!(core.recent_command_blocks().last().unwrap().status, Some(3));
     parser.advance(&mut core, b"\x1b[?1049l");
     settle(&mut core);

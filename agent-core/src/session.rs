@@ -23,7 +23,7 @@ const RULES: &str = "Pursue the user's goal in this trusted coding workspace unt
 
 // Common leading imperatives can enforce the same gate as /effort swarm.
 // The model interprets other phrasings; never scan attached observations.
-pub fn requests_swarm(request: &str) -> bool {
+fn requests_swarm(request: &str) -> bool {
     let lower = request.trim_start().to_ascii_lowercase();
     if lower
         .lines()
@@ -1115,6 +1115,9 @@ fn replay_defers_new_input_until_the_interrupted_batch_is_closed() -> Result<()>
         r#"{"text":"","calls":[
         {"id":"a","name":"read","args":{}},
         {"id":"b","name":"edit","args":{}}
+    ],"output":[
+        {"type":"function_call","call_id":"a","name":"read","arguments":"{}"},
+        {"type":"function_call","call_id":"b","name":"edit","arguments":"{}"}
     ]}"#,
     )?;
     apply("Intent", Some("a"), r#"{"name":"read"}"#)?;
@@ -1239,14 +1242,14 @@ impl Session {
         } else {
             "responses"
         };
+        let endpoint = model.endpoint_id();
         if let Some(h) = header {
             ensure!(
-                h["protocol"].as_str().unwrap_or("responses") == protocol,
+                h["protocol"].as_str() == Some(protocol),
                 "resume with the original session API protocol (changing protocols requires a new session)"
             );
             ensure!(
-                h.get("endpoint")
-                    .is_none_or(|saved| *saved == model.endpoint_id()),
+                h["endpoint"].as_str() == Some(endpoint.as_str()),
                 "resume with the original model endpoint or start a new session"
             );
             ensure!(
@@ -1290,7 +1293,7 @@ impl Session {
             let state = json!({
                 "workspace":identity, "pane_session":workspace.is_some(),
                 "name":name, "profile":profile.identity(), "model":model.settings.model,
-                "effort":model.settings.effort, "protocol":protocol, "endpoint":model.endpoint_id()
+                "effort":model.settings.effort, "protocol":protocol, "endpoint":endpoint
             });
             store.record("root", "Session", None, state).await?;
         }
@@ -1561,20 +1564,13 @@ impl Session {
                     json!({"unknown":prior,"not_dispatched":!prior,"error":if prior {"Superseded. Prior dispatch may have executed; inspect current artifacts."} else {"Superseded before dispatch."}})
                 } else if let Some((pane, id)) = state.evidence.pending_check(call) {
                     json!({"not_dispatched":true,"error":format!("Check already running. Read pane {pane}, command {id} instead.")})
-                } else if prior
-                    && call.name != "monitor"
-                    && !(call.name == "delegate"
-                        && state.intents[&call.id]["private_workers"] == true)
-                {
+                } else if prior && !matches!(call.name.as_str(), "monitor" | "delegate") {
                     json!({"unknown":true,"error":"Execution result unknown after interruption; do not repeat the action. Inspect current artifacts first."})
                 } else {
                     let intent = if let Some(saved) = state.intents.get(&call.id) {
                         saved.clone()
                     } else {
                         let mut intent = json!({"name":call.name});
-                        if call.name == "delegate" {
-                            intent["private_workers"] = json!(true);
-                        }
                         if call.name == "monitor"
                             && let Some(seconds) = call.args["timeout"]
                                 .as_u64()

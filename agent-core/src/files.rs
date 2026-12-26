@@ -9,8 +9,18 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+pub fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        output.push(DIGITS[usize::from(byte >> 4)] as char);
+        output.push(DIGITS[usize::from(byte & 15)] as char);
+    }
+    output
+}
+
 pub fn version(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex(&Sha256::digest(bytes))
 }
 
 pub fn replacement<'a>(text: &'a str, old: &str, new: &'a str) -> std::io::Result<[&'a str; 3]> {
@@ -24,7 +34,7 @@ pub fn replacement<'a>(text: &'a str, old: &str, new: &'a str) -> std::io::Resul
     Ok([&text[..start], new, &text[start + old.len()..]])
 }
 
-fn same_file(before: &Metadata, after: &Metadata) -> bool {
+pub fn same_file(before: &Metadata, after: &Metadata) -> bool {
     before.dev() == after.dev()
         && before.ino() == after.ino()
         && before.len() == after.len()
@@ -93,7 +103,7 @@ pub fn observe(path: &Path, offset: u64, limit: usize) -> Result<(String, u64, V
         "{} changed during read",
         path.display()
     );
-    Ok((format!("{:x}", hash.finalize()), total, excerpt))
+    Ok((hex(&hash.finalize()), total, excerpt))
 }
 
 pub fn snapshot(path: &Path) -> Result<String> {

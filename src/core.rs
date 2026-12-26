@@ -3003,9 +3003,6 @@ impl Core {
             .map(|block| block.metadata(first))
             .collect()
     }
-    pub fn visible_blocks(&self) -> Vec<BlockMarker> {
-        self.blocks_at_offset(self.display_offset())
-    }
     pub(crate) fn blocks_at_offset(&self, offset: usize) -> Vec<BlockMarker> {
         if self.mode.contains(Mode::ALT_SCREEN) {
             return Vec::new();

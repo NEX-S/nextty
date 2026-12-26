@@ -325,7 +325,6 @@ pub enum Action {
         pane: PaneId,
         request: u64,
     },
-    Terminate,
     TerminateName(String),
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]

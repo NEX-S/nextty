@@ -1284,8 +1284,6 @@ enum RemoteState {
 
 pub(crate) struct AgentPanel {
     pub open: bool,
-    #[cfg(feature = "ui-preview")]
-    pub offline_preview: bool,
     pub clock_tick: Option<Instant>,
     #[cfg(feature = "gui")]
     pub width: Option<f32>,
@@ -1315,8 +1313,6 @@ impl Default for AgentPanel {
     fn default() -> Self {
         Self {
             open: false,
-            #[cfg(feature = "ui-preview")]
-            offline_preview: false,
             clock_tick: None,
             #[cfg(feature = "gui")]
             width: None,

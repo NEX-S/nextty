@@ -136,8 +136,7 @@ impl Profile {
             // Reject a substituted command or handbook before starting any profile process.
             if let Some(old) = &previous {
                 ensure!(
-                    old.get("delegates")
-                        .map_or(delegates.is_empty(), |prior| *prior == json!(delegates)),
+                    old["delegates"] == json!(delegates),
                     "delegate profiles or skill manuals changed; restore them or start a new session"
                 );
                 ensure!(
@@ -241,12 +240,8 @@ impl Profile {
     }
 
     pub fn identity(&self) -> Value {
-        let mut identity = json!({"instructions":self.instructions,"tools":self.tools,"skills":self.skills,
-               "mcp":self.config,"schemas":self.mcp_tools});
-        if !self.delegates.is_empty() {
-            identity["delegates"] = json!(self.delegates);
-        }
-        identity
+        json!({"instructions":self.instructions,"tools":self.tools,"skills":self.skills,
+               "mcp":self.config,"schemas":self.mcp_tools,"delegates":self.delegates})
     }
 
     pub async fn call(&mut self, name: &str, args: Value) -> Result<Value> {

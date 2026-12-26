@@ -906,15 +906,16 @@ impl WorkspaceView {
         self.message("Copied");
         Ok(())
     }
-    fn input(&mut self, pane: PaneId, data: Vec<u8>) -> Result<()> {
+    fn input(&mut self, pane: PaneId, data: &[u8]) -> Result<()> {
         if !self.client.controller() {
             return Ok(());
         }
         if self.paste.is_some() {
-            self.deferred.push_back(DeferredInput::Bytes(pane, data));
+            self.deferred
+                .push_back(DeferredInput::Bytes(pane, data.to_vec()));
             return Ok(());
         }
-        self.client.send_input(pane, &data)
+        self.client.send_input(pane, data)
     }
     fn resize(&mut self) -> Result<()> {
         self.ui.search.close(&mut self.client)?;
@@ -966,7 +967,7 @@ impl WorkspaceView {
                     return Ok(());
                 }
                 if let Some(pane) = self.client.focused() {
-                    self.input(pane, event.text.into_bytes())?;
+                    self.input(pane, event.text.as_bytes())?;
                 }
             }
             native::PREEDIT => {
@@ -992,7 +993,7 @@ impl WorkspaceView {
                     && self.client.mode(pane).contains(Mode::FOCUS_IN_OUT)
                 {
                     let report: &[u8] = if self.focused { b"\x1b[I" } else { b"\x1b[O" };
-                    self.input(pane, report.to_vec())?;
+                    self.input(pane, report)?;
                 }
                 self.dirty = true;
             }
@@ -1120,7 +1121,7 @@ impl WorkspaceView {
         if self.preedit.is_empty()
             && let Some(data) = key_bytes(symbol, modifiers, text, || self.client.mode(pane))
         {
-            self.input(pane, data)?;
+            self.input(pane, &data)?;
         }
         Ok(())
     }
@@ -1341,7 +1342,7 @@ impl WorkspaceView {
         };
         match self.ui.pointer(&mut self.client, pointer)? {
             Effect::None => (),
-            Effect::Input(pane, data) => self.input(pane, data)?,
+            Effect::Input(pane, data) => self.input(pane, &data)?,
             Effect::Copy(text) => self.copy_text(&text)?,
             Effect::Primary(text) => self.window.selection(true, &text)?,
             Effect::Selected(pane) => {

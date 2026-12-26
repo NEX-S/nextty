@@ -15,7 +15,7 @@ use tokio::sync::{mpsc, oneshot};
 
 pub use feedback::feedback_mcp;
 pub use model::{EFFORTS, ModelSettings};
-pub use session::{Session, ToolStatus, Update, requests_swarm};
+pub use session::{Session, ToolStatus, Update};
 
 pub const DEFAULT_AUTO_COMPACT_TOKENS: u64 = 800_000;
 

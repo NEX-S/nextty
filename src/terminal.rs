@@ -276,13 +276,38 @@ impl Terminal {
         if data.is_empty() {
             return Ok(());
         }
-        // A nonempty queue is already waiting for POLLOUT.
         let idle = queue.is_empty();
-        queue.push(data.to_vec(), false);
         self.note_activity();
         if idle {
-            self.flush_input()?;
+            let Some(master) = self.master.as_mut() else {
+                return Ok(());
+            };
+            match master.write(data) {
+                Ok(count) if count == data.len() => return Ok(()),
+                Ok(count) => {
+                    self.input
+                        .as_mut()
+                        .unwrap()
+                        .push(data[count..].to_vec(), false);
+                    return self.flush_input();
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    self.input.as_mut().unwrap().push(data.to_vec(), false);
+                    return self.flush_input();
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    self.input.as_mut().unwrap().push(data.to_vec(), false);
+                    return Ok(());
+                }
+                Err(error) if error.raw_os_error() == Some(libc::EIO) => {
+                    self.input = None;
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            }
         }
+        // A nonempty queue is already waiting for POLLOUT.
+        self.input.as_mut().unwrap().push(data.to_vec(), false);
         Ok(())
     }
     pub fn try_write(&mut self, data: impl AsRef<[u8]>) -> io::Result<()> {

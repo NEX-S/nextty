@@ -3,7 +3,7 @@ use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::fs::{self, File, Metadata, OpenOptions, Permissions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -150,12 +150,12 @@ pub(crate) fn execute(
                 }
                 hash.update(&chunk[..n]);
             }
-            if !same_file(&original, &fs::metadata(path)?) {
+            if !nextty_agent_core::files::same_file(&original, &fs::metadata(path)?) {
                 return Err(io::Error::other("file changed during version check"));
             }
             check_canceled(canceled)?;
             Ok(FileResult::Version {
-                base: format!("{:x}", hash.finalize()),
+                base: nextty_agent_core::files::hex(&hash.finalize()),
             })
         }
         FileOperation::Edit { old_text, new_text } => {
@@ -504,17 +504,7 @@ fn stage(
     if let Some(permissions) = permissions {
         file.set_permissions(permissions)?;
     }
-    Ok((staged, format!("{:x}", hash.finalize())))
-}
-
-fn same_file(a: &Metadata, b: &Metadata) -> bool {
-    a.dev() == b.dev()
-        && a.ino() == b.ino()
-        && a.len() == b.len()
-        && a.mtime() == b.mtime()
-        && a.mtime_nsec() == b.mtime_nsec()
-        && a.ctime() == b.ctime()
-        && a.ctime_nsec() == b.ctime_nsec()
+    Ok((staged, nextty_agent_core::files::hex(&hash.finalize())))
 }
 
 fn check_unchanged(
@@ -545,7 +535,7 @@ fn check_unchanged(
             .ok_or_else(changed)?;
     }
     if fs::canonicalize(path)? != target
-        || !same_file(original, &fs::metadata(target)?)
+        || !nextty_agent_core::files::same_file(original, &fs::metadata(target)?)
         || !remaining.is_empty()
     {
         return Err(changed());

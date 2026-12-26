@@ -15,8 +15,8 @@ const MAX_FRAME: usize = 32 * 1024 * 1024;
 /// Input and copies travel in frames of at most this many bytes.
 const CHUNK: usize = 65536;
 /// Bump both for wire changes, only the bridge version for SSH-only changes.
-pub(crate) const SERVER_VERSION: u8 = 36;
-pub(crate) const BRIDGE_VERSION: u8 = 37;
+pub(crate) const SERVER_VERSION: u8 = 37;
+pub(crate) const BRIDGE_VERSION: u8 = 38;
 pub(crate) const HELLO: [u8; 5] = [1, 0, 0, 0, BRIDGE_VERSION];
 
 /// The daemon encodes `State` from borrowed data, so a frame needs no per-client copy.

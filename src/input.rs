@@ -1,4 +1,6 @@
 use crate::core::Mode;
+#[cfg(feature = "gui")]
+use smallvec::SmallVec;
 pub const SHIFT: u32 = 1;
 pub const CONTROL: u32 = 2;
 pub const ALT: u32 = 4;
@@ -134,7 +136,7 @@ pub fn key_bytes(
     modifiers: u32,
     text: &str,
     mode: impl FnOnce() -> Mode,
-) -> Option<Vec<u8>> {
+) -> Option<SmallVec<[u8; 16]>> {
     if modifiers & SUPER != 0 {
         return None;
     }
@@ -165,13 +167,16 @@ pub fn key_bytes(
         _ => None,
     };
     if let Some((final_byte, cursor)) = special {
-        return Some(if modifier != 1 {
-            vec![0x1b, b'[', b'1', b';', b'0' + modifier, final_byte]
+        let mut bytes = SmallVec::new();
+        bytes.extend_from_slice(b"\x1b[");
+        if modifier != 1 {
+            bytes.extend_from_slice(b"1;");
+            bytes.push(b'0' + modifier);
         } else if !cursor || mode().contains(Mode::APP_CURSOR) {
-            vec![0x1b, b'O', final_byte]
-        } else {
-            vec![0x1b, b'[', final_byte]
-        });
+            bytes[1] = b'O';
+        }
+        bytes.push(final_byte);
+        return Some(bytes);
     }
 
     let number = match symbol {
@@ -185,12 +190,18 @@ pub fn key_bytes(
         _ => None,
     };
     if let Some(number) = number {
-        let sequence = if modifier == 1 {
-            format!("\x1b[{number}~")
-        } else {
-            format!("\x1b[{number};{modifier}~")
-        };
-        return Some(sequence.into_bytes());
+        let mut bytes = SmallVec::new();
+        bytes.extend_from_slice(b"\x1b[");
+        if number >= 10 {
+            bytes.push(b'0' + number / 10);
+        }
+        bytes.push(b'0' + number % 10);
+        if modifier != 1 {
+            bytes.extend_from_slice(b";");
+            bytes.push(b'0' + modifier);
+        }
+        bytes.push(b'~');
+        return Some(bytes);
     }
 
     let mut utf8 = [0; 4];
@@ -227,7 +238,12 @@ pub fn key_bytes(
         _ if !text.is_empty() => text.as_bytes(),
         _ => return None,
     };
-    Some([&b"\x1b"[..usize::from(alt)], data].concat())
+    let mut bytes = SmallVec::new();
+    if alt {
+        bytes.push(0x1b);
+    }
+    bytes.extend_from_slice(data);
+    Some(bytes)
 }
 
 pub fn symbol_char(symbol: u32) -> Option<char> {

@@ -9,7 +9,7 @@ use std::ops::{Range, RangeInclusive};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 
 use crate::core::{Cell, Extra, Flags, Row, SelectionType};
@@ -27,8 +27,14 @@ const MAX_SNAPSHOTS: usize = 64;
 pub struct HistoryBudget {
     directory: PathBuf,
     capacity: u64,
-    snapshots: Arc<tokio::sync::Semaphore>,
+    snapshots: AtomicUsize,
     pub(crate) notification: Arc<OwnedFd>,
+}
+struct SnapshotSlot(Arc<HistoryBudget>);
+impl Drop for SnapshotSlot {
+    fn drop(&mut self) {
+        self.0.snapshots.fetch_sub(1, Ordering::Release);
+    }
 }
 impl HistoryBudget {
     pub fn new(directory: PathBuf, capacity: u64) -> io::Result<Arc<Self>> {
@@ -36,7 +42,7 @@ impl HistoryBudget {
         Ok(Arc::new(Self {
             directory,
             capacity,
-            snapshots: Arc::new(tokio::sync::Semaphore::new(MAX_SNAPSHOTS)),
+            snapshots: AtomicUsize::new(0),
             notification: Arc::new(crate::sys::new()?),
         }))
     }
@@ -44,7 +50,15 @@ impl HistoryBudget {
         self.notification.as_raw_fd()
     }
     pub(crate) fn snapshots_full(&self) -> bool {
-        self.snapshots.available_permits() == 0
+        self.snapshots.load(Ordering::Acquire) >= MAX_SNAPSHOTS
+    }
+    fn try_snapshot(self: &Arc<Self>) -> Option<SnapshotSlot> {
+        self.snapshots
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+                (active < MAX_SNAPSHOTS).then_some(active + 1)
+            })
+            .ok()
+            .map(|_| SnapshotSlot(Arc::clone(self)))
     }
     /// Wakes the reactor that owns this workspace's panes.
     pub(crate) fn notify(&self) {
@@ -328,7 +342,7 @@ pub(crate) fn flush() {
 /// A pane's handle on the writer thread. Nothing here blocks.
 pub(crate) struct History {
     id: u64,
-    snapshots: Arc<tokio::sync::Semaphore>,
+    budget: Arc<HistoryBudget>,
     replies: mpsc::Receiver<Reply>,
     pending: usize,
 }
@@ -338,7 +352,7 @@ impl History {
         let (replies, receiver) = mpsc::channel();
         let history = Self {
             id,
-            snapshots: budget.snapshots.clone(),
+            budget: Arc::clone(&budget),
             replies: receiver,
             pending: 0,
         };
@@ -378,11 +392,11 @@ impl History {
     }
     pub fn append(&mut self, start: u64, rows: Vec<Row>) {
         self.pending += 1;
-        // The pane stops sending while busy, so only then does it need waking.
-        let (id, wake) = (self.id, self.busy());
+        let id = self.id;
         self.send(move |writer| {
             let result = writer.append(id, start, &rows);
-            writer.panes[&id].reply(result.map(|()| Reply::Stored(rows)), wake);
+            // Completed batches free rows and history capacity, so always wake the reactor.
+            writer.panes[&id].reply(result.map(|()| Reply::Stored(rows)), true);
         });
     }
     pub fn page(&self, epoch: u64, start: u64, count: usize, columns: usize) {
@@ -409,7 +423,7 @@ impl History {
         run: impl FnOnce(&Path, &[Segment]) -> io::Result<T> + Send + 'static,
     ) {
         // The daemon defers new requests before either I/O queue can overflow.
-        let Ok(slot) = self.snapshots.clone().try_acquire_owned() else {
+        let Some(slot) = self.budget.try_snapshot() else {
             let _ = sender.send(Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "too many pending history requests",
@@ -1298,6 +1312,27 @@ pub(crate) mod tests {
     fn blank(wrapped: bool) -> Row {
         Row::from_parts(vec![Cell::default(); 80], wrapped, 0, Vec::new())
     }
+    #[test]
+    fn a_full_append_queue_wakes_the_reactor_when_its_first_batch_finishes() {
+        let budget = budget(8 << 20);
+        let mut history = History::new(budget.clone());
+        crate::sys::consume_notification(budget.fd()).unwrap();
+        for index in 0..MAX_PENDING_APPENDS as u64 {
+            let start = index * BATCH as u64;
+            history.append(start, rows(start..start + BATCH as u64));
+        }
+        assert!(history.busy());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !crate::sys::consume_notification(budget.fd()).unwrap() {
+            assert!(Instant::now() < deadline, "history writer stalled");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        while history.busy() {
+            history.poll().for_each(drop);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     fn wait<T>(history: &mut History, mut wanted: impl FnMut(Reply) -> Option<T>) -> T {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {

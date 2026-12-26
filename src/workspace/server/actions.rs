@@ -147,12 +147,8 @@ impl Server {
                 workspace.layout_dirty = true;
                 clients[index].workspace = Some(name);
             }
-            action @ (Action::Terminate | Action::TerminateName(_)) => {
+            Action::TerminateName(name) => {
                 let notify_requester = clients[index].workspace.is_none();
-                let name = match action {
-                    Action::TerminateName(name) => name,
-                    _ => clients[index].workspace.clone().ok_or(NOT_ATTACHED)?,
-                };
                 let workspace = workspaces.remove(&name).ok_or(NO_WORKSPACE)?;
                 terminate_workspace(workspace, clients, closing);
                 if notify_requester {

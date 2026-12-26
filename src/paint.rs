@@ -62,6 +62,10 @@ pub struct LineCache {
     cursor_color: u32,
     block_cursor: Option<(usize, usize)>,
     ime_cursor: Option<Point>,
+    // Reused row buffers; swaps keep the displaced cached buffers for the next dirty row.
+    scratch_text: String,
+    scratch_runs: Vec<StyleRun>,
+    scratch_columns: Vec<u16>,
 }
 
 impl LineCache {
@@ -130,6 +134,10 @@ impl LineCache {
             | Flags::ALL_UNDERLINES
             | Flags::STRIKEOUT;
         let mut native_runs = smallvec::SmallVec::<[Run; 4]>::new();
+        let rows = &mut self.rows;
+        let scratch_text = &mut self.scratch_text;
+        let scratch_runs = &mut self.scratch_runs;
+        let scratch_columns = &mut self.scratch_columns;
         for index in term.dirty_rows() {
             let line = index as i32 - term.display_offset() as i32;
             let data = term.row(index);
@@ -151,9 +159,12 @@ impl LineCache {
                 end = end.max(column + 1);
             }
             let end = end.min(columns);
-            let mut text = String::with_capacity(end);
-            let mut runs: Vec<StyleRun> = Vec::new();
-            let mut column_map = Vec::new();
+            scratch_text.clear();
+            scratch_runs.clear();
+            scratch_columns.clear();
+            let text = &mut *scratch_text;
+            let runs = &mut *scratch_runs;
+            let column_map = &mut *scratch_columns;
             let mut previous_style = None;
             for (column, cell, extra) in data.cells_with_extras(0..end) {
                 if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
@@ -250,26 +261,29 @@ impl LineCache {
                 }
                 runs.pop();
             }
-            if let Some(cached) = self.rows.get_mut(index)
-                && cached.text == text
-                && cached.columns == column_map
-                && text_runs(&cached.runs).eq(text_runs(&runs))
+            if let Some(cached) = rows.get_mut(index)
+                && cached.text.as_str() == text.as_str()
+                && cached.columns.as_slice() == column_map.as_slice()
+                && text_runs(&cached.runs).eq(text_runs(runs))
             {
-                cached.runs = runs;
+                std::mem::swap(&mut cached.runs, runs);
                 continue;
             }
             native_runs.clear();
-            native_runs.extend(text_runs(&runs));
-            let row = Row {
-                line: (!text.is_empty()).then(|| Line::new(&text, &native_runs, &column_map)),
-                text,
-                runs,
-                columns: column_map,
-            };
-            if let Some(slot) = self.rows.get_mut(index) {
-                *slot = row;
+            native_runs.extend(text_runs(runs));
+            let line = (!text.is_empty()).then(|| Line::new(text, &native_runs, column_map));
+            if let Some(cached) = rows.get_mut(index) {
+                std::mem::swap(&mut cached.text, text);
+                std::mem::swap(&mut cached.runs, runs);
+                std::mem::swap(&mut cached.columns, column_map);
+                cached.line = line;
             } else {
-                self.rows.push(row);
+                rows.push(Row {
+                    line,
+                    text: std::mem::take(text),
+                    runs: std::mem::take(runs),
+                    columns: std::mem::take(column_map),
+                });
             }
         }
         term.reset_damage();
