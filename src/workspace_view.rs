@@ -202,8 +202,13 @@ impl GuiLayout {
     }
 
     fn footer_bounds(self) -> Option<(f32, f32)> {
-        (self.body_divider < self.height)
+        (self.status_top >= self.cell.1)
             .then_some((self.body_divider, self.height - self.body_divider))
+    }
+
+    fn footer_contains(self, y: f32) -> bool {
+        self.footer_bounds()
+            .is_some_and(|_| (self.status_divider..self.height).contains(&y))
     }
 
     /// The window without its tab row and status bar; previews float over it.
@@ -478,10 +483,12 @@ mod layout_tests {
                     );
 
                     assert!(layout.body_divider >= cell_height);
-                    if let Some((top, height)) = layout.footer_bounds() {
+                    if let Some((top, footer_height)) = layout.footer_bounds() {
                         assert!(top >= cell_height);
-                        assert!(height > 0.);
-                        assert!(top + height <= layout.height);
+                        assert!(footer_height > 0.);
+                        assert!(top + footer_height <= layout.height);
+                        assert!(top <= layout.status_top);
+                        assert!(layout.status_top + cell_height <= top + footer_height);
                     }
                 }
             }
@@ -512,6 +519,32 @@ mod layout_tests {
                 let layout = GuiLayout::new(800., height, (8., cell_height), 100, panels(false), 0);
 
                 assert!(layout.footer_bounds().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn status_row_is_hidden_until_it_fits_below_the_tab_row() {
+        for cell_height in [12., 16., 18.5, 20.5, 24.] {
+            for delta in [-0.25, 0., 0.25] {
+                let layout = GuiLayout::new(
+                    800.,
+                    2. * cell_height + delta,
+                    (8., cell_height),
+                    100,
+                    panels(false),
+                    0,
+                );
+
+                assert_eq!(layout.footer_bounds().is_some(), delta >= 0.);
+                assert_eq!(layout.footer_contains(layout.status_divider), delta >= 0.);
+                assert_eq!(layout.footer_contains(layout.height - 0.1), delta >= 0.);
+                assert!(!layout.footer_contains(layout.height));
+                if let Some((top, height)) = layout.footer_bounds() {
+                    assert!(top <= layout.status_top);
+                    assert!(layout.status_top >= cell_height);
+                    assert!(layout.status_top + cell_height <= top + height);
+                }
             }
         }
     }
@@ -1109,7 +1142,7 @@ impl WorkspaceView {
             Area::Tabs
         } else if layout.monitor_rows > 0 && (y - layout.body_divider).abs() <= 5. {
             Area::Divider
-        } else if y >= layout.status_divider {
+        } else if layout.footer_contains(y) {
             Area::Footer
         } else if layout.monitor_rows > 0 && y >= monitor_top {
             Area::Monitor
