@@ -130,11 +130,13 @@ impl WorkspaceView {
             self.painter.rect(x, top, w, height, thumb);
         }
     }
-    fn draw_resources(&mut self, layout: GuiLayout, summary_y: f32, pointer: Option<(u16, u16)>) {
-        let top = layout.footer + 6.;
+    fn draw_resources(&mut self, layout: GuiLayout, pointer: Option<(u16, u16)>) {
+        let top = layout.monitor_top;
         let columns = ((layout.width - PADDING * 2.) / self.cell.0) as u16;
-        let rows = ((summary_y - 6. - top) / self.cell.1) as u16;
-        let view = self.ui.resources.view(columns, rows, pointer);
+        let view = self
+            .ui
+            .resources
+            .view(columns, layout.monitor_rows, pointer);
         let focused = self.ui.focus == Focus::Monitor;
         let body_left = PADDING + f32::from(view.body_x) * self.cell.0;
         for plot in view.plots {
@@ -142,7 +144,7 @@ impl WorkspaceView {
                 body_left,
                 top + f32::from(plot.clip_top) * self.cell.1,
                 (layout.width - body_left - PADDING).max(0.),
-                f32::from(rows - plot.clip_top) * self.cell.1,
+                f32::from(layout.monitor_rows.saturating_sub(plot.clip_top)) * self.cell.1,
             );
             let x = PADDING + f32::from(plot.x) * self.cell.0;
             let y = top + plot.y as f32 * self.cell.1;
@@ -179,9 +181,9 @@ impl WorkspaceView {
         }
         self.painter.clip(
             0.,
-            layout.footer,
+            top,
             layout.width,
-            (summary_y - 6. - layout.footer).max(0.),
+            f32::from(layout.monitor_rows) * self.cell.1,
         );
         for text in view.texts {
             let x = PADDING + f32::from(text.x) * self.cell.0;
@@ -197,28 +199,31 @@ impl WorkspaceView {
         }
         self.painter.clip(
             0.,
-            layout.footer,
+            layout.body_divider,
             layout.width,
-            layout.height - layout.footer,
+            (layout.height - layout.body_divider).max(0.),
         )
     }
     pub(super) fn footer(&mut self, layout: GuiLayout) {
         self.painter.clip(
             0.,
-            layout.footer,
+            layout.body_divider,
             layout.width,
-            layout.height - layout.footer,
+            (layout.height - layout.body_divider).max(0.),
         );
         self.painter.clear(opaque(crate::panel::BACKGROUND));
-        self.painter
-            .rect(0., layout.footer, layout.width, 1., BORDER);
-        let summary_y = layout.status + 6.;
+        let summary_y = layout.status_top;
         let (area, column, row, _) = self.locate(layout, self.pointer);
-        if self.ui.resources.open {
+        if layout.monitor_rows > 0 {
             let pointer = (area == Area::Monitor).then_some((column, row));
-            self.draw_resources(layout, summary_y, pointer);
+            self.draw_resources(layout, pointer);
             self.painter
-                .rect(0., summary_y - 6., layout.width, 1., BORDER);
+                .rect(0., layout.body_divider, layout.width, 1., BORDER);
+            self.painter
+                .rect(0., layout.status_divider, layout.width, 1., BORDER);
+        } else {
+            self.painter
+                .rect(0., layout.status_divider, layout.width, 1., BORDER);
         }
         let columns = (layout.width / self.cell.0) as u16;
         let origin = layout.width - f32::from(columns) * self.cell.0;
@@ -247,7 +252,7 @@ impl WorkspaceView {
         else {
             return;
         };
-        let (grid_x, grid_y) = layout.origin(self.cell);
+        let (grid_x, grid_y) = layout.terminal_grid().origin;
         let x = grid_x + f32::from(pane.rect.x) * self.cell.0;
         let y = grid_y + f32::from(pane.rect.y + pane.rect.rows.saturating_sub(1)) * self.cell.1;
         let width = f32::from(pane.rect.cols) * self.cell.0;
@@ -317,7 +322,7 @@ impl WorkspaceView {
             ((layout.width - layout.side) / self.cell.0) as u16,
             layout.body_rows,
         );
-        let canvas = layout.canvas(self.cell);
+        let canvas = layout.canvas();
         let pointer = Some(self.cell());
         let (config, preedit) = (&self.config, &self.preedit);
         let panel =
