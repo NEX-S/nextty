@@ -217,14 +217,21 @@ impl WorkspaceView {
         if layout.monitor_rows > 0 {
             let pointer = (area == Area::Monitor).then_some((column, row));
             self.draw_resources(layout, pointer);
-            self.painter
-                .rect(0., layout.body_divider, layout.width, 1., BORDER);
-            self.painter
-                .rect(0., layout.status_divider, layout.width, 1., BORDER);
-        } else {
-            self.painter
-                .rect(0., layout.status_divider, layout.width, 1., BORDER);
+            self.painter.rect(
+                0.,
+                layout.body_divider,
+                layout.width,
+                DIVIDER_HEIGHT,
+                BORDER,
+            );
         }
+        self.painter.rect(
+            0.,
+            layout.status_divider,
+            layout.width,
+            DIVIDER_HEIGHT,
+            BORDER,
+        );
         let columns = (layout.width / self.cell.0) as u16;
         let origin = layout.width - f32::from(columns) * self.cell.0;
         let pointer = (area == Area::Footer).then_some(column);

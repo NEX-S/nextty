@@ -100,7 +100,7 @@ const INK: u32 = opaque(crate::panel::INK);
 const DANGER: u32 = opaque(crate::panel::DANGER);
 const PADDING: f32 = 16.;
 const TERMINAL_INSET: f32 = 4.;
-const STATUS_GAP: f32 = 6.;
+const DIVIDER_HEIGHT: f32 = 1.;
 const MONITOR_GAP: f32 = 6.;
 
 #[derive(Clone, Copy)]
@@ -136,8 +136,7 @@ impl GuiLayout {
         monitor_rows: u16,
     ) -> Self {
         let top = cell.1;
-        let status_top = Self::status_top(height, cell.1);
-        let status_divider = (status_top - STATUS_GAP).max(0.);
+        let (status_top, status_divider) = Self::status_bounds(height, cell.1);
         let available_monitor_rows = Self::monitor_capacity(height, cell.1);
         let monitor_rows = monitor_rows.min(available_monitor_rows);
         let monitor_top = status_divider - f32::from(monitor_rows) * cell.1;
@@ -173,13 +172,14 @@ impl GuiLayout {
         }
     }
 
-    fn status_top(height: f32, cell_height: f32) -> f32 {
-        (height - cell_height - STATUS_GAP).max(0.)
+    fn status_bounds(height: f32, cell_height: f32) -> (f32, f32) {
+        let top = (height - cell_height).max(0.);
+        (top, (top - DIVIDER_HEIGHT).max(0.))
     }
 
     fn monitor_capacity(height: f32, cell_height: f32) -> u16 {
-        let status_divider = (Self::status_top(height, cell_height) - STATUS_GAP).max(0.);
-        // Keep the divider gap outside the monitor grid and its top below the tab row.
+        let status_divider = Self::status_bounds(height, cell_height).1;
+        // Keep the monitor gap outside the grid and its top below the tab row.
         rows_between(cell_height + MONITOR_GAP, status_divider, cell_height)
     }
 
@@ -244,8 +244,11 @@ mod layout_tests {
                     if remainder >= cell_height {
                         continue;
                     }
-                    let height =
-                        cell_height + f32::from(rows) * cell_height + remainder + cell_height + 12.;
+                    let height = cell_height
+                        + f32::from(rows) * cell_height
+                        + remainder
+                        + cell_height
+                        + DIVIDER_HEIGHT;
                     for document in [false, true] {
                         let layout = GuiLayout::new(
                             800.,
@@ -274,9 +277,8 @@ mod layout_tests {
                         assert!(
                             (layout.body_divider - layout.body_bottom - remainder).abs() < 0.001
                         );
-                        assert!(
-                            (layout.status_top + cell_height + STATUS_GAP - height).abs() < 0.001
-                        );
+                        assert!((layout.status_top + cell_height - height).abs() < 0.001);
+                        assert_eq!(layout.status_divider, layout.status_top - DIVIDER_HEIGHT);
                     }
                 }
             }
@@ -288,8 +290,11 @@ mod layout_tests {
         let cell_height = 20.;
         let body_rows = 40_u16;
         let remainder = 4.;
-        let height =
-            cell_height + f32::from(body_rows) * cell_height + remainder + cell_height + 12.;
+        let height = cell_height
+            + f32::from(body_rows) * cell_height
+            + remainder
+            + cell_height
+            + DIVIDER_HEIGHT;
         let layout = GuiLayout::new(800., height, (8., cell_height), 100, panels(false), 0);
         let grid = layout.terminal_grid();
         let old_terminal_rows = rows_between(layout.top + 8., layout.body_divider, cell_height);
@@ -312,7 +317,8 @@ mod layout_tests {
         let height = 2. * cell_height
             + f32::from(body_rows + monitor_rows) * cell_height
             + remainder
-            + 3. * MONITOR_GAP;
+            + MONITOR_GAP
+            + DIVIDER_HEIGHT;
         let layout = GuiLayout::new(
             800.,
             height,
@@ -330,7 +336,7 @@ mod layout_tests {
                 .abs()
                 < 0.001
         );
-        assert!((layout.status_top - layout.status_divider - STATUS_GAP).abs() < 0.001);
+        assert!((layout.status_top - layout.status_divider - DIVIDER_HEIGHT).abs() < 0.001);
     }
 
     #[test]
@@ -338,7 +344,10 @@ mod layout_tests {
         for cell_height in [12., 16., 18.5, 20.5, 24.] {
             for rows in 0_u16..50 {
                 for remainder in [0., 0.25, 4., cell_height - 0.01] {
-                    let height = 2. * cell_height + f32::from(rows) * cell_height + remainder + 12.;
+                    let height = 2. * cell_height
+                        + f32::from(rows) * cell_height
+                        + remainder
+                        + DIVIDER_HEIGHT;
                     let closed =
                         GuiLayout::new(800., height, (8., cell_height), 100, panels(true), 0);
                     assert!(GuiLayout::monitor_capacity(height, cell_height) <= closed.body_rows);
@@ -353,12 +362,11 @@ mod layout_tests {
                         );
                         let terminal_rows = layout.terminal_grid().size.num_lines - 1;
 
-                        assert!(
-                            (layout.status_top + cell_height + STATUS_GAP - height).abs() < 0.001
-                        );
+                        assert!((layout.status_top + cell_height - height).abs() < 0.001);
                         assert!(layout.body_divider >= layout.top);
                         assert!(
-                            (layout.status_top - layout.status_divider - STATUS_GAP).abs() < 0.001
+                            (layout.status_top - layout.status_divider - DIVIDER_HEIGHT).abs()
+                                < 0.001
                         );
                         assert!(
                             layout.monitor_rows <= GuiLayout::monitor_capacity(height, cell_height)
