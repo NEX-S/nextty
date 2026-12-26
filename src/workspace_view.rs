@@ -107,8 +107,8 @@ const MONITOR_GAP: f32 = 6.;
 struct GuiLayout {
     cell: (f32, f32),
     left: f32,
-    /// First row of the shared terminal and panel grid.
-    top: f32,
+    /// Top of the shared grid, centered within the area below the tab row.
+    body_top: f32,
     /// Bottom of the shared grid, not the surrounding empty pixel space.
     body_bottom: f32,
     /// Divider below the workspace, or above the monitor when it is open.
@@ -142,17 +142,19 @@ impl GuiLayout {
         let monitor_top = status_divider - f32::from(monitor_rows) * cell.1;
         let body_divider = if monitor_rows == 0 {
             // Tiny windows cannot fit both chrome rows and a footer. Keep the tab row
-            // authoritative; the clipped footer is preferable to painting over it.
+            // authoritative; draw no footer until there is room below it.
             status_divider.max(top)
         } else {
             monitor_top - MONITOR_GAP
         };
         let body_rows = rows_between(top, body_divider, cell.1);
-        let body_bottom = top + f32::from(body_rows) * cell.1;
+        let remainder = (body_divider - top - f32::from(body_rows) * cell.1).max(0.);
+        let body_top = top + remainder * 0.5;
+        let body_bottom = body_top + f32::from(body_rows) * cell.1;
         Self {
             cell,
             left: f32::from(panels.file_width) * cell.0,
-            top,
+            body_top,
             body_bottom,
             body_divider,
             status_divider,
@@ -188,7 +190,7 @@ impl GuiLayout {
         TerminalGrid {
             origin: (
                 self.left + TERMINAL_INSET,
-                self.top - self.cell.1 + f32::from(self.document_rows) * self.cell.1,
+                self.grid_origin_y() + f32::from(self.document_rows) * self.cell.1,
             ),
             size: WindowSize {
                 num_cols: self.panels.terminal_columns,
@@ -199,16 +201,34 @@ impl GuiLayout {
         }
     }
 
+    fn footer_bounds(self) -> Option<(f32, f32)> {
+        (self.body_divider < self.height)
+            .then_some((self.body_divider, self.height - self.body_divider))
+    }
+
     /// The window without its tab row and status bar; previews float over it.
     fn canvas(self) -> crate::workspace::Rect {
         rect(0, 1, (self.width / self.cell.0) as u16, self.body_rows)
     }
+
+    fn body_cell(self, (x, y): (f32, f32)) -> (u16, u16) {
+        (
+            (x / self.cell.0) as u16,
+            ((y - self.grid_origin_y()) / self.cell.1).max(0.) as u16,
+        )
+    }
+
+    /// Pixel y for row zero of panel grids, whose first visible row is row one.
+    fn grid_origin_y(self) -> f32 {
+        self.body_top - self.cell.1
+    }
+
     fn divider_contains(self, point: (f32, f32)) -> bool {
         self.side > 0.
             && self.side < self.width
             && point.0 >= self.side
             && point.0 < self.side + 8.
-            && (self.top..self.body_bottom).contains(&point.1)
+            && (self.body_top..self.body_bottom).contains(&point.1)
     }
 }
 
@@ -237,10 +257,10 @@ mod layout_tests {
     }
 
     #[test]
-    fn terminal_and_panels_share_the_same_rows_at_fractional_boundaries() {
+    fn shared_grid_is_centered_and_all_views_use_the_same_rows() {
         for cell_height in [12., 16., 18.5, 20., 20.5, 24.] {
             for rows in 1_u16..80 {
-                for remainder in [0., 0.25, 4., 7.99, cell_height * 0.5, cell_height - 0.01] {
+                for remainder in [0., 0.25, 1., 4., cell_height * 0.5, cell_height - 0.01] {
                     if remainder >= cell_height {
                         continue;
                     }
@@ -260,12 +280,23 @@ mod layout_tests {
                         );
                         let grid = layout.terminal_grid();
                         let pane_rows = layout.body_rows - layout.document_rows;
-                        let pane_top = layout.top + f32::from(layout.document_rows) * cell_height;
-                        let pane_bottom = layout.top + f32::from(layout.body_rows) * cell_height;
+                        let pane_top =
+                            layout.body_top + f32::from(layout.document_rows) * cell_height;
+                        let pane_bottom =
+                            layout.body_top + f32::from(layout.body_rows) * cell_height;
+                        let top_space = layout.body_top - cell_height;
+                        let bottom_space = layout.body_divider - layout.body_bottom;
 
                         assert_eq!(layout.body_rows, rows);
                         assert_eq!(grid.size.num_lines - 1, pane_rows);
                         assert_eq!(layout.canvas().rows, rows);
+                        assert!(
+                            (grid.origin.1
+                                - top_space
+                                - f32::from(layout.document_rows) * cell_height)
+                                .abs()
+                                < 0.001
+                        );
                         assert!((grid.origin.1 + cell_height - pane_top).abs() < 0.001);
                         assert!(
                             (grid.origin.1 + f32::from(grid.size.num_lines) * cell_height
@@ -274,9 +305,9 @@ mod layout_tests {
                                 < 0.001
                         );
                         assert!((pane_bottom - layout.body_bottom).abs() < 0.001);
-                        assert!(
-                            (layout.body_divider - layout.body_bottom - remainder).abs() < 0.001
-                        );
+                        assert!((top_space - remainder * 0.5).abs() < 0.001);
+                        assert!((bottom_space - top_space).abs() < 0.001);
+                        assert!(top_space < cell_height * 0.5 + 0.001);
                         assert!((layout.status_top + cell_height - height).abs() < 0.001);
                         assert_eq!(layout.status_divider, layout.status_top - DIVIDER_HEIGHT);
                     }
@@ -286,26 +317,35 @@ mod layout_tests {
     }
 
     #[test]
-    fn a_fractional_pixel_remainder_cannot_remove_a_terminal_row() {
-        let cell_height = 20.;
-        let body_rows = 40_u16;
-        let remainder = 4.;
-        let height = cell_height
-            + f32::from(body_rows) * cell_height
-            + remainder
-            + cell_height
-            + DIVIDER_HEIGHT;
-        let layout = GuiLayout::new(800., height, (8., cell_height), 100, panels(false), 0);
-        let grid = layout.terminal_grid();
-        let old_terminal_rows = rows_between(layout.top + 8., layout.body_divider, cell_height);
+    fn one_pixel_resizes_keep_the_grid_centered_across_row_boundaries() {
+        for cell_height in [12., 16., 18.5, 20.5, 24.] {
+            for rows in [2_u16, 8, 40] {
+                let boundary = 2. * cell_height + f32::from(rows) * cell_height + DIVIDER_HEIGHT;
+                let layouts = [-1., 0., 1.].map(|delta| {
+                    GuiLayout::new(
+                        800.,
+                        boundary + delta,
+                        (8., cell_height),
+                        100,
+                        panels(false),
+                        0,
+                    )
+                });
+                let centers = layouts.map(|layout| (layout.body_top + layout.body_bottom) * 0.5);
 
-        assert_eq!(old_terminal_rows, body_rows - 1);
-        assert_eq!(layout.body_rows, body_rows);
-        assert_eq!(grid.size.num_lines - 1, body_rows);
-        assert_eq!(
-            grid.origin.1 + f32::from(grid.size.num_lines) * cell_height,
-            layout.body_bottom
-        );
+                assert_eq!(layouts[0].body_rows, rows - 1);
+                assert_eq!(layouts[1].body_rows, rows);
+                assert_eq!(layouts[2].body_rows, rows);
+                assert!((centers[1] - centers[0] - 0.5).abs() < 0.001);
+                assert!((centers[2] - centers[1] - 0.5).abs() < 0.001);
+                for layout in layouts {
+                    let top_space = layout.body_top - cell_height;
+                    let bottom_space = layout.body_divider - layout.body_bottom;
+                    assert!((top_space - bottom_space).abs() < 0.001);
+                    assert!(top_space < cell_height * 0.5 + 0.001);
+                }
+            }
+        }
     }
 
     #[test]
@@ -337,6 +377,10 @@ mod layout_tests {
                 < 0.001
         );
         assert!((layout.status_top - layout.status_divider - DIVIDER_HEIGHT).abs() < 0.001);
+        let top_space = layout.body_top - cell_height;
+        let bottom_space = layout.body_divider - layout.body_bottom;
+        assert!((top_space - bottom_space).abs() < 0.001);
+        assert!((top_space - remainder * 0.5).abs() < 0.001);
     }
 
     #[test]
@@ -363,7 +407,7 @@ mod layout_tests {
                         let terminal_rows = layout.terminal_grid().size.num_lines - 1;
 
                         assert!((layout.status_top + cell_height - height).abs() < 0.001);
-                        assert!(layout.body_divider >= layout.top);
+                        assert!(layout.body_divider >= cell_height);
                         assert!(
                             (layout.status_top - layout.status_divider - DIVIDER_HEIGHT).abs()
                                 < 0.001
@@ -375,9 +419,17 @@ mod layout_tests {
                         // very short window; otherwise the body grid ends before its divider.
                         if layout.body_rows > 0 {
                             assert!(layout.body_bottom <= layout.body_divider + 0.001);
+                            assert!(layout.body_top >= cell_height);
+                            assert!(
+                                (layout.body_top
+                                    - cell_height
+                                    - (layout.body_divider - layout.body_bottom))
+                                    .abs()
+                                    < 0.001
+                            );
                         }
                         if layout.monitor_rows == 0 {
-                            assert_eq!(layout.body_divider, layout.status_divider.max(layout.top));
+                            assert_eq!(layout.body_divider, layout.status_divider.max(cell_height));
                         } else {
                             assert!(
                                 (layout.body_divider + MONITOR_GAP - layout.monitor_top).abs()
@@ -389,7 +441,7 @@ mod layout_tests {
                                     .abs()
                                     < 0.001
                             );
-                            assert!(layout.monitor_top >= layout.top + MONITOR_GAP);
+                            assert!(layout.monitor_top >= cell_height + MONITOR_GAP);
                         }
                         if layout.body_rows > 0 {
                             assert_eq!(terminal_rows, layout.body_rows - layout.document_rows);
@@ -425,8 +477,41 @@ mod layout_tests {
                         monitor_rows,
                     );
 
-                    assert!(layout.body_divider >= layout.top);
+                    assert!(layout.body_divider >= cell_height);
+                    if let Some((top, height)) = layout.footer_bounds() {
+                        assert!(top >= cell_height);
+                        assert!(height > 0.);
+                        assert!(top + height <= layout.height);
+                    }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn pointer_rows_match_the_translated_panel_grid() {
+        let cell_height = 20.5;
+        let rows = 30_u16;
+        let remainder = 7.;
+        let height =
+            cell_height + f32::from(rows) * cell_height + remainder + cell_height + DIVIDER_HEIGHT;
+        let layout = GuiLayout::new(800., height, (8., cell_height), 100, panels(false), 0);
+
+        assert_eq!(layout.body_cell((24., layout.body_top)), (3, 1));
+        assert_eq!(
+            layout.body_cell((24., layout.body_top + cell_height)),
+            (3, 2)
+        );
+        assert_eq!(layout.grid_origin_y() + cell_height, layout.body_top);
+    }
+
+    #[test]
+    fn an_empty_footer_region_is_not_a_full_window_clip() {
+        for cell_height in [12., 16., 18.5, 20.5, 24.] {
+            for height in [0., 1., cell_height * 0.5, cell_height] {
+                let layout = GuiLayout::new(800., height, (8., cell_height), 100, panels(false), 0);
+
+                assert!(layout.footer_bounds().is_none());
             }
         }
     }
@@ -1020,7 +1105,7 @@ impl WorkspaceView {
     /// The area under `point` or holding the pointer, and the pointer's cell in that area's grid.
     fn locate(&self, layout: GuiLayout, (x, y): (f32, f32)) -> (Area, u16, u16, Side) {
         let monitor_top = layout.monitor_top;
-        let area = self.ui.capture().unwrap_or(if y < layout.top {
+        let area = self.ui.capture().unwrap_or(if y < layout.cell.1 {
             Area::Tabs
         } else if layout.monitor_rows > 0 && (y - layout.body_divider).abs() <= 5. {
             Area::Divider
@@ -1028,11 +1113,12 @@ impl WorkspaceView {
             Area::Footer
         } else if layout.monitor_rows > 0 && y >= monitor_top {
             Area::Monitor
-        } else if y >= layout.body_bottom {
+        } else if y < layout.body_top || y >= layout.body_bottom {
             Area::Overlay
         } else if x >= layout.side {
             Area::Agent
-        } else if x < layout.left || y < layout.top + f32::from(layout.document_rows) * self.cell.1
+        } else if x < layout.left
+            || y < layout.body_top + f32::from(layout.document_rows) * self.cell.1
         {
             Area::Files
         } else {
@@ -1043,6 +1129,7 @@ impl WorkspaceView {
                 let (ox, oy) = layout.terminal_grid().origin;
                 (x - ox, y - oy)
             }
+            Area::Agent | Area::Files => (x, y - layout.grid_origin_y()),
             Area::Monitor => (x - PADDING, y - monitor_top),
             Area::Footer => (x - layout.width % self.cell.0, 0.),
             _ => (x, y),
@@ -1453,7 +1540,7 @@ impl WorkspaceView {
                         );
                     }
                 }
-                self.painter.clip(0., 0., 0., 0.);
+                self.painter.unclip();
             }
             // Meet at gutter centers so nested splits share continuous dividers.
             for pane in &snapshot.panes {
@@ -1493,25 +1580,25 @@ impl WorkspaceView {
         self.footer(layout);
         self.painter.clip(
             0.,
-            layout.top,
+            layout.body_top,
             layout.width,
-            layout.body_bottom - layout.top,
+            layout.body_bottom - layout.body_top,
         );
         let divider = opaque(mix_color(
             self.config.foreground,
             self.config.background,
             MIX_SOFT,
         ));
-        let height = layout.body_bottom - layout.top;
+        let height = layout.body_bottom - layout.body_top;
         if layout.left > 0. && height > 0. {
             let x = (f32::from(layout.panels.file_width) - 0.5) * self.cell.0;
-            self.painter.rect(x, layout.top, 1., height, divider);
+            self.painter.rect(x, layout.body_top, 1., height, divider);
         }
         if layout.side > 0. && layout.side < layout.width && height > 0. {
             let x = ((layout.side / self.cell.0).floor() + 0.5) * self.cell.0;
-            self.painter.rect(x, layout.top, 1., height, divider);
+            self.painter.rect(x, layout.body_top, 1., height, divider);
         }
-        self.painter.clip(0., 0., 0., 0.);
+        self.painter.unclip();
 
         if layout.body_rows != 0 && (layout.left > 0. || layout.document_rows != 0) {
             self.draw_files(layout);
@@ -1535,7 +1622,7 @@ impl WorkspaceView {
                 f32::from(r.rows) * self.cell.1 + 2.,
                 opaque(border),
             );
-            self.draw_panel(&grid);
+            self.draw_panel(&grid, 0.);
         }
         self.painter.end_frame();
         self.painter.present();

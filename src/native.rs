@@ -99,6 +99,7 @@ unsafe extern "C" {
     fn nt_renderer_begin(renderer: *mut c_void, background: u32);
     fn nt_renderer_clear(renderer: *mut c_void, background: u32);
     fn nt_renderer_clip(renderer: *mut c_void, x: f32, y: f32, width: f32, height: f32);
+    fn nt_renderer_unclip(renderer: *mut c_void);
     fn nt_renderer_quad(
         renderer: *mut c_void,
         x: f32,
@@ -247,8 +248,13 @@ impl Renderer {
     pub fn clear(&self, background: u32) {
         unsafe { nt_renderer_clear(self.0, background) };
     }
+    /// Restrict subsequent drawing; a non-positive extent clips out all drawing.
     pub fn clip(&self, x: f32, y: f32, width: f32, height: f32) {
         unsafe { nt_renderer_clip(self.0, x, y, width, height) };
+    }
+    /// Restore drawing across the full window.
+    pub fn unclip(&self) {
+        unsafe { nt_renderer_unclip(self.0) };
     }
     fn quad(
         &self,

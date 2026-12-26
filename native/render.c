@@ -65,7 +65,7 @@ typedef struct {
     float mode;
 } Quad;
 
-enum { OP_CLEAR, OP_CLIP, OP_QUAD, OP_LINE };
+enum { OP_CLEAR, OP_CLIP, OP_UNCLIP, OP_QUAD, OP_LINE };
 
 typedef struct {
     int kind;
@@ -314,6 +314,10 @@ static void begin_rendering(NtRenderer *r) {
 static int flush_quads(NtRenderer *r) {
     size_t count = r->quad_count;
     if (!count) return 1;
+    if (!r->clip.extent.width || !r->clip.extent.height) {
+        r->quad_count = 0;
+        return 1;
+    }
     Atlas *atlas = r->atlas;
     /* Sampling needs a defined layout even before the first glyph upload. */
     if (atlas->layout == VK_IMAGE_LAYOUT_UNDEFINED) atlas_transfer(r);
@@ -881,18 +885,19 @@ static int replay(NtRenderer *r) {
         }
         case OP_CLIP: {
             if (!flush_quads(r)) return 0;
-            if (op->clip[2] <= 0 || op->clip[3] <= 0) {
-                r->clip = (VkRect2D){{0, 0}, r->extent};
-            } else {
-                double sx = (double)r->extent.width / f->width;
-                double sy = (double)r->extent.height / f->height;
-                /* Shared logical edges must quantize to the same physical pixel. */
-                int left = (int)fmax(0, fmin(r->extent.width, round(op->clip[0] * sx)));
-                int top = (int)fmax(0, fmin(r->extent.height, round(op->clip[1] * sy)));
-                int right = (int)fmax(left, fmin(r->extent.width, round((op->clip[0] + op->clip[2]) * sx)));
-                int bottom = (int)fmax(top, fmin(r->extent.height, round((op->clip[1] + op->clip[3]) * sy)));
-                r->clip = (VkRect2D){{left, top}, {(uint32_t)(right - left), (uint32_t)(bottom - top)}};
-            }
+            double sx = (double)r->extent.width / f->width;
+            double sy = (double)r->extent.height / f->height;
+            /* Shared logical edges must quantize to the same physical pixel. */
+            int left = (int)fmax(0, fmin(r->extent.width, round(op->clip[0] * sx)));
+            int top = (int)fmax(0, fmin(r->extent.height, round(op->clip[1] * sy)));
+            int right = (int)fmax(left, fmin(r->extent.width, round((op->clip[0] + op->clip[2]) * sx)));
+            int bottom = (int)fmax(top, fmin(r->extent.height, round((op->clip[1] + op->clip[3]) * sy)));
+            r->clip = (VkRect2D){{left, top}, {(uint32_t)(right - left), (uint32_t)(bottom - top)}};
+            break;
+        }
+        case OP_UNCLIP: {
+            if (!flush_quads(r)) return 0;
+            r->clip = (VkRect2D){{0, 0}, r->extent};
             break;
         }
         case OP_QUAD:
@@ -1044,13 +1049,21 @@ void nt_renderer_begin(NtRenderer *r, uint32_t background) {
     nt_renderer_clear(r, background);
 }
 
-void nt_renderer_clip(NtRenderer *r, float x, float y, float width, float height) {
-    Op op = {.kind = OP_CLIP, .clip = {x, y, width, height}};
+static void renderer_set_clip(NtRenderer *r, Op op) {
     Frame *f = &r->frame;
-    if (f->op_count && f->ops[f->op_count - 1].kind == OP_CLIP)
+    if (f->op_count && (f->ops[f->op_count - 1].kind == OP_CLIP ||
+                        f->ops[f->op_count - 1].kind == OP_UNCLIP))
         f->ops[f->op_count - 1] = op;
     else
         add_op(r, op);
+}
+
+void nt_renderer_clip(NtRenderer *r, float x, float y, float width, float height) {
+    renderer_set_clip(r, (Op){.kind = OP_CLIP, .clip = {x, y, width, height}});
+}
+
+void nt_renderer_unclip(NtRenderer *r) {
+    renderer_set_clip(r, (Op){.kind = OP_UNCLIP});
 }
 
 void nt_renderer_quad(NtRenderer *r, float x, float y, float width, float height,

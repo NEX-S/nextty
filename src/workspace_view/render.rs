@@ -15,7 +15,7 @@ const CONTROLS: [(f32, GuiAction, &str); 5] = [
 
 impl WorkspaceView {
     pub(super) fn chrome(&mut self, layout: GuiLayout) {
-        self.painter.clip(0., 0., layout.width, layout.top);
+        self.painter.clip(0., 0., layout.width, layout.cell.1);
         let alpha = (self.config.tab_bar_opacity * 255.).round() as u32;
         let row = crate::ui::tab_row_color(&self.config);
         self.painter.clear((row << 8) | alpha);
@@ -24,7 +24,7 @@ impl WorkspaceView {
         };
         let (cell, style) = (self.cell, self.config.tab_style);
         let columns = ((layout.width - self.control_width()) / cell.0) as u16;
-        let pointer = (self.pointer.1 < layout.top).then(|| self.cell().0);
+        let pointer = (self.pointer.1 < layout.cell.1).then(|| self.cell().0);
         let painter = &mut self.painter;
         let config = &self.config;
         self.ui
@@ -53,14 +53,14 @@ impl WorkspaceView {
                     painter.rect(x, cell.1 - 2., width, 1., opaque(color));
                 }
             });
-        self.painter.clip(0., 0., 0., 0.)
+        self.painter.unclip()
     }
 
     pub(super) fn control_width(&self) -> f32 {
         self.cell.0 * CONTROLS.iter().map(|control| control.0).sum::<f32>()
     }
     pub(super) fn draw_window_controls(&mut self, layout: GuiLayout) {
-        self.painter.clip(0., 0., layout.width, layout.top);
+        self.painter.clip(0., 0., layout.width, layout.cell.1);
         let one_tab = self
             .client
             .snapshot()
@@ -69,7 +69,7 @@ impl WorkspaceView {
         for (cells, action, label) in CONTROLS {
             let w = self.cell.0 * cells;
             let hit = GuiHit {
-                bounds: (x, 0., w, layout.top),
+                bounds: (x, 0., w, layout.cell.1),
                 action,
             };
             let disabled = matches!(action, GuiAction::Tab(_)) && one_tab;
@@ -81,22 +81,22 @@ impl WorkspaceView {
             };
             if hovered {
                 let padding = self.cell.0.min((w - self.cell.0).max(0.) * 0.5);
-                let y = layout.top - 1.;
+                let y = layout.cell.1 - 1.;
                 self.painter
                     .rect(x + padding, y, w - padding * 2., 1., color);
             }
             if !disabled {
                 self.control_hits.push(hit);
             }
-            let y = (layout.top - self.cell.1) * 0.5;
+            let y = 0.;
             self.painter
                 .text(label, x + (w - self.cell.0) * 0.5, y, color);
             x += w;
         }
-        self.painter.clip(0., 0., 0., 0.)
+        self.painter.unclip()
     }
     pub(super) fn draw_scrollbars(&mut self) {
-        self.painter.clip(0., 0., 0., 0.);
+        self.painter.unclip();
         if self.ui.files_open || self.ui.diff.is_some() {
             self.scrollbars.clear();
             return;
@@ -205,12 +205,10 @@ impl WorkspaceView {
         )
     }
     pub(super) fn footer(&mut self, layout: GuiLayout) {
-        self.painter.clip(
-            0.,
-            layout.body_divider,
-            layout.width,
-            (layout.height - layout.body_divider).max(0.),
-        );
+        let Some((top, height)) = layout.footer_bounds() else {
+            return;
+        };
+        self.painter.clip(0., top, layout.width, height);
         self.painter.clear(opaque(crate::panel::BACKGROUND));
         let summary_y = layout.status_top;
         let (area, column, row, _) = self.locate(layout, self.pointer);
@@ -248,7 +246,7 @@ impl WorkspaceView {
             self.painter
                 .text(&text.text, x, summary_y, opaque(text.color));
         }
-        self.painter.clip(0., 0., 0., 0.)
+        self.painter.unclip()
     }
 
     pub(super) fn draw_search(&mut self, layout: GuiLayout) {
@@ -275,14 +273,14 @@ impl WorkspaceView {
             self.cell.0 as i32,
             self.cell.1 as i32,
         );
-        self.painter.clip(0., 0., 0., 0.)
+        self.painter.unclip()
     }
 
-    pub(super) fn draw_panel(&mut self, grid: &crate::panel::Grid) {
-        self.painter.clip(0., 0., 0., 0.);
+    pub(super) fn draw_panel(&mut self, grid: &crate::panel::Grid, grid_origin_y: f32) {
+        self.painter.unclip();
         let Ok(()) = grid.for_each_run::<std::convert::Infallible>(None, false, |run| {
             let x = f32::from(run.x) * self.cell.0;
-            let y = f32::from(run.y) * self.cell.1;
+            let y = f32::from(run.y) * self.cell.1 + grid_origin_y;
             let width = f32::from(run.columns) * self.cell.0;
             self.painter
                 .rect(x, y, width, self.cell.1, opaque(run.background));
@@ -315,7 +313,7 @@ impl WorkspaceView {
             .ui
             .file_grids(list, preview, &self.preedit, &self.config)
         {
-            self.draw_panel(&grid);
+            self.draw_panel(&grid, layout.grid_origin_y());
         }
     }
 
@@ -330,19 +328,23 @@ impl WorkspaceView {
             layout.body_rows,
         );
         let canvas = layout.canvas();
-        let pointer = Some(self.cell());
+        let pointer = (self.locate(layout, self.pointer).0 == Area::Agent)
+            .then(|| layout.body_cell(self.pointer));
         let (config, preedit) = (&self.config, &self.preedit);
         let panel =
             crate::agent::panel::draw(&mut self.ui, config, side, canvas, pointer, preedit)?;
         if let Some(backdrop) = &panel.backdrop {
-            self.draw_panel(backdrop);
+            self.draw_panel(backdrop, layout.grid_origin_y());
         }
-        self.draw_panel(&panel.grid);
+        self.draw_panel(&panel.grid, layout.grid_origin_y());
         let agent = &self.ui.agent;
         let session = agent.active();
         let cell = self.cell;
         let mut bar = |target, rect, total, offset| {
-            let bar = Scrollbar::in_rect(target, rect, cell, total, offset);
+            let mut bar = Scrollbar::in_rect(target, rect, cell, total, offset);
+            if let Some(bar) = &mut bar {
+                bar.bounds.1 += layout.grid_origin_y();
+            }
             self.scrollbars.extend(bar);
         };
         let transcript = (session.lines.len(), session.model.scroll);
@@ -366,7 +368,7 @@ impl WorkspaceView {
         }
         if let Some((column, row)) = panel.cursor {
             let x = f32::from(column) * self.cell.0;
-            let y = f32::from(row) * self.cell.1;
+            let y = f32::from(row) * self.cell.1 + layout.grid_origin_y();
             self.painter.rect(x, y, 2., self.cell.1, INK);
             self.window
                 .cursor_rect(x as i32, y as i32, self.cell.0 as i32, self.cell.1 as i32);

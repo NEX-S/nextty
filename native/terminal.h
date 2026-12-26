@@ -87,7 +87,9 @@ void nt_line_free(NtLine *);
 void nt_renderer_begin(NtRenderer *, uint32_t background);
 /* Replace the current clip background, including its alpha. */
 void nt_renderer_clear(NtRenderer *, uint32_t background);
+/* Non-positive clip extents draw nothing; use unclip to restore the full window. */
 void nt_renderer_clip(NtRenderer *, float x, float y, float width, float height);
+void nt_renderer_unclip(NtRenderer *);
 void nt_renderer_quad(NtRenderer *, float x, float y, float width, float height,
                       uint32_t color, int mode, float param);
 void nt_renderer_line(NtRenderer *, NtLine *, float x, float y);
